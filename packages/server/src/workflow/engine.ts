@@ -3,6 +3,7 @@ import {
   type FileLease, type PeerRequest, type TicketRepo, type WorkflowSettings,
 } from '@tring/shared/workflow'
 import { fits, matches, validatePlan } from './plan.ts'
+import { isPrUrl } from './forge.ts'
 
 /**
  * The stack engine: every rule of the multi-PR workflow, as a pure function.
@@ -1302,7 +1303,8 @@ function autoMerge(t: Ticket, env: EngineEnv, out: Command[]): void {
     const units = unitsIn(t, repo.id)
     if (!units.length || units.some((p) => p.work !== 'idle' || p.reviewing || p.restack || p.flags.blocked || p.pushAllowed)) continue
     if (t.integrationCheck && !integrationPassing(t, repo.id)) continue
-    const up = (p: StackPr): boolean => p.status === 'pushed' && !!p.prUrl && !!p.pushedSha && p.headSha === p.pushedSha && !p.mergeFailed
+    // A PR tring can follow on the forge, not a link to open one by hand.
+    const up = (p: StackPr): boolean => p.status === 'pushed' && !!p.prUrl && isPrUrl(p.prUrl) && !!p.pushedSha && p.headSha === p.pushedSha && !p.mergeFailed
     const tops = [...units].sort((a, b) => depth(t, b) - depth(t, a))
     for (const p of tops) {
       if (!up(p) || childrenOf(t, p.index).some((c) => c.status !== 'merged')) continue

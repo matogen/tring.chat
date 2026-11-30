@@ -1261,6 +1261,16 @@ describe('stack engine: tring merges stacked PRs into their lane', () => {
     expect(r.t.log.map((l) => l.text)).toContain('merged CHV-1-4 into CHV-1-2')
   })
 
+  it('merges nothing whose PR is only a link to open one by hand', () => {
+    const r = lane({ holdPushes: true })
+    r.integrate('api')
+    for (const [pr, sha] of [[1, 'a1'], [2, 'b1'], [4, 'd1']] as const) {
+      r.send({ type: 'lanePushed', pr, sha, url: `https://bitbucket.org/acme/api/pull-requests/new?source=b${pr}`, byHand: true })
+    }
+    expect(r.t.prs.filter((p) => p.status === 'pushed').map((p) => p.index)).toEqual([1, 2, 4])
+    expect(r.t.prs.some((p) => p.work === 'merging')).toBe(false)
+  })
+
   it('merges nothing with the setting off, and nothing while a repo is not tested together', () => {
     const off = lane({ autoMerge: false })
     off.integrate('api')
