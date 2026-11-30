@@ -13,6 +13,7 @@ import { coderBrief, integratorBrief, jobText, noteText, plannerBrief, reminderT
 import { built, cancelWarning, cardsFor, checklist, leased, NOT_RUNNING, openQuestion, prOf, pushBase, step, waitingOn, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
 import { HeadWatcher, type StackGit } from './git.ts'
 import { matches } from './plan.ts'
+import { pushRefusal } from './guard.ts'
 import { toolsFor, type Role } from './stack-tools.ts'
 import { localKeyOf, renderTicket, safeName, type TicketStore } from './tickets.ts'
 
@@ -327,6 +328,7 @@ export class WorkflowRunner implements WorkflowTools {
         return
       }
       case 'integrate': return this.integrate(t, c.repo, c.base, c.tips, c.assemble)
+      case 'pushLane': return this.pushLane(t, c.pr, c.sha, c.base)
       case 'pushCombined': {
         const repo = t.repos.find((x) => x.id === c.repo)!
         const combined = t.combined[c.repo]!
@@ -411,6 +413,42 @@ export class WorkflowRunner implements WorkflowTools {
     } finally {
       this.checking.delete(k)
     }
+  }
+
+  /**
+   * tring pushes a lane's branch itself: only a branch the ticket made, never a
+   * main line (guard.ts, checked here and again in git), over what origin has of
+   * it with --force-with-lease (a rebased lane), never --force. Then its PR: the
+   * one it has is pointed at `base`, else one is opened, else the link to open
+   * it by hand.
+   */
+  private async pushLane(t: Ticket, index: number, sha: string, base: string): Promise<void> {
+    const pr = prOf(t, index)!
+    const repo = this.repoOf(t, pr)!
+    const done = (r: { url?: string | null; byHand?: boolean; error?: string }): Promise<string | null> =>
+      this.apply(t.id, { type: 'lanePushed', pr: index, sha, ...r })
+    const refused = pushRefusal(t, repo.id, pr.branch, await this.d.git.defaultBranch(repo.root))
+    if (refused) { await done({ error: refused }); return }
+    const there = await this.d.git.remoteHead(repo.root, pr.branch)
+    if (there === undefined) { await done({ error: 'could not ask origin what it has of the branch' }); return }
+    if (there !== sha) {
+      const err = await this.d.git.pushBranch(repo.root, sha, pr.branch, there)
+      if (err) { await done({ error: err }); return }
+    }
+    const key = localKeyOf(t, index)
+    if (pr.prUrl && isPrUrl(pr.prUrl)) {
+      const err = await this.forge.retarget(pr.prUrl, base)
+      if (err) await this.d.store.update(t.id, (x) => { x.log.push({ at: this.now, pr: index, who: 'tring', text: `could not point ${pr.prUrl} at ${base}: ${err}` }) })
+      await done({ url: pr.prUrl })
+      return
+    }
+    if (pr.prUrl) { await done({ url: pr.prUrl, byHand: true }); return }
+    const origin = await this.d.git.originUrl(repo.root)
+    const planned = t.plan?.prs.find((x) => x.index === index)
+    const opened = origin
+      ? await this.forge.open({ origin, head: pr.branch, base, title: `${t.key ?? t.localKey}: ${planned?.title ?? key}`, body: prBody(t, pr) })
+      : { error: `${repo.id} has no origin remote` }
+    await done('url' in opened ? { url: opened.url } : { url: opened.link ?? null, byHand: true })
   }
 
   /* ---------- tiles ---------- */
@@ -1057,7 +1095,7 @@ export class WorkflowRunner implements WorkflowTools {
     if (SHELL_TOOLS.has(tool)) {
       const cmd = String(input['command'] ?? '')
       if (MERGE.test(cmd) && /\bgh\s+pr\s+merge\b/.test(cmd)) return { decision: 'deny', reason: 'tring never merges: the user merges on the forge.' }
-      if (PR_EDIT.test(cmd)) return { decision: 'deny', reason: 'tring opens and retargets PRs itself: once your push is through, call open_pr.' }
+      if (PR_EDIT.test(cmd)) return { decision: 'deny', reason: 'tring pushes your branch and opens and retargets its PR itself: never do it yourself.' }
       const pr = r.pr !== null ? prOf(t, r.pr) : undefined
       if (r.role === 'coder' && pr) {
         const away = leavesBranch(cmd, pr.branch, this.repoOf(t, pr)?.baseBranch ?? 'develop')
@@ -1065,19 +1103,8 @@ export class WorkflowRunner implements WorkflowTools {
       }
       if (!PUSH.test(cmd)) return null
       if (r.role !== 'coder' || !pr) return { decision: 'deny', reason: `A ${r.role} never pushes.` }
-      if (!pr.pushAllowed) {
-        if (t.strategy === 'single') return { decision: 'deny', reason: 'Your unit\'s branch stays on this machine: tring pushes the single PR it is part of. Carry on.' }
-        // An open PR is what reviewers see: what goes into it waits for the review and the user's Push.
-        if (pr.prUrl) {
-          return {
-            decision: 'deny',
-            reason: `Your PR is open (${pr.prUrl}): tring lets a push into it through only once it is review-clean, its repo passes the integration check, and the user clicks Push. Carry on with your work.`,
-          }
-        }
-      }
-      // Even with the user's Push: only ever its own branch.
-      const wrong = ownBranchPush(cmd, pr.branch)
-      return wrong ? { decision: 'deny', reason: `${wrong} You may push only your own branch, ${pr.branch}: \`git push -u origin HEAD\` (after a rebase, \`git push --force-with-lease origin HEAD\`).` } : null
+      // tring pushes every lane itself once it is reviewed and tested together (pushLane): a coder never does.
+      return { decision: 'deny', reason: 'tring pushes your branch itself once it is reviewed and its repo passes the integration check: never push. Commit, and carry on.' }
     }
     return null
   }
@@ -1524,13 +1551,19 @@ export class WorkflowRunner implements WorkflowTools {
       merged: () => [cards[0], `merged:${pr}`],
       resume: () => [cards[0], `resume:${pr}`],
       answer: () => [byKind('blocked'), 'answer'],
-      change: () => [built, 'change'],
+      change: () => [built ?? cards.find((c) => c.kind === 'pushed'), 'change'],
       enough: () => [byKind('ask'), 'enough'],
       fresh: () => [byKind('blocked'), 'fresh'],
       pause: () => [byKind('blocked'), 'pause'],
       route: () => [cards.find((c) => c.kind === 'integration' && c.actions.some((a) => a.id === `route:${pr}`)), `route:${pr}`],
       retry: () => [cards.find((c) => c.kind === 'integration' && c.repo === args['repo']), 'retry'],
       accept: () => [cards.find((c) => c.kind === 'integration' && c.repo === args['repo']), 'accept'],
+    }
+    // Push as a manual override: tring pushes what is ready even without a built card.
+    if ((action === 'push' || action === 'push-stack') && !built) {
+      const notice = await this.run(t.id, { type: 'pushNow', ...(pr !== undefined ? { pr } : {}) })
+      if (notice) throw new ToolError(notice)
+      return `Pushing ${pr !== undefined ? `the lane from ${localKeyOf(t, pr)}` : 'every lane that is ready'} of ${t.localKey}.`
     }
     const chosen = pick[action]?.()
     if (!chosen) throw new ToolError(`unknown action ${action}`)
@@ -1645,7 +1678,7 @@ export function tileSettings(t: Ticket, role: Role, pr: number | null, hook: str
   // A coder commits as it goes and may push its own branch: allowed outright,
   // so Claude Code's auto mode does not refuse them. tring's PreToolUse hook
   // runs first, and still refuses a push that is not of its own branch.
-  const git = role === 'coder' ? ['Bash(git add:*)', 'Bash(git commit:*)', 'Bash(git push:*)'] : []
+  const git = role === 'coder' ? ['Bash(git add:*)', 'Bash(git commit:*)'] : []
   const allow = [...commands.map((c) => `Bash(${c})`), ...git]
   return {
     permissions: {
@@ -1683,4 +1716,22 @@ export function ticketTabName(localKey: string, title: string, taken: string[]):
   let name = cut(TAB_NAME_MAX)
   for (let n = 2; used.has(name.toLowerCase()); n++) name = `${cut(TAB_NAME_MAX - String(n).length - 1)} ${n}`
   return name
+}
+
+/** A lane's PR description: its scope, what was decided, its tests and its review, and who wrote it. */
+export function prBody(t: Ticket, pr: StackPr): string {
+  const p = t.plan?.prs.find((x) => x.index === pr.index)
+  const findings = (pr.review?.findings ?? []).filter((f) => !f.holds || f.resolution !== 'open')
+  const decided = t.decisions.filter((d) => d.pr === pr.index)
+  const below = p?.below != null ? t.prs.find((x) => x.index === p.below) : undefined
+  return [
+    p?.scope ?? '',
+    '',
+    `Part of ${t.key ?? t.localKey} ${t.title} (${localKeyOf(t, pr.index)}).${below ? ` Stacked on ${localKeyOf(t, below.index)} (\`${below.branch}\`).` : ''}`,
+    ...(p?.acceptance.length ? ['', '## Acceptance criteria', '', ...p.acceptance.map((a) => `- ${a}`)] : []),
+    ...(decided.length ? ['', '## Decisions made while building', '', ...decided.map((d) => `- ${d.decision} (${d.why})`)] : []),
+    ...(p ? ['', '## Tests', '', ...p.tests.add.map((f) => `- Added \`${f}\``), ...p.tests.run.map((c) => `- Passes \`${c}\``)] : []),
+    ...(findings.length ? ['', `## Review (round ${pr.review!.round})`, '', ...findings.map((f) => `- [${f.severity}] ${f.summary}${typeof f.resolution === 'string' ? ` (${f.resolution})` : ''}`)] : []),
+    '', '🤖 Generated with [Claude Code](https://claude.com/claude-code)',
+  ].join('\n')
 }

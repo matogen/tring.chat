@@ -18,12 +18,9 @@ const rules = (t: Ticket): string => `Rules of this ticket (tring enforces them;
   or lets you edit them, and its answer is typed to you; meanwhile carry on with the rest of your work. Never call
   \`blocked\` over who owns a file.
 - Never create, edit or comment on tickets in any tracker (Goby, Jira, GitHub issues). tring keeps local tickets.
-${t.strategy === 'single' ? `- Commit as you go, on your own branch. Never push: tring pushes the single PR.
-- Never open a PR, merge or rebase unless tring tells you to.` : `- Commit as you go. You may push your own branch whenever you like (\`git push -u origin HEAD\`; after a rebase,
-  \`git push --force-with-lease origin HEAD\`) until its PR is open; always name what you push (a bare \`git push\`
-  may go to the base branch), never another branch, and never --force. Once tring has opened
-  your PR, pushes into it wait until it is reviewed and the user says push.
-- Never open a PR, merge or rebase unless tring tells you to: tring opens your PR, once it is reviewed and the user says push.`}
+- Commit as you go, on your own branch. Never push: tring pushes ${t.strategy === 'single' ? 'the single PR' : 'your branch'} itself, once it is
+  reviewed and its repo passes the integration check, and opens its PR.
+- Never open a PR, merge or rebase unless tring tells you to.
 - Test as much as the project allows: unit tests always, integration and end-to-end tests where the project has them.
 - Report through the \`tring-stack\` tools, never just in words: tring only knows what you report.`
 

@@ -14,7 +14,7 @@ import { advice } from './workflow-advice.ts'
  * End to end, without Claude or a terminal: the real runner, engine and git
  * (a bare origin and a clone), and scripted agents that do what the briefs
  * and jobs typed into their tiles ask — commit in their own worktree, report
- * through the tring-stack tools, push when told — one ticket per strategy,
+ * through the tring-stack tools (tring pushes for them) — one ticket per strategy,
  * from plan to merged.
  */
 
@@ -131,9 +131,6 @@ async function rig(strategy: Strategy) {
     } else if (/integration check of ticket/.test(text)) {
       const sha = /Your worktree is at ([0-9a-f]{40})/.exec(text)![1]!
       await call(s, 'report_integration', { sha, passed: true, evidence: 'node -e 0: ok' })
-    } else if (/The user says push/.test(text)) {
-      git(s.cwd, 'push', '-q', '-u', 'origin', 'HEAD')
-      await call(s, 'open_pr', { title: s.name, body: 'Part of a stack.' })
     } else if (/Start now/.test(text)) {
       // Write a file the unit owns, commit it, report the interface and the tests on that commit.
       const index = Number(/-(\d+)$/.exec(s.name)![1])
@@ -169,7 +166,7 @@ describe('the multi-PR workflow end to end, with scripted agents and real git', 
     await r.until('the plan', () => r.ticket().phase === 'awaiting-approval')
     await r.runner.ticketAction({ ticket: 'CHV-9', action: 'approve', strategy: 'stacked' })
     await r.until('tested together', () => r.ticket().integration[path.basename(r.root)]?.status === 'passing')
-    await r.runner.ticketAction({ ticket: 'CHV-9', action: 'push-stack', pr: 1 })
+    // tring pushes the lane itself, bottom up, once it passes together.
     await r.until('both pushed', () => r.ticket().prs.every((p) => p.status === 'pushed'))
     expect(r.opened.map((o) => o.base)).toEqual(['develop', r.ticket().prs[0]!.branch])
     expect(git(r.origin, 'branch', '--list').split('\n').length).toBe(3)
@@ -185,10 +182,7 @@ describe('the multi-PR workflow end to end, with scripted agents and real git', 
     await r.runner.ticketAction({ ticket: 'CHV-10', action: 'approve', strategy: 'independent' })
     await r.until('tested together', () => r.ticket().integration[path.basename(r.root)]?.status === 'passing')
     expect(Object.keys(r.ticket().integration[path.basename(r.root)]!.tips)).toEqual(['1', '2'])
-    await r.runner.ticketAction({ ticket: 'CHV-10', action: 'push', pr: 2 })
-    await r.until('unit 2 pushed', () => r.ticket().prs[1]!.status === 'pushed')
-    await r.runner.ticketAction({ ticket: 'CHV-10', action: 'push', pr: 1 })
-    await r.until('unit 1 pushed', () => r.ticket().prs[0]!.status === 'pushed')
+    await r.until('both pushed', () => r.ticket().prs.every((p) => p.status === 'pushed'))
     expect(r.opened.map((o) => o.base)).toEqual(['develop', 'develop'])
     await r.runner.ticketAction({ ticket: 'CHV-10', action: 'merged', pr: 2 })
     await r.runner.ticketAction({ ticket: 'CHV-10', action: 'merged', pr: 1 })
@@ -204,7 +198,7 @@ describe('the multi-PR workflow end to end, with scripted agents and real git', 
     await r.until('assembled and tested', () => r.ticket().integration[id]?.status === 'passing')
     const combined = r.ticket().combined[id]!
     expect(combined.commits.map((c) => [c.unit, c.verified])).toEqual([[1, true], [2, true]])
-    await r.runner.ticketAction({ ticket: 'CHV-11', action: 'push-single', repo: id })
+    await r.until('pushed', () => r.ticket().combined[id]!.status === 'pushed')
     expect(r.ticket().combined[id]).toMatchObject({ status: 'pushed', prUrl: 'https://forge.test/pr/1' })
     expect(r.opened).toEqual([{ head: combined.branch, base: 'develop' }])
     // On origin: the PR's branch is develop plus one commit per unit, titled with it; the units' own branches stay local.

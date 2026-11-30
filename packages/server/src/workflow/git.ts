@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { defaultWorktreePath, realGit, type GitOps } from '../git-worktrees.ts'
+import { isMainLine } from './guard.ts'
 
 /**
  * What the stack engine needs to know from git, asked of the user's own local
@@ -200,6 +201,7 @@ export class StackGit {
   async pushBranch(repo: string, from: string, branch: string, expect?: string | null): Promise<string | null> {
     const ok = await git(repo, ['check-ref-format', '--branch', branch])
     if (!ok.ok || branch.startsWith('-')) return `${branch} is not a valid branch name`
+    if (isMainLine(branch, [await this.defaultBranch(repo)])) return `${branch} is a main line: tring never pushes to it`
     const sha = await git(repo, ['rev-parse', '--verify', '--quiet', `${from}^{commit}`])
     if (!sha.ok || from.startsWith('-')) return `${from} does not exist in ${repo}`
     // Replacing what tring pushed before (a single PR, assembled again): only if it is still that.
@@ -208,6 +210,21 @@ export class StackGit {
       plain: true, timeout: 60_000, env: { GIT_TERMINAL_PROMPT: '0' },
     })
     return r.ok ? null : lastLines(r.err) || 'git push failed'
+  }
+
+  /** What origin's `branch` points at now (git ls-remote), null when it has none; undefined when origin cannot be asked. */
+  async remoteHead(repo: string, branch: string): Promise<string | null | undefined> {
+    if (branch.startsWith('-')) return undefined
+    const r = await git(repo, ['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], { plain: true, timeout: 60_000, env: { GIT_TERMINAL_PROMPT: '0' } })
+    if (!r.ok) return undefined
+    const line = r.out.split(/\r?\n/).find((l) => l.endsWith(`refs/heads/${branch}`))
+    return line ? line.split(/\s+/)[0]! : null
+  }
+
+  /** origin's default branch (origin/HEAD), when git knows it. */
+  async defaultBranch(repo: string): Promise<string | null> {
+    const head = await git(repo, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'])
+    return head.ok && head.out.trim() ? head.out.trim().replace(/^origin\//, '') : null
   }
 
   /** origin's URL, as git has it; null when there is no origin. */

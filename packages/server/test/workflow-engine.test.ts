@@ -44,12 +44,15 @@ interface RigOptions {
   defaultStrategy?: 'auto' | 'independent' | 'stacked' | 'single'; combinedPr?: boolean
   /** How long lanes hold still before their integration check; 0 (at once) by default. */
   settleMs?: number
+  /** tring's pushes are left for the test to answer. */
+  holdPushes?: boolean
 }
 
 function rig(o: RigOptions = {}) {
   let now = 1_000
   let t = ticket(o.maxAgents ?? 4)
   let quotaHigh = false
+  const pushes: Array<{ pr: number; sha: string; base: string }> = []
   const env = (): EngineEnv => ({
     now, quotaHigh,
     settings: {
@@ -65,15 +68,36 @@ function rig(o: RigOptions = {}) {
   }
   const r = {
     get t() { return t },
+    /** What tring pushed, in order. */
+    pushes,
     set quota(high: boolean) { quotaHigh = high },
     advance(ms: number) { now += ms },
     send(e: EngineEvent): StepResult {
       const res = step(t, e, env())
       t = res.ticket
       // The git layer answers each new worktree with where it is and what it sits on.
-      for (const c of res.commands) {
+      // and tring's own pushes go through (each one can start the next one up the lane).
+      const queue = [...res.commands]
+      for (let c = queue.shift(); c; c = queue.shift()) {
         if (c.do === 'createWorktree') {
           t = step(t, { type: 'worktree', pr: c.pr, path: `/wt/${c.pr}`, baseSha: branchHead(c.from) }, env()).ticket
+        }
+        if (c.do === 'pushLane' && !o.holdPushes) {
+          pushes.push({ pr: c.pr, sha: c.sha, base: c.base })
+          const next = step(t, { type: 'lanePushed', pr: c.pr, sha: c.sha, url: `https://bitbucket.org/acme/api/pull-requests/${c.pr}` }, env())
+          t = next.ticket
+          queue.push(...next.commands)
+        }
+        if (c.do === 'prepareCombined' && !o.holdPushes) {
+          const next = step(t, { type: 'combinedReady', repo: c.repo }, env())
+          t = next.ticket
+          queue.push(...next.commands)
+        }
+        if (c.do === 'pushCombined' && !o.holdPushes) {
+          pushes.push({ pr: 0, sha: c.sha, base: `${c.repo}${c.expect ? ` over ${c.expect}` : ''}` })
+          const next = step(t, { type: 'combinedPushed', repo: c.repo, sha: c.sha, url: `https://bitbucket.org/acme/${c.repo}/pull-requests/1` }, env())
+          t = next.ticket
+          queue.push(...next.commands)
         }
       }
       return res
@@ -682,7 +706,7 @@ describe('stack engine: lanes, pushes and merges', () => {
     r.send({ type: 'integration', repo: 'api', result: { status: 'passing', sha: 'm1', evidence: 'ok' } })
     expect(r.t.integration['api']!.status).toBe('passing')
     r.integrate('web')
-    expect(r.card('built')).toBeDefined()
+    expect(r.pushes.map((p) => p.pr)).toEqual([1, 2, 3])
   })
 
   it('on a failure, sends it to the unit the user picks, whose fix is reviewed and tested together again', () => {
@@ -712,7 +736,7 @@ describe('stack engine: lanes, pushes and merges', () => {
     r.click('integration', 'accept', { text: 'flaky e2e, tracked in CHV-10' })
     expect(r.t.integration['api']).toMatchObject({ status: 'passing', evidence: expect.stringMatching(/flaky e2e/) })
     r.integrate('web')
-    expect(r.card('built')).toBeDefined()
+    expect(r.t.prs.every((p) => p.status === 'pushed')).toBe(true)
   })
 
   it('names a conflict between units, and runs it again on request', () => {
@@ -763,15 +787,15 @@ describe('stack engine: lanes, pushes and merges', () => {
     r.send({ type: 'integration', repo: 'api', result: { status: 'merged', sha: 'm1', base: 'b0', tree: 't1' } })
     r.send({ type: 'integration', repo: 'api', result: { status: 'passing', sha: 'm1', evidence: '709 passed' } })
     expect(r.t.integration['api']!.passed).toEqual(['t1'])
-    // A restack gives new heads, and a new merge commit, of the same code.
-    r.send({ type: 'headMoved', pr: 2, sha: 'b2' })
+    // The lane is rebased (new heads, a new merge commit) and its code comes out the same.
+    r.send({ type: 'baseMoved', repo: 'api', commits: 1, conflict: false })
+    r.send({ type: 'report', pr: 1, kind: 'restacked', sha: 'a2', evidence: 'ok', git: { head: 'a2', clean: true, diffChanged: false } })
+    r.send({ type: 'report', pr: 2, kind: 'restacked', sha: 'b2', evidence: 'ok', git: { head: 'b2', clean: true, diffChanged: false } })
     expect(r.t.integration['api']).toMatchObject({ status: 'running', passed: ['t1'] })
     r.send({ type: 'integration', repo: 'api', result: { status: 'merged', sha: 'm2', base: 'b0', tree: 't1' } })
     expect(r.t.integration['api']).toMatchObject({ status: 'passing', sha: 'm2', evidence: expect.stringMatching(/same tree \(t1\) passed before/) })
-    // Different code is tested.
-    r.send({ type: 'headMoved', pr: 2, sha: 'b3' })
-    r.send({ type: 'integration', repo: 'api', result: { status: 'merged', sha: 'm3', base: 'b0', tree: 't3' } })
-    expect(r.t.integration['api']!.status).toBe('running')
+    // And the rebased lane goes up again, bottom up.
+    expect(r.pushes.map((p) => `${p.pr}@${p.sha}`)).toEqual(['1@a1', '2@b1', '1@a2', '2@b2'])
   })
 
   it('leaves a passing check alone when a fetch finds the base where it was tested', () => {
@@ -795,40 +819,41 @@ describe('stack engine: lanes, pushes and merges', () => {
   it('pushes without it when the integration check is off', () => {
     const r = allClean({ integration: false })
     expect(r.t.integration).toEqual({})
-    expect(r.card('built')!.actions.map((a) => a.id)).toContain('push-all')
+    expect(r.pushes.map((p) => p.pr)).toEqual([1, 2, 3])
     expect(checklist(r.t)).not.toHaveProperty('tested together')
   })
 
-  it('pushes only from the built card, once the whole ticket is built: a lane, bottom up, saying where each branch goes', () => {
-    const r = allClean()
-    r.integrate('api')
-    // api's lane passes, but web is not tested together yet: nothing to push.
-    expect(r.card('built')).toBeUndefined()
-    expect(cardsFor(r.t).some((c) => c.kind === 'push')).toBe(false)
-    r.integrate('web')
-    const card = r.card('built')!
-    expect(card.actions.map((a) => a.id)).toEqual(['change', 'push-all', 'push-stack:1', 'push-stack:3'])
-    expect(card.body).toContain('- CHV-1-1: `feature/CHV-1-1-orders-table` (api) into `develop`')
-    expect(card.body).toContain('- CHV-1-2: `feature/CHV-1-2-orders-api` (api) into `feature/CHV-1-1-orders-table` (CHV-1-1)')
-    expect(card.body).toContain('- CHV-1-3: `feature/CHV-1-3-orders-page` (web) into `develop`')
-    const push = r.click('built', 'push-stack:1')
-    expect(push.commands).toContainEqual({ do: 'work', pr: 1, newTile: true, job: { kind: 'push', base: 'develop' } })
-    expect(jobs(push.commands)).toEqual([{ pr: 1, job: 'push' }])
+  it('pushes a repo\'s lanes by itself once they pass together, bottom up, without waiting for other repos or a click', () => {
+    const r = allClean({ holdPushes: true })
+    const res = r.integrate('api')
+    // api passes together: its lane goes up from the bottom; web is not tested together yet.
+    expect(res.commands.filter((c) => c.do === 'pushLane')).toEqual([{ do: 'pushLane', pr: 1, sha: 'a1', base: 'develop' }])
+    expect(r.t.log.map((l) => l.text)).toContain('pushing api: CHV-1-1, CHV-1-2 (reviewed and tested together)')
+    const pushed = r.send({ type: 'lanePushed', pr: 1, sha: 'a1', url: 'https://bitbucket.org/acme/api/pull-requests/1' })
+    expect(pushed.commands).toContainEqual({ do: 'pushLane', pr: 2, sha: 'b1', base: 'feature/CHV-1-1-orders-table' })
+    expect(r.pr(1)).toMatchObject({ status: 'pushed', pushAllowed: false, pushedSha: 'a1', prUrl: 'https://bitbucket.org/acme/api/pull-requests/1' })
     expect(r.pr(3).pushAllowed).toBe(false)
-    const pushed = r.send({ type: 'report', pr: 1, kind: 'pushed', url: 'https://github.com/o/r/pull/1' })
-    expect(pushed.commands).toContainEqual({ do: 'closeCoder', pr: 1 })
-    expect(pushed.commands).toContainEqual({ do: 'work', pr: 2, newTile: true, job: { kind: 'push', base: 'feature/CHV-1-1-orders-table' } })
-    expect(r.pr(1)).toMatchObject({ status: 'pushed', pushAllowed: false, prUrl: 'https://github.com/o/r/pull/1' })
+    r.send({ type: 'lanePushed', pr: 2, sha: 'b1', url: 'https://bitbucket.org/acme/api/pull-requests/2' })
+    const card = r.card('pushed')!
+    expect(card.body).toContain('- CHV-1-1 `feature/CHV-1-1-orders-table` into `develop`: https://bitbucket.org/acme/api/pull-requests/1')
+    expect(card.body).toContain('- CHV-1-2 `feature/CHV-1-2-orders-api` into `feature/CHV-1-1-orders-table`: https://bitbucket.org/acme/api/pull-requests/2')
   })
 
-  it('pushes every lane at once with Push all, each bottom up', () => {
-    const r = allClean()
+  it('says on the lane when tring could not push it, and never pushes past it', () => {
+    const r = allClean({ holdPushes: true })
     r.integrate('api')
-    r.integrate('web')
-    const res = r.click('built', 'push-all')
-    expect(jobs(res.commands)).toEqual([{ pr: 1, job: 'push' }, { pr: 3, job: 'push' }])
-    const next = r.send({ type: 'report', pr: 1, kind: 'pushed', url: 'u1' })
-    expect(next.commands).toContainEqual({ do: 'work', pr: 2, newTile: true, job: { kind: 'push', base: 'feature/CHV-1-1-orders-table' } })
+    const res = r.send({ type: 'lanePushed', pr: 1, sha: 'a1', error: 'feature/CHV-1-1-orders-table is not a branch CHV-1 created' })
+    expect(res.commands.some((c) => c.do === 'pushLane')).toBe(false)
+    expect(r.pr(1)).toMatchObject({ status: 'review-clean', work: 'idle', flags: expect.objectContaining({ blocked: expect.stringMatching(/^tring could not push/) }) })
+    expect(r.card('blocked', 1)).toBeDefined()
+  })
+
+  it('pushes what is ready on the orchestrator\'s word, and says what is not', () => {
+    const r = allClean({ holdPushes: true })
+    expect(r.send({ type: 'pushNow' }).commands.some((c) => c.do === 'pushLane')).toBe(false)
+    r.integrate('api')
+    expect(r.send({ type: 'pushNow', pr: 3 }).notice).toBeNull()
+    expect(r.pr(3).pushAllowed).toBe(true)
   })
 
   it('will not push a lane that would conflict with its moved base, and updates it by itself', () => {
@@ -842,20 +867,15 @@ describe('stack engine: lanes, pushes and merges', () => {
     expect(r.card('feature')!.actions.filter((a) => !a.manual).map((a) => a.id)).toEqual(['cancel'])
   })
 
-  it('waits for a safe point to update a lane, and leaves a pushed lane alone', () => {
+  it('waits for a safe point to update a lane, and rebases a pushed lane too (tring pushes it with a lease)', () => {
     const r = allClean()
     r.integrate('api')
     r.integrate('web')
-    r.click('built', 'push-stack:3')
-    r.send({ type: 'report', pr: 3, kind: 'pushed', url: 'u3' })
-    // PR 2 is at work: api's lane waits; web's PR is pushed, so it is not rebased.
+    // PR 2 is at work: api's lane waits; web's pushed lane is rebased now.
     r.pr(2).work = 'coding'
     expect(jobs(r.send({ type: 'baseMoved', repo: 'api', commits: 2, conflict: false }).commands)).toEqual([])
     expect(r.pr(1).restack).toBeNull()
-    expect(jobs(r.send({ type: 'baseMoved', repo: 'web', commits: 4, conflict: false }).commands)).toEqual([])
-    expect(r.pr(3).restack).toBeNull()
-    expect(r.t.baseMoved['web']).toEqual({ commits: 0, conflict: false })
-    expect(r.t.log.map((l) => l.text)).toContain("web's base moved: left CHV-1-3 as pushed; rebasing would need a force-push")
+    expect(jobs(r.send({ type: 'baseMoved', repo: 'web', commits: 4, conflict: false }).commands)).toEqual([{ pr: 3, job: 'restack' }])
     // Free again: the next step updates it.
     r.pr(2).work = 'idle'
     expect(jobs(r.send({ type: 'tick' }).commands)).toEqual([{ pr: 1, job: 'restack' }])
@@ -881,9 +901,6 @@ describe('stack engine: lanes, pushes and merges', () => {
     const r = allClean({ restack: 'auto' })
     r.integrate('api')
     r.integrate('web')
-    r.click('built', 'push-stack:1')
-    r.send({ type: 'report', pr: 1, kind: 'pushed', url: 'u1' })
-    r.send({ type: 'report', pr: 2, kind: 'pushed', url: 'u2' })
     const merged = r.click('feature', 'merged:1')
     expect(merged.commands).toContainEqual({ do: 'work', pr: 2, newTile: true, job: { kind: 'restack', onto: 'origin/develop', from: 'a1', retarget: 'develop' } })
     r.send({ type: 'merged', pr: 2 })
@@ -892,36 +909,49 @@ describe('stack engine: lanes, pushes and merges', () => {
     expect(r.t.phase).toBe('done')
   })
 
-  it('asks on the built card before pushing a pushed PR\'s restacked branch, then pushes it to the same PR', () => {
+  it('after a stacked PR is merged into the one below, the PRs on it sit on that one', () => {
+    const plan = ordersPlan()
+    plan.prs.push(planned({ index: 4, below: 2, title: 'Orders export', owns: ['src/export/**'] }))
+    const r = rig({ restack: 'auto', plan })
+    r.approve()
+    r.clean(1, 'a1'); r.clean(2, 'b1'); r.clean(4, 'd1'); r.clean(3, 'c1')
+    r.integrate('api'); r.integrate('web')
+    const res = r.send({ type: 'merged', pr: 2, into: 1 })
+    expect(r.pr(2).mergedInto).toBe(1)
+    expect(res.commands).toContainEqual(expect.objectContaining({ do: 'work', pr: 4, job: expect.objectContaining({ kind: 'restack', onto: 'feature/CHV-1-1-orders-table', from: 'b1' }) }))
+    expect(r.t.log.map((l) => l.text)).toContain('merged into CHV-1-1')
+  })
+
+  it('pushes a pushed PR\'s restacked branch again once it is tested on the new base, to the same PR', () => {
     const r = allClean({ restack: 'auto' })
     r.integrate('api')
     r.integrate('web')
-    r.click('built', 'push-all')
-    r.send({ type: 'report', pr: 1, kind: 'pushed', url: 'u1' })
-    r.send({ type: 'report', pr: 2, kind: 'pushed', url: 'u2' })
-    r.send({ type: 'report', pr: 3, kind: 'pushed', url: 'u3' })
-    expect(r.card('built')).toBeUndefined()
     r.click('feature', 'merged:1')
     r.send({ type: 'report', pr: 2, kind: 'restacked', sha: 'b2', evidence: 'ok', git: { head: 'b2', clean: true, diffChanged: false } })
-    // The rebased branch is tested on the new base before it may be pushed.
-    expect(r.card('built')).toBeUndefined()
+    // The rebased branch is tested on the new base before it goes up.
+    expect(r.pushes.at(-1)).toMatchObject({ pr: 3 })
     r.integrate('api')
-    const card = r.card('built')!
-    expect(card.body).toContain('- CHV-1-2: `feature/CHV-1-2-orders-api` (api) into `develop`, rebased: updates u2 with --force-with-lease')
-    const push = r.click('built', 'push-all')
-    expect(push.commands).toContainEqual({ do: 'work', pr: 2, newTile: true, job: { kind: 'push', base: 'develop' } })
-    r.send({ type: 'report', pr: 2, kind: 'pushed', url: 'u2' })
-    expect(r.pr(2)).toMatchObject({ status: 'pushed', prUrl: 'u2', pushAllowed: false, flags: expect.objectContaining({ repush: false }) })
-    expect(r.card('built')).toBeUndefined()
+    expect(r.pushes.at(-1)).toEqual({ pr: 2, sha: 'b2', base: 'develop' })
+    expect(r.pr(2)).toMatchObject({ status: 'pushed', prUrl: 'https://bitbucket.org/acme/api/pull-requests/2', pushedSha: 'b2', flags: expect.objectContaining({ repush: false }) })
   })
 
-  it('logs a PR left to open by hand as such', () => {
+  it('tests and reviews a pushed PR again when its branch changes outside a restack, then pushes it again', () => {
     const r = allClean()
     r.integrate('api')
     r.integrate('web')
-    r.click('built', 'push-stack:1')
-    r.send({ type: 'report', pr: 1, kind: 'pushed', url: 'https://bitbucket.org/w/r/pull-requests/new?source=x', byHand: true })
-    expect(r.t.log.at(-1)!.text).toMatch(/open its PR by hand/)
+    r.send({ type: 'headMoved', pr: 3, sha: 'c2' })
+    expect(r.pr(3)).toMatchObject({ status: 'coding', review: null })
+    r.pass(3, 'c2')
+    r.review(3)
+    r.integrate('web')
+    expect(r.pushes.at(-1)).toEqual({ pr: 3, sha: 'c2', base: 'develop' })
+  })
+
+  it('logs a PR left to open by hand as such', () => {
+    const r = allClean({ holdPushes: true })
+    r.integrate('api')
+    r.send({ type: 'lanePushed', pr: 1, sha: 'a1', url: 'https://bitbucket.org/w/r/pull-requests/new?source=x', byHand: true })
+    expect(r.t.log.at(-1)!.text).toBe('pushed feature/CHV-1-1-orders-table (a1); open its PR: https://bitbucket.org/w/r/pull-requests/new?source=x')
   })
 
   it('changes an interface only when the user agrees, and tells every PR that uses it', () => {
@@ -958,12 +988,10 @@ describe('stack engine: lanes, pushes and merges', () => {
 
   it('says on the cancel warning what was pushed, and stays on the remote', () => {
     const r = allClean()
-    r.integrate('api')
     r.integrate('web')
-    r.click('built', 'push-stack:3')
-    r.send({ type: 'report', pr: 3, kind: 'pushed', url: 'u3' })
     expect(r.card('feature')!.actions.find((a) => a.id === 'cancel')!.confirm!.warning).toContain('What was pushed stays on the remote, PRs open: CHV-1-3.')
   })
+
 })
 
 describe('stack engine: independent PRs', () => {
@@ -978,8 +1006,8 @@ describe('stack engine: independent PRs', () => {
     ],
     interfaces: [{ name: 'OrdersTable', owner: 1, contract: 'orders(id)' }],
   })
-  function allClean(strategy = 'independent') {
-    const r = rig({ plan: independentPlan() })
+  function allClean(strategy = 'independent', o: RigOptions = {}) {
+    const r = rig({ plan: independentPlan(), ...o })
     r.approve(undefined, strategy)
     r.clean(1, 'a1')
     r.clean(2, 'b1')
@@ -1008,9 +1036,9 @@ describe('stack engine: independent PRs', () => {
     expect(r.t.integration['api']).toMatchObject({ status: 'running', tips: { 1: 'a1', 2: 'b1' } })
     r.integrate('api')
     r.integrate('web')
-    expect(r.card('built')!.actions.map((a) => a.id)).toEqual(['change', 'push-all', 'push-stack:1', 'push-stack:2', 'push-stack:3'])
-    expect(r.click('built', 'push-stack:2').commands).toContainEqual({ do: 'work', pr: 2, newTile: true, job: { kind: 'push', base: 'develop' } })
-    r.send({ type: 'report', pr: 2, kind: 'pushed', url: 'u2' })
+    expect(r.pushes).toEqual([
+      { pr: 1, sha: 'a1', base: 'develop' }, { pr: 2, sha: 'b1', base: 'develop' }, { pr: 3, sha: 'c1', base: 'develop' },
+    ])
     const merged = r.click('feature', 'merged:2')
     expect(jobs(merged.commands)).toEqual([])
     expect(r.pr(1).restack).toBeNull()
@@ -1061,15 +1089,9 @@ describe('stack engine: independent PRs', () => {
   it('with a final combined PR: units target a feature branch, then one PR takes it into the base', () => {
     const r = allClean('independent:combined')
     expect(r.t.combined['api']).toMatchObject({ branch: 'feature/CHV-1-orders', base: 'develop', units: [1, 2], status: 'local', onOrigin: false })
-    r.integrate('api')
-    r.integrate('web')
-    // The feature branch goes to origin with the first push, before any unit's.
-    expect(r.click('built', 'push-stack:1').commands).toEqual([{ do: 'prepareCombined', repo: 'api', from: 'develop' }])
-    const ready = r.send({ type: 'combinedReady', repo: 'api' })
-    expect(ready.commands).toContainEqual({ do: 'work', pr: 1, newTile: true, job: { kind: 'push', base: 'feature/CHV-1-orders' } })
-    r.send({ type: 'report', pr: 1, kind: 'pushed', url: 'u1' })
-    r.click('built', 'push-stack:2')
-    r.send({ type: 'report', pr: 2, kind: 'pushed', url: 'u2' })
+    // The feature branch goes to origin before any unit's, and the units target it.
+    expect(r.integrate('api').commands[0]).toEqual({ do: 'prepareCombined', repo: 'api', from: 'develop' })
+    expect(r.pushes).toEqual([{ pr: 1, sha: 'a1', base: 'feature/CHV-1-orders' }, { pr: 2, sha: 'b1', base: 'feature/CHV-1-orders' }])
     r.click('feature', 'merged:1')
     expect(r.card('push')).toBeUndefined()
     r.click('feature', 'merged:2')
@@ -1081,9 +1103,7 @@ describe('stack engine: independent PRs', () => {
     r.click('feature', 'merged-final:api')
     // web has a final PR of its own.
     expect(r.t.phase).not.toBe('done')
-    r.click('built', 'push-all')
-    r.send({ type: 'combinedReady', repo: 'web' })
-    r.send({ type: 'report', pr: 3, kind: 'pushed', url: 'u3' })
+    r.integrate('web')
     r.click('feature', 'merged:3')
     r.click('push', 'open-final')
     r.send({ type: 'combinedOpened', repo: 'web', url: 'w9' })
@@ -1091,16 +1111,18 @@ describe('stack engine: independent PRs', () => {
     expect(r.t.phase).toBe('done')
   })
 
-  it('stops a push when the feature branch could not be pushed', () => {
-    const r = allClean('independent:combined')
+  it('stops a push when the feature branch could not be pushed, and tries again only when told', () => {
+    const r = allClean('independent:combined', { holdPushes: true })
     r.integrate('api')
-    r.integrate('web')
-    r.click('built', 'push-stack:1')
-    r.send({ type: 'combinedReady', repo: 'api', error: 'rejected' })
+    const res = r.send({ type: 'combinedReady', repo: 'api', error: 'rejected' })
+    expect(res.commands.some((c) => c.do === 'prepareCombined')).toBe(false)
     expect(r.pr(1).pushAllowed).toBe(false)
-    expect(r.t.combined['api']!.onOrigin).toBe(false)
+    expect(r.t.combined['api']).toMatchObject({ onOrigin: false, failed: 'rejected' })
     expect(r.t.log.at(-1)!.text).toMatch(/could not push feature\/CHV-1-orders: rejected/)
+    expect(r.send({ type: 'tick' }).commands.some((c) => c.do === 'prepareCombined')).toBe(false)
+    expect(r.send({ type: 'pushNow' }).commands).toContainEqual({ do: 'prepareCombined', repo: 'api', from: 'develop' })
   })
+
 })
 
 describe('stack engine: a single PR of agent commits', () => {
@@ -1156,35 +1178,24 @@ describe('stack engine: a single PR of agent commits', () => {
     const r = allClean()
     const sha = assembled(r, 'api', [1, 2])
     expect(r.t.combined['api']!.commits.map((c) => c.unit)).toEqual([1, 2])
-    // web is not assembled yet: nothing to push.
-    expect(r.card('built')).toBeUndefined()
-    assembled(r, 'web', [3])
-    const card = r.card('built')!
-    expect(card.actions.map((a) => [a.id, a.label])).toEqual([
-      ['change', 'Change…'], ['push-single:api', 'Push & open the api PR'], ['push-single:web', 'Push & open the web PR'],
-    ])
-    expect(card.body).toContain('- api: `feature/CHV-1-orders` into `develop`, one commit per unit')
-    expect(cardsFor(r.t).some((c) => c.kind === 'push')).toBe(false)
-    expect(r.click('built', 'push-single:api').commands).toEqual([{ do: 'pushCombined', repo: 'api', sha, expect: null }])
-    r.send({ type: 'combinedPushed', repo: 'api', sha, url: 'https://github.com/o/api/pull/3' })
-    expect(r.t.combined['api']).toMatchObject({ status: 'pushed', prUrl: 'https://github.com/o/api/pull/3', pushedSha: sha })
-    expect(r.t.prs.filter((p) => p.index < 3).map((p) => [p.status, p.prUrl])).toEqual([
-      ['pushed', 'https://github.com/o/api/pull/3'], ['pushed', 'https://github.com/o/api/pull/3'],
-    ])
+    // api goes up at once; web is not assembled yet.
+    expect(r.pushes).toEqual([{ pr: 0, sha, base: 'api' }])
+    expect(r.t.combined['api']).toMatchObject({ status: 'pushed', prUrl: 'https://bitbucket.org/acme/api/pull-requests/1', pushedSha: sha })
+    expect(r.t.prs.filter((p) => p.index < 3).map((p) => p.status)).toEqual(['pushed', 'pushed'])
+    expect(r.t.prs.some((p) => p.work === 'pushing')).toBe(false)
     expect(r.card('feature')!.actions.map((a) => a.id)).toContain('merged-final:api')
     expect(r.card('feature')!.actions.map((a) => a.id)).not.toContain('merged:1')
   })
 
-  it('assembles again when the base moves, and offers to update the pushed PR with a lease on what it held', () => {
+  it('assembles again when the base moves, and updates the pushed PR with a lease on what it held', () => {
     const r = allClean()
     const first = assembled(r, 'api', [1, 2])
     assembled(r, 'web', [3])
-    r.click('built', 'push-single:api')
-    r.send({ type: 'combinedPushed', repo: 'api', sha: first, url: 'u' })
-    expect(kinds(r.send({ type: 'baseMoved', repo: 'api', commits: 1, conflict: false }).commands)).toContain('integrate')
+    expect(jobs(r.send({ type: 'baseMoved', repo: 'api', commits: 1, conflict: false }).commands)).toEqual([{ pr: 1, job: 'restack' }])
+    r.send({ type: 'report', pr: 1, kind: 'restacked', sha: 'a2', evidence: 'ok', git: { head: 'a2', clean: true, diffChanged: false } })
+    expect(kinds(r.send({ type: 'report', pr: 2, kind: 'restacked', sha: 'b2', evidence: 'ok', git: { head: 'b2', clean: true, diffChanged: false } }).commands)).toContain('integrate')
     const second = assembled(r, 'api', [1, 2])
-    expect(r.card('built')!.actions.find((a) => a.id === 'push-single:api')!.label).toBe('Push the api update')
-    expect(r.click('built', 'push-single:api').commands).toEqual([{ do: 'pushCombined', repo: 'api', sha: second, expect: first }])
+    expect(r.pushes.at(-1)).toEqual({ pr: 0, sha: second, base: `api over ${first}` })
   })
 
   it('on a clash with the base, rebases that unit; between units, stacks the later on the earlier', () => {
@@ -1196,17 +1207,15 @@ describe('stack engine: a single PR of agent commits', () => {
 
   it('is done when every repo\'s single PR is merged', () => {
     const r = allClean()
-    const shas = { api: assembled(r, 'api', [1, 2]), web: assembled(r, 'web', [3]) }
-    for (const repo of ['api', 'web'] as const) {
-      r.click('built', `push-single:${repo}`)
-      r.send({ type: 'combinedPushed', repo, sha: shas[repo], url: `u-${repo}` })
-    }
+    assembled(r, 'api', [1, 2])
+    assembled(r, 'web', [3])
     r.click('feature', 'merged-final:api')
     expect(r.t.prs.filter((p) => p.index < 3).every((p) => p.status === 'merged')).toBe(true)
     expect(r.t.phase).not.toBe('done')
     r.click('feature', 'merged-final:web')
     expect(r.t.phase).toBe('done')
   })
+
 })
 
 describe('stack engine: never idle without saying why', () => {
@@ -1336,13 +1345,15 @@ describe('stack engine: never idle without saying why', () => {
     expect(r.t.stall ?? null).toBeNull()
   })
 
-  it('says plainly when it is ready to push', () => {
+  it('says on one card what it pushed, once it is up', () => {
     const r = allClean()
     r.integrate('api')
     r.integrate('web')
-    expect(r.card('built')!.title).toBe('CHV-1 is ready to push: look it over')
-    expect(r.card('feature')!.body).toContain('Ready to push')
+    expect(r.card('pushed')!.title).toBe('CHV-1: 3 branch(es) pushed, waiting for review and merge')
+    expect(cardsFor(r.t).filter((c) => c.kind === 'pushed')).toHaveLength(1)
+    expect(r.card('stalled')).toBeUndefined()
   })
+
 })
 
 describe('stack engine: questions up front, decisions during the build, the user\'s look at the end', () => {
@@ -1400,27 +1411,23 @@ describe('stack engine: questions up front, decisions during the build, the user
     return r
   }
 
-  it('shows the built work for the user to look over before anything is pushed, with the agents\' own calls', () => {
+  it('shows the pushed work for the user to look over, with the agents\' own calls', () => {
     const r = rig()
     r.approve()
     r.clean(1, 'a1')
-    expect(r.card('built')).toBeUndefined()
+    expect(r.card('pushed')).toBeUndefined()
     const b = built()
-    const card = b.card('built')!
-    expect(card.title).toBe('CHV-1 is ready to push: look it over')
-    expect(card.body).toContain('**CHV-1-2 Orders API**')
+    const card = b.card('pushed')!
+    expect(card.body).toContain('- CHV-1-2 `feature/CHV-1-2-orders-api` into `feature/CHV-1-1-orders-table`')
     expect(card.body).toContain('- CHV-1-2: Totals round half up (the plan gives no rounding; the API rounds that way)')
-    expect(card.actions).toEqual([
-      { id: 'change', label: 'Change…', needsText: true, primary: true }, { id: 'push-all', label: 'Push all & open PRs' },
-      { id: 'push-stack:1', label: 'Push the lane from CHV-1-1' }, { id: 'push-stack:3', label: 'Push the lane from CHV-1-3' },
-    ])
+    expect(card.actions).toEqual([{ id: 'change', label: 'Change…', needsText: true }])
     expect(b.t.log.some((l) => l.who === 'coder' && l.text.startsWith('decided: Totals round half up'))).toBe(true)
   })
 
   it('sends a change the user names to that PR\'s coder, then tests, reviews and restacks it again', () => {
     const r = built()
-    expect(r.click('built', 'change', { text: 'make it faster' }).notice).toMatch(/say which PR/)
-    const res = r.click('built', 'change', { text: 'CHV-1-1: add an index on orders.created_at' })
+    expect(r.click('pushed', 'change', { text: 'make it faster' }).notice).toMatch(/say which PR/)
+    const res = r.click('pushed', 'change', { text: 'CHV-1-1: add an index on orders.created_at' })
     expect(jobs(res.commands)).toEqual([{ pr: 1, job: 'change' }])
     expect(res.commands).toContainEqual(expect.objectContaining({ do: 'work', pr: 1, job: { kind: 'change', text: 'CHV-1-1: add an index on orders.created_at' } }))
     expect(r.pr(1)).toMatchObject({ status: 'coding', work: 'coding', review: null, changing: true, changes: [] })

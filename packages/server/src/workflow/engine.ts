@@ -87,6 +87,8 @@ export type EngineEvent =
   | { type: 'headMoved'; pr: number; sha: string }
   /** A PR with a restack pending already sits on what it would be rebased onto (git merge-base): nothing to do. */
   | { type: 'onTop'; pr: number; base: string }
+  /** Push what is ready now, a lane (from `pr`) or every lane: the orchestrator's manual override. */
+  | { type: 'pushNow'; pr?: number }
   /** Restack a PR now, whatever its restack card says (the orchestrator's ticket_action restack). */
   | { type: 'restackNow'; pr: number }
   /** units: the ones that would conflict with the moved base; head: the base's new head. */
@@ -96,7 +98,9 @@ export type EngineEvent =
   | { type: 'combinedOpened'; repo: string; url: string; byHand?: boolean }
   /** A single PR's assembled branch pushed (and its PR opened, the first time: url), or not (error). */
   | { type: 'combinedPushed'; repo: string; sha: string; url?: string; byHand?: boolean; error?: string }
-  | { type: 'merged'; pr: number }
+  | { type: 'merged'; pr: number; into?: number | null }
+  /** tring pushed a lane's branch (and opened or pointed its PR: url), or could not (error). */
+  | { type: 'lanePushed'; pr: number; sha: string; url?: string | null; byHand?: boolean; error?: string }
   | { type: 'tileClosed'; role: 'coder'; pr: number }
   | { type: 'activity'; pr: number }
   /**
@@ -183,6 +187,12 @@ export type Command =
     assemble?: Array<{ unit: number; from: string; head: string; message: string }> }
   /** Push a single PR's assembled branch (replacing `expect` if it was pushed before) and open its PR the first time. */
   | { do: 'pushCombined'; repo: string; sha: string; expect: string | null }
+  /**
+   * tring pushes a lane's branch itself (never a coder): `sha` to origin's branch of
+   * the same name, with --force-with-lease on what is there, then opens its PR into
+   * `base`, or points the one it has there. Guarded in the runner (guard.ts).
+   */
+  | { do: 'pushLane'; pr: number; sha: string; base: string }
   /** Push the combined PR's feature branch to origin, made from `from` on origin. */
   | { do: 'prepareCombined'; repo: string; from: string }
   /** Open the final PR: the combined PR's branch into its base. */
@@ -293,7 +303,6 @@ function updateLanes(t: Ticket, repo: string, env: EngineEnv): void {
   const left: string[] = []
   for (const root of roots) {
     if (root.restack?.approved) continue
-    if (atLeast(root, 'pushed')) { left.push(keyOf(t, root.index)); continue }
     const lane = t.prs.filter((p) => { for (let q: StackPr | null = p; q; q = parentOf(t, q)) if (q === root) return true; return false })
     // A paused lane is restacked too: work handed to it resumes it (housekeep).
     if (lane.some((p) => p.work !== 'idle' || p.reviewing || p.flags.blocked)) { later = true; continue }
@@ -506,8 +515,34 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       const pr = prOf(t, e.pr)
       if (!pr) return `no PR ${e.pr}`
       if (pr.headSha === e.sha) return 'unchanged'
+      // A pushed PR changed outside a restack (a fix, a change): reviewed again before tring pushes it again.
+      if (pr.status === 'pushed' && pr.work !== 'restacking' && pr.work !== 'pushing' && e.sha !== pr.pushedSha) {
+        pr.status = 'coding'
+        if (pr.work === 'idle') pr.work = 'coding'
+        pr.review = null
+        log(t, env, pr.index, 'tring', `its pushed branch moved to ${e.sha.slice(0, 8)}: it is tested and reviewed again before it is pushed again`)
+      }
       // A change the user asked for carries on up the stack without asking again.
       moved(t, pr, e.sha, !!pr.changing, env, out)
+      return null
+    }
+
+    case 'lanePushed': {
+      const pr = prOf(t, e.pr)
+      if (!pr || pr.work !== 'pushing') return 'no push was under way'
+      pr.work = 'idle'
+      pr.pushAllowed = false
+      if (e.error) {
+        pr.flags.blocked = `tring could not push ${pr.branch}: ${e.error}`
+        log(t, env, pr.index, 'tring', pr.flags.blocked)
+        return null
+      }
+      pr.status = 'pushed'
+      pr.pushedSha = e.sha
+      pr.flags.repush = false
+      if (e.url) pr.prUrl = e.url
+      log(t, env, pr.index, 'tring', `pushed ${pr.branch} (${e.sha.slice(0, 8)})${e.url ? (e.byHand ? `; open its PR: ${e.url}` : `: ${e.url}`) : ''}`)
+      if (pr.coder) out.push({ do: 'closeCoder', pr: pr.index })
       return null
     }
 
@@ -517,6 +552,21 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       pr.restack = null
       pr.baseSha = e.base
       log(t, env, pr.index, 'tring', `already on ${e.base.slice(0, 8)}: nothing to restack`)
+      return null
+    }
+
+    case 'pushNow': {
+      if (!t.prs.length) return 'nothing to push: no PR is built yet'
+      const lanes = e.pr !== undefined ? [prOf(t, e.pr)].filter((x): x is StackPr => !!x) : t.prs.filter((p) => parentOf(t, p) === null)
+      const want = lanes.flatMap((root) => lanePrs(t, root.index)).filter((p) => p.status !== 'merged' && (!atLeast(p, 'pushed') || p.flags.repush || p.headSha !== p.pushedSha))
+      const ok = want.filter((p) => atLeast(p, 'review-clean') && !p.restack && !p.flags.blocked)
+      if (!ok.length) {
+        return want.length ? `nothing is ready to push: ${want.map((p) => `${keyOf(t, p.index)} is ${p.status}${p.restack ? ', needs restack' : ''}${p.flags.blocked ? ', blocked' : ''}`).join('; ')}`
+          : 'everything is pushed already'
+      }
+      for (const p of ok) p.pushAllowed = true
+      for (const c of Object.values(t.combined)) c.failed = null
+      log(t, env, null, 'user', `push ${ok.map((p) => keyOf(t, p.index)).join(', ')}`)
       return null
     }
 
@@ -544,6 +594,7 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       const c = t.combined[e.repo]
       if (!c || c.onOrigin !== 'pushing') return `no feature branch is being pushed for ${e.repo}`
       c.onOrigin = !e.error
+      c.failed = e.error ?? null
       log(t, env, null, 'tring', e.error ? `could not push ${c.branch}: ${e.error}` : `pushed ${c.branch}, which the ${e.repo} PRs target`)
       if (e.error) for (const p of unitsIn(t, e.repo)) if (p.pushAllowed && p.work === 'idle') p.pushAllowed = false
       return null
@@ -554,10 +605,12 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       if (!c || c.onOrigin !== 'pushing') return `no single PR is being pushed for ${e.repo}`
       if (e.error) {
         c.onOrigin = !!c.pushedSha
+        c.failed = e.error
         log(t, env, null, 'tring', `could not push ${c.branch}: ${e.error}`)
         return null
       }
       c.onOrigin = true
+      c.failed = null
       c.pushedSha = e.sha
       if (c.status === 'local') {
         c.status = 'pushed'
@@ -588,7 +641,8 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       if (pr.status === 'merged') return 'already merged'
       pr.status = 'merged'
       pr.work = 'idle'
-      log(t, env, pr.index, 'user', 'merged')
+      if (e.into != null) pr.mergedInto = e.into
+      log(t, env, pr.index, e.into != null ? 'tring' : 'user', e.into != null ? `merged into ${keyOf(t, e.into)}` : 'merged')
       if (pr.coder) out.push({ do: 'closeCoder', pr: pr.index })
       for (const c of childrenOf(t, pr.index)) {
         if (c.status === 'merged' || !c.worktree) continue
@@ -722,11 +776,11 @@ function report(t: Ticket, e: Extract<EngineEvent, { type: 'report' }>, env: Eng
       pr.baseSha = parent ? parent.headSha : e.git.base ?? null
       pr.restack = null
       pr.work = 'idle'
-      if (e.git.diffChanged && atLeast(pr, 'tests-passing') && !atLeast(pr, 'pushed')) {
+      if (e.git.diffChanged && atLeast(pr, 'tests-passing') && pr.status !== 'merged') {
         // Its own change is different now, so its review no longer holds as it is. A PR
         // that was review-clean is looked at again only where the rebase changed it.
         const after = { base: pr.baseSha ?? '', head: e.git.head }
-        const narrow = env.settings.requireFreshReview && pr.status === 'review-clean' && !!pr.review &&
+        const narrow = env.settings.requireFreshReview && (pr.status === 'review-clean' || pr.status === 'pushed') && !!pr.review &&
           !!before.base && !!before.head && !!after.base
         pr.status = env.settings.requireFreshReview ? 'tests-passing' : 'review-clean'
         if (narrow) pr.restackReview = { before, after }
@@ -1166,6 +1220,39 @@ function settle(t: Ticket): void {
   else if (t.phase === 'integrating' && t.prs.some((p) => !atLeast(p, 'review-clean'))) t.phase = 'building'
 }
 
+/**
+ * Pushes a repo's lanes as soon as they are ready, without waiting for other
+ * repos or a click: every unit review-clean and idle, the repo's integration
+ * check passing on the heads as they are (when it runs), and no conflict with a
+ * moved base. A pushed lane whose head has moved since (a restack, a reviewed
+ * fix) goes up again. A single PR is pushed whole. Opening PRs and merging into
+ * the base stay with the user.
+ */
+function autoPush(t: Ticket, env: EngineEnv, out: Command[]): void {
+  for (const repo of t.repos) {
+    const units = unitsIn(t, repo.id)
+    if (!units.length) continue
+    if (units.some((p) => !atLeast(p, 'review-clean') || p.work !== 'idle' || p.reviewing || p.restack || p.flags.blocked || p.changes?.length)) continue
+    if (t.integrationCheck && !integrationPassing(t, repo.id)) continue
+    if (t.baseMoved[repo.id]?.conflict) continue
+    // A push that failed waits for the user's word (pushNow), not a retry on every step.
+    if (t.combined[repo.id]?.failed) continue
+    if (t.strategy === 'single') {
+      const c = t.combined[repo.id]
+      const i = t.integration[repo.id]
+      if (!c || c.status === 'merged' || c.onOrigin === 'pushing' || !i?.sha || i.sha === c.pushedSha) continue
+      c.onOrigin = 'pushing'
+      out.push({ do: 'pushCombined', repo: repo.id, sha: i.sha, expect: c.pushedSha ?? null })
+      log(t, env, null, 'tring', `pushing the ${repo.id} single PR: it is reviewed and tested together`)
+      continue
+    }
+    const due = units.filter((p) => !p.pushAllowed && p.headSha && (!atLeast(p, 'pushed') || p.flags.repush || p.headSha !== (p.pushedSha ?? p.headSha)))
+    if (!due.length) continue
+    for (const p of due) p.pushAllowed = true
+    log(t, env, null, 'tring', `pushing ${repo.id}: ${due.map((p) => keyOf(t, p.index)).join(', ')} (reviewed and tested together)`)
+  }
+}
+
 /** How long a ticket may sit with nothing at work, queued or waiting on the user before the watchdog acts. */
 export const STALL_MS = 3 * 60_000
 
@@ -1326,7 +1413,7 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
 
   // Changes the user asked for once the work was built: coded, then tested and reviewed again.
   for (const p of order) {
-    if (!ready(p) || p.work !== 'idle' || p.reviewing || p.restack || !p.changes?.length || atLeast(p, 'pushed')) continue
+    if (!ready(p) || p.work !== 'idle' || p.reviewing || p.restack || !p.changes?.length) continue
     if (!take(!p.coder)) continue
     const text = p.changes.join('\n\n')
     p.changes = []
@@ -1382,7 +1469,9 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
     }
   }
 
-  // Pushes the user allowed, bottom up. A final PR's feature branch goes to origin first.
+  autoPush(t, env, out)
+
+  // Pushes, bottom up, by tring itself. A final PR's feature branch goes to origin first.
   for (const p of order) {
     if (!ready(p) || !p.pushAllowed || p.work !== 'idle' || !pushable(t, p)) continue
     const combined = t.combined[repoOf(t, p)!.id]
@@ -1393,8 +1482,11 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
       }
       continue
     }
-    if (!take(!p.coder)) continue
-    work(p, 'pushing', { kind: 'push', base: pushBase(t, p) })
+    if (!p.headSha) continue
+    // No agent: tring pushes the branch itself.
+    p.work = 'pushing'
+    p.lastActivity = env.now
+    out.push({ do: 'pushLane', pr: p.index, sha: p.headSha, base: pushBase(t, p) })
   }
 
   // New coders, once what they wait on has its interface.
@@ -1434,7 +1526,7 @@ export interface CardAction {
 
 export interface CardSpec {
   id: string
-  kind: 'plan' | 'finding' | 'review' | 'restack' | 'blocked' | 'push' | 'amendment' | 'feature' | 'integration' | 'ask' | 'built' | 'stalled'
+  kind: 'plan' | 'finding' | 'review' | 'restack' | 'blocked' | 'push' | 'amendment' | 'feature' | 'integration' | 'ask' | 'built' | 'stalled' | 'pushed'
   prIndex?: number
   /** An ask card's planning question (InterviewQuestion.n). */
   question?: number
@@ -1478,6 +1570,16 @@ export function cardsFor(t: Ticket): CardSpec[] {
       id: `${t.id}:built:${t.prs.map((p) => `${p.index}.${(p.headSha ?? '').slice(0, 7)}`).join('-')}`, kind: 'built',
       title: `${t.localKey} is ready to push: look it over`, body: builtBody(t),
       actions: [{ id: 'change', label: 'Change…', needsText: true, primary: true }, ...pushActions(t)],
+    })
+  }
+
+  const up = t.prs.filter((p) => p.status === 'pushed')
+  if (up.length && !t.prs.some((p) => p.work === 'pushing')) {
+    cards.push({
+      id: `${t.id}:pushed:${up.map((p) => `${p.index}.${(p.pushedSha ?? p.headSha ?? '').slice(0, 7)}`).join('-')}`, kind: 'pushed',
+      title: `${t.localKey}: ${up.length} branch(es) pushed, waiting for review and merge`,
+      body: pushedBody(t, up),
+      actions: [{ id: 'change', label: 'Change…', needsText: true }],
     })
   }
 
@@ -1757,12 +1859,14 @@ const repoOf = (t: Ticket, p: StackPr): TicketRepo | undefined => t.repos.find((
 /** The PR it sits on now: its `below`, unless that is merged (then the base branch: null). */
 export function parentOf(t: Ticket, p: StackPr): StackPr | null {
   const below = plannedOf(t, p)?.below
-  const parent = below != null ? prOf(t, below) : undefined
+  let parent = below != null ? prOf(t, below) : undefined
+  // Merged into the PR below it: what sat on it sits on that one now.
+  for (let n = 0; parent && parent.status === 'merged' && parent.mergedInto != null && n < t.prs.length; n++) parent = prOf(t, parent.mergedInto)
   return parent && parent.status !== 'merged' ? parent : null
 }
 
 export const childrenOf = (t: Ticket, i: number): StackPr[] =>
-  t.prs.filter((p) => plannedOf(t, p)?.below === i)
+  t.prs.filter((p) => plannedOf(t, p)?.below === i || (p.status !== 'merged' && plannedOf(t, p)?.below != null && parentOf(t, p)?.index === i && plannedOf(t, p)?.below !== i))
 
 /** What a PR waits on before it may start: the PR below it and the owners of the interfaces it uses. */
 function waitsOn(t: Ticket, i: number): number[] {
@@ -1867,7 +1971,7 @@ const LETTERS = ['A', 'B', 'C', 'D', 'E', 'F']
 export const openQuestion = (t: Ticket): Ticket['interview'][number] | undefined => t.interview.find((q) => q.answer === null)
 
 /** A PR the user's review can still change: coded and tested, not yet pushed. */
-const changeable = (p: StackPr): boolean => atLeast(p, 'tests-passing') && !atLeast(p, 'pushed')
+const changeable = (p: StackPr): boolean => atLeast(p, 'tests-passing') && p.status !== 'merged'
 
 /** The user's change for a built PR: made by its coder once it is free (schedule). */
 function askChange(t: Ticket, p: StackPr, text: string, env: EngineEnv): void {
@@ -1924,6 +2028,18 @@ function pushLines(t: Ticket): string[] {
     return `- ${t.localKey}-${p.index}: \`${p.branch}\` (${repoOf(t, p)?.id ?? '?'}) into \`${pushBase(t, p)}\`${below ? ` (${t.localKey}-${below.index})` : ''}` +
       (p.flags.repush ? `, rebased: updates ${p.prUrl ?? 'its PR'} with --force-with-lease` : '')
   })
+}
+
+/** What the pushed card shows: where each branch went and its PR, and the agents' own calls to check. */
+function pushedBody(t: Ticket, up: StackPr[]): string {
+  const decided = t.decisions.filter((d) => prOf(t, d.pr) && !atLeast(prOf(t, d.pr)!, 'merged'))
+  return [
+    'tring pushed these once each repo\'s lanes were reviewed and tested together. Merging into the base is yours (or your team\'s) on the forge; ' +
+      `to change something, say what (naming the PR, e.g. ${keyOf(t, up[0]!.index)}): it is coded, reviewed, tested and pushed again.`,
+    '',
+    ...up.map((p) => `- ${keyOf(t, p.index)} \`${p.branch}\` into \`${pushBase(t, p)}\`${p.prUrl ? `: ${p.prUrl}` : ''}`),
+    ...(decided.length ? ['', '**Decided by the agents while building (check these):**', ...decided.map((d) => `- ${keyOf(t, d.pr)}: ${d.decision} (${d.why})`)] : []),
+  ].join('\n')
 }
 
 /** What the built card shows: what each PR does, and the calls the agents made that the user should check. */

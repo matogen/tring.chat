@@ -102,6 +102,7 @@ const WORKFLOW_PHRASE: Record<string, string> = {
   ask: 'The planner has a question for you',
   built: 'A ticket is ready to push: look it over',
   stalled: 'A ticket is stalled and needs your decision',
+  pushed: 'tring pushed a ticket\'s branches: they are ready for review',
 }
 
 export class Notifier {

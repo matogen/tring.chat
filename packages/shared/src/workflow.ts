@@ -343,6 +343,10 @@ export interface StackPr {
    * whole PR again. `before` is what was reviewed, `after` what it is now.
    */
   restackReview?: { before: { base: string; head: string }; after: { base: string; head: string } } | null
+  /** What tring last pushed of its branch: a head that differs is pushed again once it is reviewed. */
+  pushedSha?: string | null
+  /** Merged into the branch of the PR below it (a stacked PR), not into the base: the PRs on it sit on that one now. */
+  mergedInto?: number | null
 }
 
 /**
@@ -519,5 +523,7 @@ export interface CombinedPr {
   onOrigin: boolean | 'pushing'
   /** A single PR: the assembled head last pushed, which the next push replaces only if it is still there. */
   pushedSha?: string | null
+  /** tring's last push of it failed, why: it is not tried again by itself until the user says push. */
+  failed?: string | null
   prUrl: string | null
 }
