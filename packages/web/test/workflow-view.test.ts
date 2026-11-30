@@ -111,9 +111,9 @@ describe('workflow cards', () => {
     expect(v).toEqual({
       pinned: false, heading: 'Plan for CHV-9: 3 PR(s)', body: '**CHV-9-1** table', picker: null,
       buttons: [
-        { id: 'approve', label: 'Approve', primary: true, input: 'none' },
-        { id: 'revise', label: 'Change…', primary: false, input: 'text' },
-        { id: 'agents', label: 'Agents', primary: false, input: 'value', min: 4, max: 16, value: 6 },
+        { id: 'approve', label: 'Approve', primary: true, input: 'none', keyed: false },
+        { id: 'revise', label: 'Change…', primary: false, input: 'text', keyed: false },
+        { id: 'agents', label: 'Agents', primary: false, input: 'value', keyed: false, min: 4, max: 16, value: 6 },
       ],
     })
     expect(workflowCard(item({ kind: 'feature', title: 'CHV-9 Orders' })).pinned).toBe(true)
@@ -198,5 +198,30 @@ describe('the stack rail and tab badge', () => {
   it('titles the work view with the ticket, its strategy and its phase', () => {
     expect(workTitle(view([], { strategy: 'single', phase: 'awaiting-approval' }))).toBe('CHV-9 · single PR · awaiting approval')
     expect(workTitle(view([], { strategy: null, phase: 'planning' }))).toBe('CHV-9 · planning')
+  })
+})
+
+describe('workflow cards: what a digit key presses', () => {
+  it('never the plan\'s approval or Cancel ticket, which take a click', () => {
+    const v = workflowCard(item({
+      id: 't1:plan:v1',
+      actions: [
+        { id: 'approve', label: 'Approve plan', primary: true, choices: [{ value: 'stacked', label: 'Stacked PRs' }, { value: 'single', label: 'Single PR' }], selected: 'stacked' },
+        { id: 'revise', label: 'Change…', needsText: true },
+        { id: 'cancel', label: 'Cancel ticket' },
+        { id: 'agents', label: 'Agents', needsValue: { min: 4, max: 16, value: 4 } },
+      ],
+    }))
+    expect(v.buttons.map((b) => [b.id, b.keyed])).toEqual([['approve', false], ['revise', false], ['cancel', false], ['agents', false]])
+  })
+
+  it('still the plain buttons of other cards', () => {
+    const v = workflowCard(item({ id: 't1:finding', actions: [{ id: 'fix', label: 'Fix it' }, { id: 'skip', label: 'Skip…', needsText: true }] }))
+    expect(v.buttons.map((b) => [b.id, b.keyed])).toEqual([['fix', true], ['skip', false]])
+  })
+
+  it('never what pushes, opens the final PR or cleans up', () => {
+    const v = workflowCard(item({ id: 't1:push', actions: ['push', 'push-single', 'open-final', 'cleanup', 'later'].map((id) => ({ id, label: id })) }))
+    expect(v.buttons.filter((b) => b.keyed).map((b) => b.id)).toEqual(['later'])
   })
 })

@@ -146,4 +146,47 @@ describe('a workflow card\'s button over the socket', () => {
     expect(inbox.get('t1:plan:v1')).toBeDefined()
     ws.close()
   })
+
+  it('switching tabs, changing focus, dismissing and reconnecting answer nothing on a plan card', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'tring-wf-tabs-'))
+    const pm = await ProjectManager.open({ url: 'http://127.0.0.1:0', scrollback: 50, idleMs: 200, statePath: path.join(dir, 'projects.json') })
+    const home = pm.createProject('GENERAL', dir)
+    const other = pm.createProject('CHV-2900 Other', dir, false)
+    const inbox = new Inbox()
+    const plan = wf('t1:plan:v1', {
+      actions: [
+        { id: 'approve', label: 'Approve plan', primary: true, choices: [{ value: 'independent', label: 'Independent PRs' }, { value: 'stacked', label: 'Stacked PRs' }, { value: 'single', label: 'Single PR' }], selected: 'stacked' },
+        { id: 'revise', label: 'Change…', needsText: true },
+        { id: 'cancel', label: 'Cancel ticket' },
+      ],
+    })
+    inbox.syncWorkflow([plan])
+    const acts: unknown[] = []
+    const hub = new Hub({ pm, inbox, token: null, workflow: { act: async (...a) => { acts.push(a); return null }, ticketViews: () => [] } })
+    const server = createServer()
+    hub.attach(new WebSocketServer({ server, verifyClient: upgradeGuard(createOriginCheck()) }))
+    await new Promise<void>((res) => server.listen(0, '127.0.0.1', res))
+    rigs.push({ pm, server, hub })
+    const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}`
+    const connect = async (): Promise<WebSocket> => {
+      const ws = new WebSocket(url)
+      await new Promise((res) => ws.on('open', res))
+      ws.send(JSON.stringify({ type: 'hello' }))
+      return ws
+    }
+    let ws = await connect()
+    // What a click on another tab and back sends, and what leaving the window does.
+    for (const projectId of [other, home, other]) ws.send(JSON.stringify({ type: 'activateProject', projectId }))
+    ws.send(JSON.stringify({ type: 'focus', id: null }))
+    ws.send(JSON.stringify({ type: 'presence', active: false }))
+    // A dismissal or a deny from a card view that went away is not how a ticket's card is answered either.
+    for (const decision of ['terminal', 'deny']) ws.send(JSON.stringify({ type: 'answer', itemId: 't1:plan:v1', decision }))
+    ws.close()
+    ws = await connect()
+    ws.send(JSON.stringify({ type: 'activateProject', projectId: home }))
+    await new Promise((r) => setTimeout(r, 200))
+    expect(acts).toEqual([])
+    expect(inbox.get('t1:plan:v1')).toMatchObject({ kind: 'workflow', actions: plan.actions })
+    ws.close()
+  })
 })

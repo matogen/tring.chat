@@ -100,6 +100,14 @@ export interface WorkflowButton {
   primary: boolean
   /** What it asks for before it is sent: nothing, words, or a number. */
   input: 'none' | 'text' | 'value'
+  /**
+   * Whether a digit key presses it (1-9, in order, on a focused card). Not for
+   * what starts, ends or publishes something (UNKEYED): approving the plan,
+   * cancelling the ticket, pushing, opening the final PR, cleaning up. The
+   * panel moves the focus to a card by itself (when the one you were on goes
+   * away), and a digit meant for somewhere else must not answer for you.
+   */
+  keyed: boolean
   min?: number
   max?: number
   value?: number
@@ -137,6 +145,9 @@ export function pickerValue(p: PickerView, selected: string, optionChecked: bool
 
 const phrase = (label: string): string => label === 'Single PR' ? 'a single PR' : label.replace(/^\w/, (c) => c.toLowerCase())
 
+/** The actions that take a click or a tap, never a digit key (WorkflowButton.keyed). */
+const UNKEYED = new Set(['approve', 'cancel', 'push', 'push-single', 'open-final', 'cleanup'])
+
 export function workflowCard(item: InboxItem): WorkflowCardView {
   const pick = (item.actions ?? []).find((a) => a.choices?.length)
   return {
@@ -153,8 +164,11 @@ export function workflowCard(item: InboxItem): WorkflowCardView {
       option: pick.option ?? null,
     } : null,
     buttons: (item.actions ?? []).map((a): WorkflowButton => a.needsValue
-      ? { id: a.id, label: a.label, primary: !!a.primary, input: 'value', min: a.needsValue.min, max: a.needsValue.max, value: a.needsValue.value }
-      : { id: a.id, label: a.label, primary: !!a.primary, input: a.needsText ? 'text' : 'none' }),
+      ? { id: a.id, label: a.label, primary: !!a.primary, input: 'value', keyed: false, min: a.needsValue.min, max: a.needsValue.max, value: a.needsValue.value }
+      : {
+          id: a.id, label: a.label, primary: !!a.primary, input: a.needsText ? 'text' : 'none',
+          keyed: !a.needsText && a !== pick && !UNKEYED.has(a.id),
+        }),
   }
 }
 

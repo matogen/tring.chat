@@ -62,8 +62,11 @@ export class Hub {
     const pm = opts.pm
     pm.onChange = () => {
       // A killed or deleted session never sends `exit` here, and its cards
-      // would otherwise wait for an agent that no longer exists.
-      opts.inbox?.drop((i) => !pm.findSession(i.sessionId))
+      // would otherwise wait for an agent that no longer exists. Not a
+      // ticket's cards: they belong to no tile (sessionId ''), and go when
+      // the ticket moves on (Inbox.syncWorkflow). Dropped here, every tab
+      // switch took the plan card away until the ticket next changed.
+      opts.inbox?.drop((i) => i.kind !== 'workflow' && i.kind !== 'feature' && !pm.findSession(i.sessionId))
       for (const id of opts.inbox?.settlingSessions() ?? []) if (!pm.findSession(id)) opts.inbox?.cancelReply(id)
       this.broadcastState()
     }

@@ -601,14 +601,15 @@ export class InboxPanel {
         }
       })
       if (picker && b.id === picker.action) pickerButton = btn
-      if (b.input === 'none') plain.push(btn)
+      if (b.keyed) plain.push(btn)
       actions.append(btn)
     }
     foot.append(actions, ask)
     root.append(head, main, foot)
     return {
       item, root, sig: cardSignature(item), paintHeader: () => {},
-      // 1-9 press the card's buttons that need nothing more, in order.
+      // 1-9 press the card's buttons that need nothing more, in order; never
+      // the plan's approval or Cancel ticket (WorkflowButton.keyed).
       key: (e) => {
         const n = Number(e.key)
         if (n >= 1 && n <= 9 && plain[n - 1]) { plain[n - 1]!.click(); return true }
