@@ -9,11 +9,16 @@ import { interviewLines, localKeyOf } from './tickets.ts'
  * local ticket, which it can read again at any time with `stack_brief`.
  */
 
-const RULES = `Rules of this ticket (tring enforces them; a refused tool call says why):
+/** A coder's rules. Its own branch it may push, except a single PR's unit, whose branch tring keeps local. */
+const rules = (t: Ticket): string => `Rules of this ticket (tring enforces them; a refused tool call says why):
 - You work in your own worktree only. One agent per worktree.
 - You may edit only the files your PR owns. For anything else, call \`request_change\` to ask the PR that owns it.
 - Never create, edit or comment on tickets in any tracker (Goby, Jira, GitHub issues). tring keeps local tickets.
-- Never push, open a PR, merge or rebase unless tring tells you to. Pushes are held until your PR is reviewed and the user says push.
+${t.strategy === 'single' ? `- Commit as you go, on your own branch. Never push: tring pushes the single PR.
+- Never open a PR, merge or rebase unless tring tells you to.` : `- Commit as you go. You may push your own branch whenever you like (\`git push -u origin HEAD\`; after a rebase,
+  with --force-with-lease) until its PR is open; never another branch, and never --force. Once tring has opened
+  your PR, pushes into it wait until it is reviewed and the user says push.
+- Never open a PR, merge or rebase unless tring tells you to: tring opens your PR, once it is reviewed and the user says push.`}
 - Test as much as the project allows: unit tests always, integration and end-to-end tests where the project has them.
 - Report through the \`tring-stack\` tools, never just in words: tring only knows what you report.`
 
@@ -121,7 +126,7 @@ they look over the built work at the end. Where the brief and the plan are silen
 consistent with them, call \`record_decision\` with what you chose and why, and carry on. Call \`blocked\` only
 when going on would be destructive or wasted.
 
-${RULES}
+${rules(t)}
 
 Your local ticket, with the whole plan's context, is in \`stack_brief\`; the whole stack is in \`stack_status\`.`
 }

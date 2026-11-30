@@ -7,7 +7,7 @@ import { DEFAULT_WORKFLOW, type Plan, type PlannedPr } from '@tring/shared/workf
 import { ToolError } from '../src/orchestrator-tools.ts'
 import type { Forge } from '../src/workflow/forge.ts'
 import type { StackGit } from '../src/workflow/git.ts'
-import { WorkflowRunner, type RunnerSession } from '../src/workflow/runner.ts'
+import { tileSettings, WorkflowRunner, type RunnerSession } from '../src/workflow/runner.ts'
 import { TicketStore } from '../src/workflow/tickets.ts'
 import { cardsFor, prOf } from '../src/workflow/engine.ts'
 import { advice } from './workflow-advice.ts'
@@ -281,15 +281,56 @@ describe('WorkflowRunner: the gates', () => {
     expect(edit(path.resolve('/src/api/db/orders.sql'))).toMatchObject({ decision: 'deny', reason: expect.stringMatching(/outside your worktree/) })
   })
 
-  it('holds a push until the user lets that PR push, and never lets anyone merge', async () => {
+  it('lets a coder push its own branch until its PR is open, then holds pushes for the review and the user', async () => {
     const r = await approved()
     const coder = r.tile('CHV-9-1')!
-    expect(r.runner.gate(coder.id, 'Bash', { command: 'git push -u origin HEAD' })).toMatchObject({ decision: 'deny', reason: expect.stringMatching(/Pushing is held/) })
+    const push = (command: string) => r.runner.gate(coder.id, 'Bash', { command })
+    const branch = r.ticket().prs[0]!.branch
+    for (const ok of ['git push -u origin HEAD', 'git push', `git push origin ${branch}`, `git push origin HEAD:${branch}`,
+      'git push --force-with-lease origin HEAD', `git add -A && git commit -m "x" && git push -u origin HEAD`]) {
+      expect([ok, push(ok)]).toEqual([ok, null])
+    }
+    for (const [bad, why] of [
+      ['git push origin develop', /develop is not your branch/], ['git push --force origin HEAD', /--force is not allowed/],
+      ['git push -f', /-f is not allowed/], ['git push --all', /--all is not allowed/], ['git push upstream HEAD', /to origin, not upstream/],
+      ['git push origin --delete feat/CHV-9-2-api', /--delete is not allowed/], ['git -C ../other push', /without -C/],
+      [`git push origin HEAD:${branch} HEAD:main`, /HEAD:main is not your branch/],
+    ] as const) {
+      expect(push(bad)).toMatchObject({ decision: 'deny', reason: expect.stringMatching(why) })
+    }
+    // A commit message that says "push" is not a push.
+    expect(push('git commit -m "push the totals into the summary"')).toBeNull()
+    // Once its PR is open, what goes into it waits for the review and the user's Push.
+    await r.store.update(r.ticket().id, (t) => { t.prs[0]!.prUrl = 'https://github.com/o/r/pull/1' })
+    expect(push('git push -u origin HEAD')).toMatchObject({ decision: 'deny', reason: expect.stringMatching(/Your PR is open/) })
+    await r.store.update(r.ticket().id, (t) => { t.prs[0]!.pushAllowed = true })
+    expect(push('git push --force-with-lease')).toBeNull()
+  })
+
+  it('pre-allows a coder\'s git add, commit and push, so auto mode does not refuse them; tring\'s hook still decides the push', async () => {
+    const r = await approved()
+    const t = r.ticket()
+    expect((tileSettings(t, 'coder', 1, 'tring-hook') as { permissions: { allow: string[] } }).permissions.allow)
+      .toEqual(expect.arrayContaining(['Bash(git add:*)', 'Bash(git commit:*)', 'Bash(git push:*)']))
+    expect((tileSettings(t, 'reviewer', 1, 'tring-hook') as { permissions: { allow: string[] } }).permissions.allow).not.toContain('Bash(git push:*)')
+  })
+
+  it('keeps a single PR\'s unit branches local', async () => {
+    const r = await rig()
+    await r.runner.startTicket({ key: 'CHV-9', title: 'Orders', text: 'show orders', source: 'goby', repos: [{ path: ROOT }] })
+    await new Promise((res) => setTimeout(res, 50))
+    await r.as('CHV-9 planner')('submit_plan', { plan })
+    await r.runner.act(r.ticket().id, cardsFor(r.ticket()).find((c) => c.kind === 'plan')!.id, 'approve', undefined, 'single')
+    await new Promise((res) => setTimeout(res, 50))
+    expect(r.runner.gate(r.tile('CHV-9-1')!.id, 'Bash', { command: 'git push -u origin HEAD' })).toMatchObject({ decision: 'deny', reason: expect.stringMatching(/stays on this machine/) })
+  })
+
+  it('never lets anyone merge, or open and retarget PRs', async () => {
+    const r = await approved()
+    const coder = r.tile('CHV-9-1')!
     expect(r.runner.gate(coder.id, 'Bash', { command: 'gh pr create --draft' })).toMatchObject({ decision: 'deny' })
     expect(r.runner.gate(coder.id, 'Bash', { command: 'gh pr merge 12' })).toMatchObject({ decision: 'deny', reason: expect.stringMatching(/never merges/) })
     expect(r.runner.gate(coder.id, 'Bash', { command: 'npm test' })).toBeNull()
-    await r.store.update(r.ticket().id, (t) => { t.prs[0]!.pushAllowed = true })
-    expect(r.runner.gate(coder.id, 'Bash', { command: 'git push -u origin HEAD' })).toBeNull()
     // Opening and retargeting PRs is tring's job, with its own token.
     expect(r.runner.gate(coder.id, 'Bash', { command: 'gh pr create --draft --base develop' })).toMatchObject({ decision: 'deny', reason: expect.stringMatching(/open_pr/) })
     expect(r.runner.gate(coder.id, 'Bash', { command: 'gh pr edit 12 --base develop' })).toMatchObject({ decision: 'deny', reason: expect.stringMatching(/open_pr/) })

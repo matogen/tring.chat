@@ -98,7 +98,9 @@ interface TileRecord {
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell'])
-const PUSH = /\bgit\b[^;&|\n]*\bpush\b/
+/** `git push`, with git's own options before it (-C dir, -c k=v, --git-dir=…): not a commit message that says "push". */
+const GIT_PUSH = String.raw`\bgit((?:\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|--[\w-]+(?:=\S+)?))*)\s+push\b`
+const PUSH = new RegExp(GIT_PUSH)
 /** tring opens and retargets PRs itself (open_pr), with its own token. */
 const PR_EDIT = /\bgh\s+pr\s+(create|edit|ready)\b|\bapi\.bitbucket\.org\b/
 const MERGE = /\bgh\s+pr\s+merge\b|\bgit\b[^;&|\n]*\bmerge\b[^;&|\n]*\borigin\b/
@@ -867,13 +869,17 @@ export class WorkflowRunner implements WorkflowTools {
       if (!PUSH.test(cmd)) return null
       const pr = r.pr !== null ? prOf(t, r.pr) : undefined
       if (r.role !== 'coder' || !pr) return { decision: 'deny', reason: `A ${r.role} never pushes.` }
-      if (!pr.pushAllowed) {
+      if (pr.pushAllowed) return null
+      if (t.strategy === 'single') return { decision: 'deny', reason: 'Your unit\'s branch stays on this machine: tring pushes the single PR it is part of. Carry on.' }
+      // An open PR is what reviewers see: what goes into it waits for the review and the user's Push.
+      if (pr.prUrl) {
         return {
           decision: 'deny',
-          reason: 'Pushing is held: tring lets a push through only once your PR is review-clean, its repo passes the integration check, and the user clicks Push. Carry on with your work.',
+          reason: `Your PR is open (${pr.prUrl}): tring lets a push into it through only once it is review-clean, its repo passes the integration check, and the user clicks Push. Carry on with your work.`,
         }
       }
-      return null
+      const wrong = ownBranchPush(cmd, pr.branch)
+      return wrong ? { decision: 'deny', reason: `${wrong} You may push only your own branch, ${pr.branch}: \`git push -u origin HEAD\` (after a rebase, with --force-with-lease).` } : null
     }
     return null
   }
@@ -1297,6 +1303,36 @@ export class WorkflowRunner implements WorkflowTools {
   }
 }
 
+/**
+ * Why a shell command's `git push` is not just a push of `branch` to origin,
+ * or null when every push in it is. Run from the worktree (no -C), to origin,
+ * of HEAD or the branch itself; --force-with-lease is how a rebased branch
+ * goes up, never a bare --force, and nothing that pushes more than it.
+ */
+export function ownBranchPush(command: string, branch: string): string | null {
+  const PUSHES = new RegExp(`${GIT_PUSH}([^;&|\\n]*)`, 'g')
+  const ALLOWED = new Set(['-u', '--set-upstream', '-q', '--quiet', '-v', '--verbose', '--force-with-lease', '--no-verify', '--progress'])
+  const words = (s: string): string[] => (s.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map((w) => w.replace(/^["']|["']$/g, ''))
+  let any = false
+  for (const m of command.matchAll(PUSHES)) {
+    any = true
+    if (/(^|\s)(-C|--git-dir|--work-tree)\b/.test(m[1]!)) return 'Push from your worktree, without -C or --git-dir.'
+    const args = words(m[2]!)
+    const flags = args.filter((a) => a.startsWith('-'))
+    const bad = flags.find((f) => !ALLOWED.has(f) && !f.startsWith('--force-with-lease='))
+    if (bad) return `${bad} is not allowed here.`
+    const [remote, ...refs] = args.filter((a) => !a.startsWith('-'))
+    if (remote !== undefined && remote !== 'origin') return `Push to origin, not ${remote}.`
+    const mine = (r: string): boolean => {
+      const [src, dst] = r.includes(':') ? r.split(':') as [string, string] : [r, r === 'HEAD' ? branch : r]
+      return (src === 'HEAD' || src === branch) && (dst === branch || dst === `refs/heads/${branch}`)
+    }
+    const other = refs.find((r) => !mine(r))
+    if (other !== undefined) return `${other} is not your branch.`
+  }
+  return any ? null : 'That is not a git push this gate can read.'
+}
+
 /** A path for any shell's command line: double quotes, refused if it holds what a shell would expand. */
 function quoted(p: string): string {
   if (/["`$%]/.test(p)) throw new Error(`cannot hand ${p} to a shell safely; move tring's config directory`)
@@ -1323,7 +1359,11 @@ export function modelFlags(m: RoleModel | undefined): string {
 export function tileSettings(t: Ticket, role: Role, pr: number | null, hook: string, repo?: string): Record<string, unknown> {
   const planned = pr !== null ? t.plan?.prs.find((x) => x.index === pr) : undefined
   const commands = role === 'planner' ? [] : role === 'integrator' ? repoTests(t, repo ?? '') : planned?.tests.run ?? []
-  const allow = commands.map((c) => `Bash(${c})`)
+  // A coder commits as it goes and may push its own branch: allowed outright,
+  // so Claude Code's auto mode does not refuse them. tring's PreToolUse hook
+  // runs first, and still refuses a push that is not of its own branch.
+  const git = role === 'coder' ? ['Bash(git add:*)', 'Bash(git commit:*)', 'Bash(git push:*)'] : []
+  const allow = [...commands.map((c) => `Bash(${c})`), ...git]
   return {
     permissions: {
       allow,
