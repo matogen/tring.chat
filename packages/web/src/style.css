@@ -1468,3 +1468,8 @@ body.card-full-open .term-voice { display: none; }
 .stack-integration.failing, .stack-integration.conflict { border-style: solid; border-color: var(--red, #d33); color: var(--text); }
 .stack-integration.running { border-color: var(--amber, #d9a400); }
 .stack-final { color: var(--muted); font-size: 11px; }
+
+/* A tab opened without you (a ticket's): a mint underline until it is opened. */
+.tab.fresh:not(.active) { color: var(--text); border-bottom-color: var(--mint); animation: tab-fresh 1.2s ease-in-out 3; }
+@keyframes tab-fresh { 50% { background: var(--panel); } }
+@media (prefers-reduced-motion: reduce) { .tab.fresh { animation: none; } }

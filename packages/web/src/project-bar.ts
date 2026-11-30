@@ -28,6 +28,8 @@ export function renderBar(
   inbox: { open: boolean; count: number } = { open: false, count: 0 },
   /** Multi-PR ticket tabs, by project id: their progress, e.g. "2/5". */
   tickets: Record<string, string> = {},
+  /** Tabs that have just appeared (arrivedTabs), marked until they have been seen. */
+  fresh: ReadonlySet<string> = new Set(),
 ): void {
   container.replaceChildren()
 
@@ -41,8 +43,9 @@ export function renderBar(
     const done = p.sessions.filter((s) => s.status === 'done').length
     const tab = document.createElement('button')
     // Only one tab is active at a time, and the usage view is a tab.
-    tab.className = 'tab' + (!usageActive && p.id === viewedId ? ' active' : '')
+    tab.className = 'tab' + (!usageActive && p.id === viewedId ? ' active' : '') + (fresh.has(p.id) ? ' fresh' : '')
     tab.title = p.root
+    tab.dataset['id'] = p.id
 
     const nm = document.createElement('span')
     nm.className = 'nm'

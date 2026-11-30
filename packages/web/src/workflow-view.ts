@@ -1,4 +1,4 @@
-import type { InboxItem } from '@tring/shared/protocol'
+import type { InboxItem, ProjectInfo } from '@tring/shared/protocol'
 import {
   AGENT_ROLES, EFFORTS, MAX_AGENTS, MIN_AGENTS, STRATEGY_NAMES, type AgentRole, type PrStatus, type RoleModel, type TicketView, type WorkflowSettings,
 } from '@tring/shared/workflow'
@@ -253,4 +253,13 @@ export function workRows(t: TicketView): WorkRow[] {
       ],
     })),
   }))
+}
+
+/**
+ * The projects in `next` that were not there before: a tab the orchestrator
+ * opened for a ticket, in the background, at the end of a bar that may scroll.
+ * None on the first state, which is every tab there is rather than new ones.
+ */
+export function arrivedTabs(known: ReadonlySet<string> | null, next: ProjectInfo[]): string[] {
+  return known ? next.map((p) => p.id).filter((id) => !known.has(id)) : []
 }

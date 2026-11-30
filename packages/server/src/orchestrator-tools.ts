@@ -78,6 +78,8 @@ export interface WorkflowTools {
   enabled(): boolean
   /** The local key of the ticket a tile belongs to, or null for any other tile. */
   ticketOf(sessionId: string): string | null
+  /** The project id of a ticket's tab, by its key or local key (CHV-2864, CHV-2864-1); null for none. */
+  projectOf(ref: string): string | null
   startTicket(args: Record<string, unknown>): Promise<string>
   listTickets(): string
   ticketStatus(ref: string): string
@@ -290,6 +292,12 @@ const READY_SETTLE_MS = 1500
  */
 const PROMPT_GRACE_MS = 15_000
 
+/** The longest name a ticket's tab gets (workflow/runner.ts ticketTabName). */
+export const TAB_NAME_MAX = 48
+
+/** A name as compared: case, and runs of spaces, do not count. */
+const squash = (s: string): string => s.trim().replace(/s+/g, ' ').toLowerCase()
+
 const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n)}… (${s.length - n} more characters)` : s)
 
 async function isDirectory(p: string): Promise<boolean> {
@@ -356,7 +364,7 @@ export class OrchestratorTools {
     const projectRef = at >= 0 ? r.slice(0, at) : null
     const slot = Number(at >= 0 ? r.slice(at + 1) : r)
     const project = projectRef !== null
-      ? this.d.pm.findProject(projectRef)
+      ? this.project(projectRef)
       : this.d.pm.list().find((p) => p.id === this.d.pm.activeProjectId)
     if (!project) throw new ToolError(`no project ${projectRef ?? '(none is being viewed)'}; see list_sessions`)
     if (!Number.isInteger(slot)) throw new ToolError(`cannot read "${r}" as a session; use an id or "<project>/<slot>"`)
@@ -368,7 +376,37 @@ export class OrchestratorTools {
 
   private ref(s: ToolSession): string {
     const project = this.d.pm.list().find((p) => p.id === s.projectId)
-    return `${project?.name ?? 'project'}/${s.slot}`
+    return `${project ? this.projectRef(project) : 'project'}/${s.slot}`
+  }
+
+  /** How a tile's project is named in a ref: its name, or its id when another project has the same name. */
+  private projectRef(p: ProjectInfo): string {
+    const n = squash(p.name)
+    return this.d.pm.list().filter((x) => squash(x.name) === n).length > 1 ? p.id : p.name
+  }
+
+  /**
+   * A project by id or name (findProject); else by a ticket's key, for its
+   * tab; else the one project whose name the ref starts, or, for a name cut to
+   * the tab limit, the one whose name the ref was cut from. A ticket tab's
+   * name is its title cut short, and agents quote the longer form back.
+   */
+  private project(ref: string): ProjectInfo | undefined {
+    const exact = this.d.pm.findProject(ref)
+    if (exact) return exact
+    const all = this.d.pm.list()
+    const want = squash(ref)
+    if (!want) return undefined
+    const named = all.filter((p) => squash(p.name) === want)
+    if (named.length === 1) return named[0]
+    const tab = this.d.workflow?.projectOf(ref.trim())
+    const ticket = tab ? all.find((p) => p.id === tab) : undefined
+    if (ticket) return ticket
+    const near = all.filter((p) => {
+      const n = squash(p.name)
+      return (want.length >= 8 && n.startsWith(want)) || (p.name.length >= TAB_NAME_MAX - 8 && n.length >= 8 && want.startsWith(n))
+    })
+    return near.length === 1 ? near[0] : undefined
   }
 
   private label(s: ToolSession): string {
@@ -406,7 +444,7 @@ export class OrchestratorTools {
   private async listSessions(only: string | undefined): Promise<string> {
     let projects = this.d.pm.list()
     if (only) {
-      const p = this.d.pm.findProject(only)
+      const p = this.project(only)
       if (!p) throw new ToolError(`no project ${only}; projects: ${projects.map((x) => x.name).join(', ')}`)
       projects = [p]
     }
@@ -426,7 +464,7 @@ export class OrchestratorTools {
         const shared = pl ? this.sharing(pl, placed).map((o) => o.ref) : []
         const agentDir = s?.agentCwd && !samePath(s.agentCwd, info.cwd) ? s.agentCwd : null
         return {
-          ref: `${p.name}/${info.slot}`,
+          ref: `${this.projectRef(p)}/${info.slot}`,
           id: info.id,
           slot: info.slot,
           name: info.name ?? info.title ?? null,
@@ -449,7 +487,7 @@ export class OrchestratorTools {
   private async listWorktrees(only: string | undefined): Promise<string> {
     let projects = this.d.pm.list()
     if (only) {
-      const p = this.d.pm.findProject(only)
+      const p = this.project(only)
       if (!p) throw new ToolError(`no project ${only}; projects: ${projects.map((x) => x.name).join(', ')}`)
       projects = [p]
     }
@@ -766,7 +804,7 @@ export class OrchestratorTools {
   private async createSession(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
     const projectRef = str(args['project'])
     const project = projectRef
-      ? this.d.pm.findProject(projectRef)
+      ? this.project(projectRef)
       : this.d.pm.list().find((p) => p.id === this.d.pm.activeProjectId) ?? this.d.pm.list()[0]
     if (!project) throw new ToolError(projectRef ? `no project ${projectRef}; see list_sessions` : 'there are no projects yet')
     const cwdArg = str(args['cwd'])

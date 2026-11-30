@@ -119,6 +119,7 @@ describe('the orchestrator with the workflow off and on', () => {
     workflow: {
       enabled: () => on,
       ticketOf: (id) => (id === 's1' ? 'CHV-9' : null),
+      projectOf: () => null,
       startTicket: async (a) => { started.push(String(a['title'])); return 'opened' },
       listTickets: () => 'none', ticketStatus: () => 'status', ticketAction: async () => 'done',
     },

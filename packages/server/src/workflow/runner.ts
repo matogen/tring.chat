@@ -7,7 +7,7 @@ import { Forge, isPrUrl } from './forge.ts'
 import { writeAtomic } from '../card-store.ts'
 import type { GateDecision } from '../hook-route.ts'
 import { secretEquals } from '../security.ts'
-import { ToolError, type ToolDef, type WorkflowTools } from '../orchestrator-tools.ts'
+import { TAB_NAME_MAX, ToolError, type ToolDef, type WorkflowTools } from '../orchestrator-tools.ts'
 import { cleanPrompt, typePrompt } from '../type-prompt.ts'
 import { coderBrief, integratorBrief, jobText, noteText, plannerBrief, repoTests, reviewerBrief } from './briefs.ts'
 import { cardsFor, checklist, prOf, pushBase, step, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
@@ -918,6 +918,14 @@ export class WorkflowRunner implements WorkflowTools {
     return r ? this.d.store.get(r.ticketId)?.localKey ?? null : null
   }
 
+  projectOf(ref: string): string | null {
+    const want = ref.trim().toLowerCase()
+    const t = this.d.store.list().find((x) => x.projectId && (x.localKey.toLowerCase() === want || x.key?.toLowerCase() === want) &&
+      x.phase !== 'done' && x.phase !== 'abandoned') ??
+      this.d.store.list().find((x) => x.projectId && (x.localKey.toLowerCase() === want || x.key?.toLowerCase() === want))
+    return t?.projectId ?? null
+  }
+
   private find(ref: string): Ticket {
     const want = ref.trim().toLowerCase()
     const all = this.d.store.list()
@@ -948,11 +956,13 @@ export class WorkflowRunner implements WorkflowTools {
       throw new ToolError(`${key} already has a ticket tab; see ticket_status`)
     }
     const t = await this.d.store.create({ key, title, text, source: s('source') || 'pasted', repos, maxAgents: this.d.settings.get().maxAgents })
-    const projectId = this.d.pm.createProject(`${t.localKey} ${title}`.slice(0, 48), repos[0]!.root, false)
+    const name = ticketTabName(t.localKey, title, this.d.pm.list().map((p) => p.name))
+    const projectId = this.d.pm.createProject(name, repos[0]!.root, false)
     await this.d.store.update(t.id, (x) => { x.projectId = projectId })
     const notice = await this.run(t.id, { type: 'start' })
     if (notice) throw new ToolError(notice)
-    return `Opened the tab "${t.localKey} ${title.slice(0, 40)}" with a planner agent in slot 1. ` +
+    // The tab's name exactly as list_sessions shows it, so the refs said here work.
+    return `Opened the tab "${name}" with a planner agent in slot 1 ("${name}/1"; "${t.localKey}/1" works too). ` +
       `Repos: ${repos.map((r) => `${r.id} on ${r.baseBranch}`).join(', ')}. The plan comes to the user as a card to approve; ` +
       'nothing is coded before that. Follow it with ticket_status.'
   }
@@ -1103,4 +1113,28 @@ export function tileSettings(t: Ticket, role: Role, pr: number | null, hook: str
       }],
     },
   }
+}
+
+/**
+ * A ticket tab's name: "<local key> <title>", cut to TAB_NAME_MAX at a word,
+ * never ending in a space, an open bracket or punctuation, and with no "/"
+ * (a tile's ref is "<project>/<slot>"). A name another tab has gets " 2",
+ * " 3"…, since tabs are found by name. "CHV-2864 Implement Device Driver
+ * Monitoring (System…)" is "CHV-2864 Implement Device Driver Monitoring".
+ */
+export function ticketTabName(localKey: string, title: string, taken: string[]): string {
+  const full = `${localKey} ${title}`.replace(/\//g, '-').replace(/\s+/g, ' ').trim()
+  const tidy = (s: string): string => s.replace(/[\s([{\-–—:;,.]+$/u, '')
+  const cut = (max: number): string => {
+    if (full.length <= max) return full
+    // Whole characters only: an emoji cut in half is not a name.
+    let head = ''
+    for (const ch of full) { if (head.length + ch.length > max) break; head += ch }
+    const atWord = head.lastIndexOf(' ', max)
+    return tidy(atWord > localKey.length ? head.slice(0, atWord) : head) || localKey
+  }
+  const used = new Set(taken.map((n) => n.trim().toLowerCase()))
+  let name = cut(TAB_NAME_MAX)
+  for (let n = 2; used.has(name.toLowerCase()); n++) name = `${cut(TAB_NAME_MAX - String(n).length - 1)} ${n}`
+  return name
 }

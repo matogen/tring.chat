@@ -20,7 +20,7 @@ import { Dictation, recognitionFactory } from './dictation.ts'
 import { Voice, type VoiceTarget } from './voice.ts'
 import { voiceSection } from './voice-settings.ts'
 import { workflowSection } from './workflow-settings.ts'
-import { tabBadges, workRows, workTitle } from './workflow-view.ts'
+import { arrivedTabs, tabBadges, workRows, workTitle } from './workflow-view.ts'
 import type { TicketView } from '@tring/shared/workflow'
 import { attachTileDrag } from './tile-drag.ts'
 import { attachImagePaste, pasteFromClipboard, type PasteOptions } from './paste.ts'
@@ -300,12 +300,16 @@ function handleMessage(msg: ServerMessage): void {
   switch (msg.type) {
     case 'state': {
       projects = msg.projects
+      const arrived = arrivedTabs(knownProjects, projects)
+      knownProjects = new Set(projects.map((p) => p.id))
       update = msg.update ?? update
       tickets = msg.tickets ?? []
       const alive = new Set(projects.flatMap((p) => p.sessions).map((s) => s.id))
       for (const id of lastShots.keys()) if (!alive.has(id)) lastShots.delete(id)
       viewedId = msg.activeProjectId ?? projects[0]?.id ?? null
+      for (const id of arrived) freshTabs.add(id)
       render()
+      if (arrived.length) revealTab(arrived[arrived.length - 1]!)
       reconcileFocus()
       restoreProjectFocus()
       focusArrival()
@@ -378,7 +382,7 @@ function handleMessage(msg: ServerMessage): void {
 /* ---------- render ---------- */
 
 const barCallbacks = () => ({
-  onSelect: (id: string) => activateProject(id),
+  onSelect: (id: string) => { freshTabs.delete(id); activateProject(id) },
   onAdd: () => promptNewProject(false),
   onContext: (id: string) => projectMenu(id),
   onUpdate: (u: UpdateInfo) => ui.openUpdateNotice(u.current, u.latest),
@@ -390,7 +394,22 @@ const barCallbacks = () => ({
 
 const paintBar = (): void =>
   renderBar(barEl, projects, viewedId, barCallbacks(), update, viewMode === 'usage',
-    { open: inboxPanel.isOpen, count: inboxPanel.count }, tabBadges(tickets))
+    { open: inboxPanel.isOpen, count: inboxPanel.count }, tabBadges(tickets), freshTabs)
+
+/** Which projects the last state had, to tell a tab that has just opened (arrivedTabs). */
+let knownProjects: Set<string> | null = null
+/** Tabs opened without you, e.g. a ticket's: marked until opened, or for a while. */
+const freshTabs = new Set<string>()
+
+/**
+ * Scrolls a tab that has just opened into view, on desktop and phone alike.
+ * A ticket's tab opens in the background, at the end of a bar that scrolls
+ * sideways, so it could open where nobody would see it.
+ */
+function revealTab(id: string): void {
+  barEl.querySelector<HTMLElement>(`.tab[data-id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' })
+  setTimeout(() => { if (freshTabs.delete(id)) paintBar() }, 15_000)
+}
 
 /**
  * A ticket tab's stack: one row per repo, its PRs bottom up with their
