@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 import type { ProjectInfo } from '@tring/shared/protocol'
 import type { ClaudeConversation, Session } from './session.ts'
 import { SessionManager, type SessionSpec } from './session-manager.ts'
+import { configDir } from './config-dir.ts'
 
 export interface PersistedSession {
   slot: number
@@ -14,6 +14,8 @@ export interface PersistedSession {
   color?: string | null
   /** The Claude conversation the tile was running; reopened on restore. */
   claude?: ClaudeConversation | null
+  /** See Session's `claudeArgs`. */
+  claudeArgs?: string | null
 }
 
 export interface PersistedProject {
@@ -51,8 +53,7 @@ interface ProjectEntry {
 }
 
 export function defaultStatePath(): string {
-  const base = process.env['XDG_CONFIG_HOME'] ?? path.join(os.homedir(), '.config')
-  return path.join(base, 'tring', 'projects.json')
+  return path.join(configDir(), 'projects.json')
 }
 
 /**
@@ -109,10 +110,12 @@ export class ProjectManager {
     }))
   }
 
-  createProject(name: string, root: string): string {
+  /** `activate` false leaves the view where it is (a ticket tab the orchestrator opens). */
+  createProject(name: string, root: string, activate = true): string {
     const id = randomUUID()
     this.entries.set(id, { id, name, root, manager: null, pending: [] })
-    this.activate(id)
+    if (activate) this.activate(id)
+    else this.ensure(id)
     return id
   }
 
@@ -179,6 +182,16 @@ export class ProjectManager {
     const convs = e.manager ? e.manager.list().map((s) => s.claude) : e.pending.map((p) => p.claude)
     if (!convs.some((c) => c?.id === claudeId)) return []
     return this.ensure(projectId)?.list() ?? []
+  }
+
+  /**
+   * The tiles a restored project will reopen, while it has not been opened:
+   * list() truthfully reports none, but the orchestrator still has to see
+   * them, or every tile's work looks gone after a restart.
+   */
+  asleep(id: string): PersistedSession[] {
+    const e = this.entries.get(id)
+    return e && !e.manager ? e.pending.map((p) => ({ ...p })) : []
   }
 
   managerFor(id: string): SessionManager | null {
@@ -277,6 +290,7 @@ export class ProjectManager {
               command: s.command,
               color: s.color,
               ...(s.claude ? { claude: s.claude } : {}),
+              ...(s.claudeArgs ? { claudeArgs: s.claudeArgs } : {}),
             }))
           : e.pending,
       })),

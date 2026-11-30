@@ -26,6 +26,10 @@ export function renderBar(
   update?: UpdateInfo | null,
   usageActive = false,
   inbox: { open: boolean; count: number } = { open: false, count: 0 },
+  /** Multi-PR ticket tabs, by project id: their progress, e.g. "2/5". */
+  tickets: Record<string, string> = {},
+  /** Tabs that have just appeared (arrivedTabs), marked until they have been seen. */
+  fresh: ReadonlySet<string> = new Set(),
 ): void {
   container.replaceChildren()
 
@@ -39,13 +43,22 @@ export function renderBar(
     const done = p.sessions.filter((s) => s.status === 'done').length
     const tab = document.createElement('button')
     // Only one tab is active at a time, and the usage view is a tab.
-    tab.className = 'tab' + (!usageActive && p.id === viewedId ? ' active' : '')
+    tab.className = 'tab' + (!usageActive && p.id === viewedId ? ' active' : '') + (fresh.has(p.id) ? ' fresh' : '')
     tab.title = p.root
+    tab.dataset['id'] = p.id
 
     const nm = document.createElement('span')
     nm.className = 'nm'
     nm.textContent = p.name
     tab.append(nm)
+    // A multi-PR ticket's tab: how far its stack is.
+    const ticket = tickets[p.id]
+    if (ticket) {
+      const tb = document.createElement('span')
+      tb.className = 'ticket-badge'
+      tb.textContent = ticket
+      tab.append(tb)
+    }
 
     if (done > 0) {
       const badge = document.createElement('span')

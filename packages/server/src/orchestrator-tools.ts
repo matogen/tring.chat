@@ -27,6 +27,12 @@ import { defaultTranscriptDir } from './usage.ts'
 
 /** The slice of a Session the tools use, so tests can pass a stub. */
 export interface ToolSession {
+  /**
+   * Set on a tile of a project restored from disk but not opened since
+   * (ProjectManager's lazy respawn): it is listed and searched, and addressing
+   * it opens its project's tiles first. Not a live tile until then.
+   */
+  asleep?: true
   id: string
   projectId: string
   slot: number
@@ -55,6 +61,10 @@ export interface ToolDeps {
     findSession(id: string): ToolSession | undefined
     findProject(ref: string): ProjectInfo | undefined
     create(projectId: string | undefined, spec: { cwd?: string; command?: string | null; name?: string | null }): ToolSession | null
+    /** A project's tiles that are restored but not yet spawned; none once it has opened. */
+    asleep?(projectId: string): AsleepTile[]
+    /** Spawns a restored project's tiles without switching the view (ProjectManager.ensure). */
+    ensure?(projectId: string): unknown
   }
   inbox: { list(): InboxItem[] }
   git?: GitOps
@@ -69,6 +79,44 @@ export interface ToolDeps {
   now?: () => number
   /** Typing a prompt; replaced in tests so nothing waits on a timer. */
   type?: (s: ToolSession, text: string) => void
+  /** The multi-PR workflow (workflow/runner.ts); its tools are listed only while it is switched on. */
+  workflow?: WorkflowTools | null
+}
+
+/** A tile saved before a restart, in a project that has not been opened since. */
+export interface AsleepTile {
+  slot: number
+  name: string | null
+  cwd: string
+  command: string | null
+  claude?: { id: string; cwd: string } | null
+}
+
+/** An asleep tile, readable like a live one; it has no screen and takes no input. */
+function sleeper(projectId: string, a: AsleepTile): ToolSession {
+  return {
+    asleep: true, id: `asleep:${projectId}:${a.slot}`, projectId, slot: a.slot, name: a.name, title: null, cwd: a.cwd,
+    agentCwd: a.claude?.cwd ?? null, transcript: null, command: a.command, claude: a.claude ?? null,
+    lastMessage: null, stoppedAt: 0, promptedAt: 0, tracker: { status: 'idle' }, recentText: () => '',
+    write: () => { throw new ToolError('that tile has not started yet') }, prompted: () => {},
+  }
+}
+
+/** A tile's status as the agent reads it. */
+const statusOf = (s: ToolSession): string => (s.asleep ? ASLEEP : s.tracker.status)
+const ASLEEP = 'asleep (its tab has not been opened since tring restarted; addressing it starts it)'
+
+/** What the orchestrator's ticket tools call. */
+export interface WorkflowTools {
+  enabled(): boolean
+  /** The local key of the ticket a tile belongs to, or null for any other tile. */
+  ticketOf(sessionId: string): string | null
+  /** The project id of a ticket's tab, by its key or local key (CHV-2864, CHV-2864-1); null for none. */
+  projectOf(ref: string): string | null
+  startTicket(args: Record<string, unknown>): Promise<string>
+  listTickets(): string
+  ticketStatus(ref: string): string
+  ticketAction(args: Record<string, unknown>): Promise<string>
 }
 
 /** A mistake the agent can fix — a wrong ref, a tile that cannot take a prompt. */
@@ -199,6 +247,72 @@ export const TOOLS: ToolDef[] = [
   },
 ]
 
+/** The multi-PR workflow's tools, listed while Settings → Workflow → Multi-PR workflow is on. */
+export const TICKET_TOOLS: ToolDef[] = [
+  {
+    name: 'start_ticket',
+    description: 'Start the multi-PR workflow for a ticket: tring opens a tab for it with a planner agent that splits it into small stacked PRs, each built, tested and freshly reviewed in its own worktree. Look the ticket up first (or ask the user to paste it) and pass its text. Name every local repository it touches; the planner may add more.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: { type: 'string', description: 'The tracker key, e.g. "CHV-3193". Omit for work that has no ticket: tring keys it TRING-<n>.' },
+        title: { type: 'string', description: 'A short title.' },
+        text: { type: 'string', description: 'The ticket text, in full.' },
+        source: { type: 'string', description: 'Where the text came from: "goby", "github", "pasted"…' },
+        repos: {
+          type: 'array', minItems: 1,
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: 'The local clone\'s main checkout.' },
+              base: { type: 'string', description: 'Branch to build on; default develop when the repo has one, else its default branch.' },
+            },
+            required: ['path'], additionalProperties: false,
+          },
+        },
+      },
+      required: ['title', 'text', 'source', 'repos'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_tickets',
+    description: 'Every multi-PR ticket: its phase, each PR\'s status, and what is waiting on the user.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'ticket_status',
+    description: 'One ticket in full: its plan, each PR (status, branch, worktree, flags, findings), the checklist and the work log.',
+    inputSchema: {
+      type: 'object',
+      properties: { ticket: { type: 'string', description: 'Its key (CHV-3193, TRING-2) or title.' } },
+      required: ['ticket'], additionalProperties: false,
+    },
+  },
+  {
+    name: 'ticket_action',
+    description: 'Do what a ticket\'s card buttons do, when the user says it to you: approve the plan, ask for changes, restack, fix or skip a finding, push, mark merged, nudge, pause, set agents, cancel; for a failed integration check, send it to a PR to fix (route, with pr), run it again (retry, with repo) or accept it (accept, with repo and the reason). Or "tell" to pass the user\'s words to one PR\'s agent: the only way to message a ticket\'s agents.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ticket: { type: 'string', description: 'Its key or title.' },
+        action: {
+          type: 'string',
+          enum: ['approve', 'revise', 'cancel', 'agents', 'restack', 'fix', 'skip', 'fix-all', 'push', 'push-stack', 'merged', 'open-final', 'push-single', 'merged-final', 'nudge', 'fresh', 'pause', 'resume', 'route', 'retry', 'accept', 'tell'],
+        },
+        strategy: { type: 'string', enum: ['independent', 'stacked', 'single'], description: 'approve: how the units land, as the user chose; without it, the plan card\'s pre-selected one.' },
+        combined: { type: 'boolean', description: 'approve with independent: through a feature branch and one final PR.' },
+        pr: { type: 'integer', minimum: 1, description: 'The PR it is about (the n in <KEY>-n).' },
+        repo: { type: 'string', description: 'retry, accept: the repo whose integration check it is about; open-final, push-single, merged-final: the repo of the final or single PR.' },
+        finding: { type: 'string', description: 'fix/skip: the finding id from ticket_status.' },
+        text: { type: 'string', description: 'revise, skip, accept: the reason; tell: the message.' },
+        value: { type: 'integer', description: 'agents: how many, 4 to 16.' },
+      },
+      required: ['ticket', 'action'], additionalProperties: false,
+    },
+  },
+]
+
 const MAX_LAST_MESSAGE = 600
 const MAX_PATCH_CHARS = 16_000
 const READY_TIMEOUT_MS = 30_000
@@ -210,6 +324,12 @@ const READY_SETTLE_MS = 1500
  * this, so wait_for cannot hang on a tile that is plainly sitting there.
  */
 const PROMPT_GRACE_MS = 15_000
+
+/** The longest name a ticket's tab gets (workflow/runner.ts ticketTabName). */
+export const TAB_NAME_MAX = 48
+
+/** A name as compared: case, and runs of spaces, do not count. */
+const squash = (s: string): string => s.trim().replace(/s+/g, ' ').toLowerCase()
 
 const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n)}… (${s.length - n} more characters)` : s)
 
@@ -237,7 +357,22 @@ export class OrchestratorTools {
     return (this.d.sleep ?? ((t) => new Promise((r) => setTimeout(r, t))))(ms)
   }
 
+  /** The tools to offer: the ticket tools only while the workflow is on, so off means off. */
+  list(): ToolDef[] {
+    return this.d.workflow?.enabled() ? [...TOOLS, ...TICKET_TOOLS] : TOOLS
+  }
+
   async call(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+    const wf = this.d.workflow
+    if (TICKET_TOOLS.some((t) => t.name === name)) {
+      if (!wf?.enabled()) throw new ToolError('the multi-PR workflow is off (Settings → Workflow)')
+      switch (name) {
+        case 'start_ticket': return wf.startTicket(args)
+        case 'list_tickets': return wf.listTickets()
+        case 'ticket_status': return wf.ticketStatus(String(args['ticket'] ?? ''))
+        case 'ticket_action': return wf.ticketAction(args)
+      }
+    }
     switch (name) {
       case 'list_sessions': return this.listSessions(str(args['project']))
       case 'list_worktrees': return this.listWorktrees(str(args['project']))
@@ -258,14 +393,33 @@ export class OrchestratorTools {
     if (!r) throw new ToolError('session is required')
     const byId = this.d.pm.findSession(r)
     if (byId) return byId
+    const sleeping = /^asleep:(.+):(d+)$/.exec(r)
+    if (sleeping) {
+      const p = this.d.pm.list().find((x) => x.id === sleeping[1])
+      if (!p) throw new ToolError(`no project ${sleeping[1]}; see list_sessions`)
+      return this.liveAt(p, Number(sleeping[2]))
+    }
     const at = r.lastIndexOf('/')
     const projectRef = at >= 0 ? r.slice(0, at) : null
     const slot = Number(at >= 0 ? r.slice(at + 1) : r)
     const project = projectRef !== null
-      ? this.d.pm.findProject(projectRef)
+      ? this.project(projectRef)
       : this.d.pm.list().find((p) => p.id === this.d.pm.activeProjectId)
     if (!project) throw new ToolError(`no project ${projectRef ?? '(none is being viewed)'}; see list_sessions`)
     if (!Number.isInteger(slot)) throw new ToolError(`cannot read "${r}" as a session; use an id or "<project>/<slot>"`)
+    return this.liveAt(project, slot)
+  }
+
+  /**
+   * The live tile in a slot. A project restored at startup has none until it
+   * is opened, so addressing one of its tiles opens it first, as viewing the
+   * tab would, without moving the user's view.
+   */
+  private liveAt(project: ProjectInfo, slot: number): ToolSession {
+    if (!project.sessions.some((s) => s.slot === slot) && this.sleepers(project.id).some((s) => s.slot === slot)) {
+      this.d.pm.ensure?.(project.id)
+      project = this.d.pm.list().find((p) => p.id === project.id) ?? project
+    }
     const info = project.sessions.find((s) => s.slot === slot)
     const s = info && this.d.pm.findSession(info.id)
     if (!s) throw new ToolError(`slot ${slot} in ${project.name} is empty`)
@@ -274,7 +428,37 @@ export class OrchestratorTools {
 
   private ref(s: ToolSession): string {
     const project = this.d.pm.list().find((p) => p.id === s.projectId)
-    return `${project?.name ?? 'project'}/${s.slot}`
+    return `${project ? this.projectRef(project) : 'project'}/${s.slot}`
+  }
+
+  /** How a tile's project is named in a ref: its name, or its id when another project has the same name. */
+  private projectRef(p: ProjectInfo): string {
+    const n = squash(p.name)
+    return this.d.pm.list().filter((x) => squash(x.name) === n).length > 1 ? p.id : p.name
+  }
+
+  /**
+   * A project by id or name (findProject); else by a ticket's key, for its
+   * tab; else the one project whose name the ref starts, or, for a name cut to
+   * the tab limit, the one whose name the ref was cut from. A ticket tab's
+   * name is its title cut short, and agents quote the longer form back.
+   */
+  private project(ref: string): ProjectInfo | undefined {
+    const exact = this.d.pm.findProject(ref)
+    if (exact) return exact
+    const all = this.d.pm.list()
+    const want = squash(ref)
+    if (!want) return undefined
+    const named = all.filter((p) => squash(p.name) === want)
+    if (named.length === 1) return named[0]
+    const tab = this.d.workflow?.projectOf(ref.trim())
+    const ticket = tab ? all.find((p) => p.id === tab) : undefined
+    if (ticket) return ticket
+    const near = all.filter((p) => {
+      const n = squash(p.name)
+      return (want.length >= 8 && n.startsWith(want)) || (p.name.length >= TAB_NAME_MAX - 8 && n.length >= 8 && want.startsWith(n))
+    })
+    return near.length === 1 ? near[0] : undefined
   }
 
   private label(s: ToolSession): string {
@@ -286,9 +470,15 @@ export class OrchestratorTools {
   }
 
   private allSessions(): ToolSession[] {
-    return this.d.pm.list().flatMap((p) => p.sessions)
+    const live = this.d.pm.list().flatMap((p) => p.sessions)
       .map((i) => this.d.pm.findSession(i.id))
       .filter((s): s is ToolSession => !!s)
+    return [...live, ...this.d.pm.list().flatMap((p) => this.sleepers(p.id))]
+  }
+
+  /** A project's asleep tiles (ToolSession.asleep). */
+  private sleepers(projectId: string): ToolSession[] {
+    return (this.d.pm.asleep?.(projectId) ?? []).map((a) => sleeper(projectId, a))
   }
 
   /** Every tile with its repository and worktree, in one pass of git calls. */
@@ -312,7 +502,7 @@ export class OrchestratorTools {
   private async listSessions(only: string | undefined): Promise<string> {
     let projects = this.d.pm.list()
     if (only) {
-      const p = this.d.pm.findProject(only)
+      const p = this.project(only)
       if (!p) throw new ToolError(`no project ${only}; projects: ${projects.map((x) => x.name).join(', ')}`)
       projects = [p]
     }
@@ -325,17 +515,21 @@ export class OrchestratorTools {
       id: p.id,
       root: p.root,
       viewing: p.id === this.d.pm.activeProjectId,
-      sessions: p.sessions.map((info) => {
+      // Live tiles, and those of a project not opened since the restart (asleep).
+      sessions: [
+        ...p.sessions.map((i) => ({ id: i.id, slot: i.slot, name: i.name ?? i.title ?? null, status: i.status as string, cwd: i.cwd })),
+        ...this.sleepers(p.id).map((z) => ({ id: z.id, slot: z.slot, name: z.name, status: ASLEEP, cwd: z.cwd })),
+      ].sort((a, b) => a.slot - b.slot).map((info) => {
         const pl = byId.get(info.id)
         const s = pl?.s
         const waiting = s ? this.waiting(s) : []
         const shared = pl ? this.sharing(pl, placed).map((o) => o.ref) : []
         const agentDir = s?.agentCwd && !samePath(s.agentCwd, info.cwd) ? s.agentCwd : null
         return {
-          ref: `${p.name}/${info.slot}`,
+          ref: `${this.projectRef(p)}/${info.slot}`,
           id: info.id,
           slot: info.slot,
-          name: info.name ?? info.title ?? null,
+          name: info.name,
           status: info.status,
           cwd: info.cwd,
           ...(agentDir ? { agentCwd: agentDir } : {}),
@@ -355,7 +549,7 @@ export class OrchestratorTools {
   private async listWorktrees(only: string | undefined): Promise<string> {
     let projects = this.d.pm.list()
     if (only) {
-      const p = this.d.pm.findProject(only)
+      const p = this.project(only)
       if (!p) throw new ToolError(`no project ${only}; projects: ${projects.map((x) => x.name).join(', ')}`)
       projects = [p]
     }
@@ -388,7 +582,7 @@ export class OrchestratorTools {
             path: w.path,
             branch: w.branch ?? (w.detached ? '(detached)' : null),
             main,
-            tiles: tiles.map((t) => `${t.ref} ${t.s.tracker.status}${t.s.claude ? ' claude' : ''}`),
+            tiles: tiles.map((t) => `${t.ref} ${t.s.asleep ? 'asleep' : t.s.tracker.status}${t.s.claude ? ' claude' : ''}`),
             ...(w.locked ? { locked: true } : {}),
             ...(w.prunable ? { prunable: true } : {}),
           }
@@ -545,7 +739,7 @@ export class OrchestratorTools {
 
     const top = ranked.slice(0, 5)
     const lines = top.map((r) =>
-      `- ${this.label(r.p.s)} — ${r.p.s.tracker.status}${r.p.place?.branch ? `, on ${r.p.place.branch}` : ''}` +
+      `- ${this.label(r.p.s)} — ${statusOf(r.p.s)}${r.p.place?.branch ? `, on ${r.p.place.branch}` : ''}` +
       ` (score ${r.score.toFixed(1)}; matched ${r.why.join(', ')})\n  "${r.snippet}"`)
     const sure = top.filter((r) => r.confident)
     if (!sure.length) {
@@ -590,6 +784,11 @@ export class OrchestratorTools {
   /** Why this tile cannot take a prompt now, or null when it can. */
   private refusal(s: ToolSession): string | null {
     if (s.tracker.status === 'exited') return `${this.label(s)} has exited`
+    const ticket = this.d.workflow?.ticketOf(s.id) ?? null
+    if (ticket) {
+      return `${this.label(s)} is managed by ticket ${ticket}. Use ticket_action with action "tell" to pass it a message; ` +
+        'its work is sequenced by the ticket, not by prompts.'
+    }
     if (!s.claude) {
       return `${this.label(s)} is not running Claude Code (or tring's hooks are not installed, so it cannot tell). ` +
         'send_prompt only talks to agents; use create_session to start one.'
@@ -667,7 +866,7 @@ export class OrchestratorTools {
   private async createSession(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
     const projectRef = str(args['project'])
     const project = projectRef
-      ? this.d.pm.findProject(projectRef)
+      ? this.project(projectRef)
       : this.d.pm.list().find((p) => p.id === this.d.pm.activeProjectId) ?? this.d.pm.list()[0]
     if (!project) throw new ToolError(projectRef ? `no project ${projectRef}; see list_sessions` : 'there are no projects yet')
     const cwdArg = str(args['cwd'])
