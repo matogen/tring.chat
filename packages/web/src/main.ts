@@ -30,7 +30,8 @@ import {
   applyRing, fitRing, placeInGrid, ringSize, setRingSize, type RingSize,
 } from './ring-layout.ts'
 import { renderBar } from './project-bar.ts'
-import { MOBILE_QUERY, renderSwitcher } from './switcher.ts'
+import { renderSwitcher } from './switcher.ts'
+import { applyUpright, phoneQuery, readUpright, uprightSection } from './orientation.ts'
 import * as usage from './usage-panel.ts'
 import * as ui from './overlay.ts'
 import { detectPhone, dropDesktopSubscription, notificationsSection } from './notifications.ts'
@@ -58,8 +59,12 @@ let overlayMode: 'picker' | 'projects' | null = null
 let update: UpdateInfo | null = null
 let viewMode: 'ring' | 'usage' = 'ring'
 let usageTimer: ReturnType<typeof setInterval> | null = null
-/** The phone view: no ring, a switcher bar instead (spec §5.11). */
-const mobile = window.matchMedia(MOBILE_QUERY)
+/**
+ * The phone view: no ring, a switcher bar instead (spec §5.11). Swapped for a
+ * wider query while a phone is kept upright (orientation.ts), so a phone on its
+ * side keeps it.
+ */
+let mobile = window.matchMedia(phoneQuery())
 
 const thumbs = new Map<string, Thumbnail>()
 /** The last screen seen per session, so a rebuilt tile is not born blank. */
@@ -1020,7 +1025,7 @@ function openSettings(): void {
     else { paintBar(); void refreshUsage() }
     // Notifications are a phone's: a desktop is not offered them at all.
     // The workflow is the daemon's, so both are offered it.
-  }, detectPhone() ? [notificationsSection(), workflowSection()] : [voiceSection(() => {
+  }, detectPhone() ? [notificationsSection(), uprightSection(keepUpright), workflowSection()] : [voiceSection(() => {
     voice.forget()
     void voice.engine().then((engine) => document.body.classList.toggle('no-voice', engine === null))
   }), workflowSection()])
@@ -1325,13 +1330,26 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
 window.addEventListener('resize', () => fitTerminal(true))
 // Crossing the phone breakpoint swaps ring for switcher, and the terminal
 // changes size with it, so both are redone together.
-mobile.addEventListener('change', () => {
+function onMobileChange(): void {
   paintSwitcher()
   // The card column turns into a band above the terminal, or back: its size
   // is a width in one layout and a height in the other.
   inboxPanel.setBeside(agentView())
   requestAnimationFrame(() => fitTerminal(true))
-})
+}
+mobile.addEventListener('change', onMobileChange)
+
+/** Keep tring upright on this phone, or let it turn (Settings → Screen). */
+function keepUpright(on: boolean): ReturnType<typeof applyUpright> {
+  return applyUpright(detectPhone(), on, () => {
+    mobile.removeEventListener('change', onMobileChange)
+    mobile = window.matchMedia(phoneQuery())
+    mobile.addEventListener('change', onMobileChange)
+    onMobileChange()
+  })
+}
+// Once this module has finished setting up: the change it may report repaints the bar and the cards.
+queueMicrotask(() => { void keepUpright(readUpright()) })
 /*
  * Presence, for phone notifications: whether tring is in front of someone on
  * this screen — visible, and touched in the last two minutes. The daemon only

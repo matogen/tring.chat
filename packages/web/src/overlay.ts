@@ -1,7 +1,7 @@
 import type { ProjectInfo, SessionInfo } from '@tring/shared/protocol'
 import { legendForSlot } from '@tring/shared/keymap'
 import { RING_SIZES, ringSize, type RingSize } from './ring-layout.ts'
-import { MOBILE_QUERY } from './switcher.ts'
+import { phoneQuery } from './orientation.ts'
 import { imagesIn } from './paste.ts'
 import { api } from './ws-client.ts'
 
@@ -131,7 +131,7 @@ export function openPicker(
   for (const s of project?.sessions ?? []) bySlot.set(s.slot, s)
 
   // A phone has no Ctrl or Shift to press: the key column is just the slot.
-  const touch = window.matchMedia(MOBILE_QUERY).matches
+  const touch = window.matchMedia(phoneQuery()).matches
   for (let slot = 1; slot <= ringSize(); slot++) {
     const s = bySlot.get(slot)
     const row = el('button', `row st-${s?.status ?? 'idle'}`)

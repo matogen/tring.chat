@@ -2,7 +2,7 @@ import type { AgentInfo, AutoDecision, InboxDecision, InboxItem } from '@tring/s
 import { age, answersFor, describe } from './inbox-view.ts'
 import { renderMarkdown } from './markdown.ts'
 import { answerText, parseChoices, shortAnswer } from './choices.ts'
-import { MOBILE_QUERY as PHONE } from './switcher.ts'
+import { phoneQuery } from './orientation.ts'
 import { cardSignature, orderCards, pickerLabel, pickerValue, workflowCard } from './workflow-view.ts'
 import {
   clampSplit, MIN_CARDS_HEIGHT, MIN_CARDS_WIDTH, MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH,
@@ -704,7 +704,7 @@ export class InboxPanel {
     head.append(expand, shut)
     for (const t of [name, heading]) {
       t.addEventListener('click', (e) => {
-        if (!window.matchMedia(PHONE).matches || root.classList.contains('full')) return
+        if (!window.matchMedia(phoneQuery()).matches || root.classList.contains('full')) return
         e.stopPropagation()
         this.openFull(item.id)
       })
