@@ -24,6 +24,7 @@ import { AutoAnswerer } from './auto-answer.ts'
 import { hooksStatus, installHooks, uninstallHooks } from './hooks-install.ts'
 import { bundledScript, prependPath, writeHookShim } from './hook-shim.ts'
 import { configDir as configHome, resolveConfigDir, useConfigDir } from './config-dir.ts'
+import { portInUse } from './port-check.ts'
 import { autostartOff, autostartOn, autostartStatus, ForeignAutostart, type AutostartEnv } from './autostart.ts'
 import { OrchestratorAgent } from './orchestrator-agent.ts'
 import { OrchestratorTools } from './orchestrator-tools.ts'
@@ -140,6 +141,12 @@ async function main(): Promise<void> {
   if (await hooksCommand(process.argv.slice(2))) return
   if (await autostartCommand(process.argv.slice(2))) return
   const args = parseArgs(process.argv.slice(2))
+  // Before any file is written: see port-check.ts.
+  if (await portInUse(args.host, args.port)) {
+    throw new UsageError(`${args.host}:${args.port} is already in use. Is tring already running there?
+  Stop it first, or start this one on another port (--port ${args.port + 1}).${fromSource ? '' : `
+  A second tring on the same config dir (${configHome()}) would rewrite its files.`}`)
+  }
 
   let auth: Auth
   try {
