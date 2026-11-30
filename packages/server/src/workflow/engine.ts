@@ -1,6 +1,6 @@
 import {
   clampAgents, STRATEGIES, STRATEGY_NAMES, strategyPhrase, type Strategy, type StrategyAdvice, type PlanInterface, type Finding, type FindingSeverity, type PlannedPr, type PrStatus, type StackPr, type Ticket,
-  type TicketRepo, type WorkflowSettings,
+  type FileLease, type PeerRequest, type TicketRepo, type WorkflowSettings,
 } from '@tring/shared/workflow'
 import { fits, matches, validatePlan } from './plan.ts'
 
@@ -61,7 +61,18 @@ export type EngineEvent =
   | { type: 'blocked'; pr: number; reason: string }
   | { type: 'resolveFinding'; pr: number; finding: string; outcome: 'fixed' | 'declined'; note: string }
   | { type: 'review'; pr: number; findings: ReviewFinding[]; testsPassed: boolean; evidence: string; range: { base: string; head: string } }
-  | { type: 'requestChange'; from: number; to: number; what: string }
+  /**
+   * A PR asks the PR that owns files it needs (request_change). `files`: what a
+   * lease would cover. `ownerAway`: the owner's agent is not at work (paused,
+   * its tile closed or down), so tring lets the asker edit the files itself.
+   */
+  | { type: 'requestChange'; from: number; to: number; what: string; files?: string[]; ownerAway?: boolean }
+  /** The owner's answer (answer_request): it made the change, lets the asker edit the files, or declines. */
+  | { type: 'answerRequest'; pr: number; id: string; outcome: 'done' | 'lease' | 'decline'; note: string }
+  /** tring's edit gate refused a PR a file another PR owns. */
+  | { type: 'editDenied'; pr: number; path: string; owner: number }
+  /** The user lets a PR edit a file another PR owns (the orchestrator's ticket_action lease). */
+  | { type: 'lease'; pr: number; path: string; why: string }
   | { type: 'amendInterface'; pr: number; name: string; contract: string; why: string }
   /** To a PR still building, a note; to one built and not yet pushed, a change the user asks for (its coder makes it, then it is reviewed again). */
   | { type: 'tell'; pr: number; text: string }
@@ -126,7 +137,11 @@ export type Note =
   | { kind: 'lowerMoved'; lower: number; from: string; to: string }
   | { kind: 'nudge' }
   | { kind: 'tell'; text: string }
-  | { kind: 'changeRequest'; from: number; what: string }
+  | { kind: 'changeRequest'; from: number; what: string; id?: string; files?: string[] }
+  /** The answer to a PR's request_change, from the owner's agent or from tring while the owner was away. */
+  | { kind: 'peerAnswer'; from: number; outcome: 'done' | 'leased' | 'declined'; files: string[]; note: string; by: 'owner' | 'tring' }
+  /** The user let it edit files another PR owns. */
+  | { kind: 'leased'; files: string[] }
   | { kind: 'interfaceChanged'; name: string; contract: string }
   | { kind: 'amendRejected'; name: string }
   /** The user answered the planner's question `n`; `closed`: and wants no more. */
@@ -289,10 +304,24 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
 
     case 'review': return review(t, e, env, out)
 
-    case 'requestChange': {
-      if (!prOf(t, e.to) || !prOf(t, e.from)) return 'no such PR'
-      log(t, env, e.to, 'coder', `PR ${e.from} asks: ${e.what}`)
-      out.push({ do: 'note', pr: e.to, note: { kind: 'changeRequest', from: e.from, what: e.what } })
+    case 'requestChange': return requestChange(t, e, env, out)
+    case 'answerRequest': return answerRequest(t, e, env, out)
+
+    case 'editDenied': {
+      const pr = prOf(t, e.pr)
+      if (!pr) return `no PR ${e.pr}`
+      if (pr.denied?.[0]?.path === e.path || leased(t, e.pr, e.path)) return 'already noted'
+      pr.denied = [{ path: e.path, owner: e.owner }, ...(pr.denied ?? []).filter((d) => d.path !== e.path)].slice(0, 5)
+      return null
+    }
+
+    case 'lease': {
+      const pr = prOf(t, e.pr)
+      if (!pr) return `no PR ${e.pr}`
+      const why = grant(t, e.pr, [e.path], 'user', e.why, env)
+      if (why) return why
+      unblockForLease(t, pr, env)
+      out.push({ do: 'note', pr: e.pr, note: { kind: 'leased', files: [norm(e.path)] } })
       return null
     }
 
@@ -314,6 +343,7 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       }
       log(t, env, e.pr, 'user', `told: ${e.text}`)
       out.push({ do: 'note', pr: e.pr, note: { kind: 'tell', text: e.text } })
+      leaseFromWords(t, pr, e.text, env, out)
       return null
     }
 
@@ -458,9 +488,27 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
     case 'tick':
       for (const pr of t.prs) {
         const busy = pr.work !== 'idle' || pr.reviewing
-        if (busy && !pr.flags.blocked && env.now - pr.lastActivity > STUCK_MS) {
+        // Waiting on a peer is not stuck: an unanswered request is dealt with below.
+        if (busy && !pr.flags.blocked && waitingOn(t, pr.index) === null && env.now - pr.lastActivity > STUCK_MS) {
           pr.flags.blocked = STUCK_REASON
           log(t, env, pr.index, 'tring', pr.flags.blocked)
+        }
+      }
+      // A request its owner has left unanswered as long: the owner is as good
+      // as away, so tring lets the asker edit the files; with none named, it is stuck.
+      for (const req of t.requests ?? []) {
+        if (req.status !== 'open' || env.now - req.at <= STUCK_MS) continue
+        const asker = prOf(t, req.from)
+        if (req.files.length && !grant(t, req.from, req.files, 'tring', `${keyOf(t, req.to)} did not answer: ${req.what}`, env)) {
+          req.status = 'leased'
+          req.answer = `${keyOf(t, req.to)} did not answer, so tring let you edit them`
+          if (asker) asker.lastActivity = env.now
+          out.push({ do: 'note', pr: req.from, note: { kind: 'peerAnswer', from: req.to, outcome: 'leased', files: req.files, note: req.answer, by: 'tring' } })
+        } else if (asker && !asker.flags.blocked) {
+          req.status = 'declined'
+          req.answer = 'no answer'
+          asker.flags.blocked = `tring could not get an answer from ${keyOf(t, req.to)} to ${keyOf(t, req.from)}'s request (${req.what})`
+          log(t, env, req.from, 'tring', asker.flags.blocked)
         }
       }
       return null
@@ -743,7 +791,16 @@ function act(t: Ticket, e: Extract<EngineEvent, { type: 'action' }>, env: Engine
       if (pr!.status === 'coding' && pr!.work === 'idle') pr!.work = 'coding'
       log(t, env, pr!.index, 'user', `answered: ${text}`)
       out.push({ do: 'note', pr: pr!.index, note: { kind: 'tell', text } })
+      leaseFromWords(t, pr!, text, env, out)
       return null
+    case 'lease': {
+      const file = e.action.slice('lease:'.length)
+      const why = grant(t, pr!.index, [file], 'user', 'the user, on its card', env)
+      if (why) return why
+      unblockForLease(t, pr!, env)
+      out.push({ do: 'note', pr: pr!.index, note: { kind: 'leased', files: [file] } })
+      return null
+    }
     case 'nudge':
       pr!.flags.blocked = null
       pr!.heldRounds = 0
@@ -1191,6 +1248,8 @@ export function cardsFor(t: Ticket): CardSpec[] {
           ? [{ id: 'fresh', label: 'Fresh context', primary: true }, { id: 'pause', label: 'Pause PR' }]
           : [
             { id: 'answer', label: 'Answer…', needsText: true, ...(asked ? { primary: true } : {}) },
+            // A file another PR owns that it needs: the user lets it edit it.
+            ...leaseable(t, pr).map((f) => ({ id: `lease:${f}`, label: `Let ${key} edit ${f}` })),
             { id: 'nudge', label: 'Nudge', ...(asked ? {} : { primary: true }) }, { id: 'fresh', label: 'Fresh context' }, { id: 'pause', label: 'Pause PR' },
           ],
       })
@@ -1672,4 +1731,131 @@ function defaultBranch(t: Ticket, p: PlannedPr): string {
 
 function log(t: Ticket, env: EngineEnv, pr: number | null, who: Ticket['log'][number]['who'], text: string): void {
   t.log.push({ at: env.now, pr, who, text })
+}
+
+/* ---------- files one PR needs from another ---------- */
+
+/** A repo-relative path as the plan writes it: forward slashes, no leading ./ */
+const norm = (p: string): string => p.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+const keyOf = (t: Ticket, n: number): string => `${t.localKey}-${n}`
+
+/** The PR that owns a file in the plan. */
+function planOwner(t: Ticket, repo: string | undefined, file: string): number | undefined {
+  return t.plan?.prs.find((x) => x.repo === repo && x.owns.some((g) => matches(g, file)))?.index
+}
+
+/** PR `to` may edit `file` beyond what it owns. */
+export function leased(t: Ticket, to: number, file: string): boolean {
+  return !!t.leases?.some((l) => l.to === to && l.path === norm(file))
+}
+
+/** The PR this one asked for a change and waits on: its own peer, not the user. */
+export function waitingOn(t: Ticket, index: number): number | null {
+  return t.requests?.find((r) => r.from === index && r.status === 'open')?.to ?? null
+}
+
+/** Lets PR `to` edit `files`, each kept by its owner too. A reason it cannot, or null. */
+function grant(t: Ticket, to: number, files: string[], by: FileLease['by'], why: string, env: EngineEnv): string | null {
+  const pr = prOf(t, to)
+  const repo = pr && plannedOf(t, pr)?.repo
+  if (!pr || !repo) return `no PR ${to}`
+  t.leases ??= []
+  for (const file of files.map(norm)) {
+    const owner = planOwner(t, repo, file)
+    if (owner === to || leased(t, to, file)) continue
+    // A file no PR owns is the user's to give.
+    if (owner === undefined && by !== 'user') return `${file} is not owned by any PR`
+    t.leases.push({ repo, path: file, to, owner: owner ?? 0, by, why, at: env.now })
+    log(t, env, to, by === 'owner' ? 'coder' : by, `may edit ${file} (${owner ? `${keyOf(t, owner)}'s` : 'no PR\'s'}): leased by ${by === 'owner' ? 'its owner' : by}`)
+  }
+  pr.denied = pr.denied?.filter((d) => !leased(t, to, d.path))
+  return null
+}
+
+/**
+ * A PR's ask of the PR that owns files it needs. The owner's agent answers
+ * (answer_request). While it is not at work (paused, its tile closed or down)
+ * tring lets the asker edit the files itself, rather than leave it waiting or
+ * ask the user. Waiting on a peer is no card: its lane says so (waitingOn).
+ */
+function requestChange(t: Ticket, e: Extract<EngineEvent, { type: 'requestChange' }>, env: EngineEnv, out: Command[]): string | null {
+  const from = prOf(t, e.from)
+  const to = prOf(t, e.to)
+  if (!from || !to) return 'no such PR'
+  if (e.from === e.to) return 'that is your own PR: edit its files yourself'
+  const files = [...new Set((e.files ?? []).map(norm).filter(Boolean))]
+  const repo = plannedOf(t, from)?.repo
+  const foreign = files.filter((f) => planOwner(t, repo, f) !== e.to)
+  if (foreign.length) return `${foreign.join(', ')}: not ${keyOf(t, e.to)}'s; ask the PR that owns each file`
+  const away = e.ownerAway || to.paused
+  if (away && !files.length) return `${keyOf(t, e.to)}'s agent is not at work: name the files you need (files), and tring lets you edit them`
+  t.requests ??= []
+  const req: PeerRequest = { id: `r${t.requests.length + 1}`, from: e.from, to: e.to, what: e.what.trim(), files, at: env.now, status: 'open' }
+  t.requests.push(req)
+  if (away) {
+    const why = grant(t, e.from, files, 'tring', `${keyOf(t, e.to)} was not at work: ${req.what}`, env)
+    if (why) { t.requests.pop(); return why }
+    req.status = 'leased'
+    req.answer = `${keyOf(t, e.to)}'s agent was not at work, so tring let you edit them`
+    return null
+  }
+  log(t, env, e.to, 'coder', `${keyOf(t, e.from)} asks (${req.id}): ${req.what}`)
+  out.push({ do: 'note', pr: e.to, note: { kind: 'changeRequest', from: e.from, what: req.what, id: req.id, files } })
+  return null
+}
+
+/** The owner's answer to a request. Declining is the peers disagreeing: only then is it the user's. */
+function answerRequest(t: Ticket, e: Extract<EngineEvent, { type: 'answerRequest' }>, env: EngineEnv, out: Command[]): string | null {
+  const req = t.requests?.find((r) => r.id === e.id)
+  if (!req) return `no request ${e.id}`
+  if (req.to !== e.pr) return `request ${e.id} is to ${keyOf(t, req.to)}, not to you`
+  if (req.status !== 'open') return `request ${e.id} was already answered (${req.status})`
+  const note = e.note.trim()
+  if (e.outcome === 'lease') {
+    if (!req.files.length) return `request ${e.id} names no files: make the change yourself (done), or decline`
+    const why = grant(t, req.from, req.files, 'owner', note || req.what, env)
+    if (why) return why
+  }
+  req.status = e.outcome === 'lease' ? 'leased' : e.outcome === 'done' ? 'done' : 'declined'
+  req.answer = note
+  log(t, env, req.to, 'coder', `answered ${req.id} from ${keyOf(t, req.from)}: ${req.status}${note ? `: ${note}` : ''}`)
+  const asker = prOf(t, req.from)
+  if (asker) {
+    asker.lastActivity = env.now
+    if (req.status === 'declined') {
+      asker.flags.blocked = `${keyOf(t, req.to)} declined ${keyOf(t, req.from)}'s request (${req.what}): ${note || 'no reason given'}`
+      asker.work = 'idle'
+    }
+  }
+  out.push({ do: 'note', pr: req.from, note: { kind: 'peerAnswer', from: req.to, outcome: req.status, files: req.files, note, by: 'owner' } })
+  return null
+}
+
+/** Files another PR owns that a PR was refused or asked for, and may not edit yet: what its card offers to let it. */
+function leaseable(t: Ticket, pr: StackPr): string[] {
+  const asked = (t.requests ?? []).filter((r) => r.from === pr.index && r.status !== 'done' && r.status !== 'leased').flatMap((r) => r.files)
+  return [...new Set([...(pr.denied ?? []).map((d) => d.path), ...asked])].filter((f) => !leased(t, pr.index, f)).slice(0, 3)
+}
+
+const NEGATED = /\b(not|no|never|don'?t|doesn'?t|shouldn'?t|mustn'?t|can'?t|cannot|won'?t)\b/i
+
+/**
+ * The user's words to a PR (a card's answer, a tell) that let it edit a file
+ * it was refused or asked for: naming the file, and saying nothing against
+ * it. tring leases the file then, so its edit gate stops refusing what the
+ * user has already decided.
+ */
+function leaseFromWords(t: Ticket, pr: StackPr, text: string, env: EngineEnv, out: Command[]): void {
+  if (NEGATED.test(text)) return
+  const lower = text.toLowerCase()
+  const files = leaseable(t, pr).filter((f) => lower.includes(f.toLowerCase()) || lower.includes(f.split('/').pop()!.toLowerCase()))
+  if (!files.length || grant(t, pr.index, files, 'user', `the user: ${text}`, env)) return
+  out.push({ do: 'note', pr: pr.index, note: { kind: 'leased', files } })
+}
+
+/** A lease the user gave ends a PR's wait on it: back at its coding, watched again. */
+function unblockForLease(t: Ticket, pr: StackPr, env: EngineEnv): void {
+  if (pr.flags.blocked && !notRunning(pr.flags.blocked)) pr.flags.blocked = null
+  pr.lastActivity = env.now
+  if (pr.status === 'coding' && pr.work === 'idle') pr.work = 'coding'
 }

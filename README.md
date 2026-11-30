@@ -745,7 +745,13 @@ auto` with its own settings, and tring's hook denies an edit outside the PR's fi
 leaving its own feature/bugfix/hotfix branch, a push of anything but that branch (or into
 its open PR before you click Push), and any merge. Agents report through a `tring-stack` MCP
 server that only their own token opens, and a "tests pass" counts only for a committed
-HEAD. At most *Agents per ticket* (4–16) work at once, and none start while the usage
+HEAD. A unit that needs a change in a file another unit owns asks that unit's agent
+(`request_change`), not you: the owner makes the change, or lets the asker edit the file
+too (a lease), and its lane reads *waiting on CHV-1-3* meanwhile. If the owner is not at
+work (paused, its tile closed or down) or does not answer within 10 minutes, tring gives
+the lease itself. Only a decline reaches you, and its card can *Let CHV-1-4 edit app.ts*.
+An answer of yours that names the file gives the lease too, as does telling the
+orchestrator. At most *Agents per ticket* (4–16) work at once, and none start while the usage
 panel shows a limit at 90 % or more. The ticket's feature card (pinned at the top of the
 inbox, on the phone too) shows its progress and checklist; the tab shows a work view: a
 stack joined bottom up, independent units side by side, or a single PR's commits, each

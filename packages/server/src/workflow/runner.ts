@@ -10,7 +10,7 @@ import { secretEquals } from '../security.ts'
 import { TAB_NAME_MAX, ToolError, type ToolDef, type WorkflowTools } from '../orchestrator-tools.ts'
 import { cleanPrompt, typePrompt } from '../type-prompt.ts'
 import { coderBrief, integratorBrief, jobText, noteText, plannerBrief, reminderText, repoTests, reviewerBrief } from './briefs.ts'
-import { cardsFor, checklist, NOT_RUNNING, openQuestion, prOf, pushBase, step, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
+import { cardsFor, checklist, leased, NOT_RUNNING, openQuestion, prOf, pushBase, step, waitingOn, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
 import { HeadWatcher, type StackGit } from './git.ts'
 import { matches } from './plan.ts'
 import { toolsFor, type Role } from './stack-tools.ts'
@@ -547,6 +547,19 @@ export class WorkflowRunner implements WorkflowTools {
     }
   }
 
+  /**
+   * A PR's coder is not at work to answer a peer's request: the PR is paused,
+   * or no Claude Code is running in a tile of its (closed after its review,
+   * down after a restart).
+   */
+  private away(t: Ticket, pr: number): boolean {
+    const p = prOf(t, pr)
+    if (!p || p.paused) return true
+    const r = this.recordFor(t.id, 'coder', pr)
+    const s = r && this.sessionOf(r)
+    return !s || !s.agentUp()
+  }
+
   /** What a tile's agent owes tring, if anything: what it is doing and the tool that reports it. */
   private owed(t: Ticket, r: TileRecord): { what: string; tool: string } | null {
     if (!AT_WORK.has(t.phase)) return null
@@ -557,7 +570,8 @@ export class WorkflowRunner implements WorkflowTools {
         ? { what: `checking ${r.repo}'s PRs of ${t.localKey} together`, tool: '`report_integration`' } : null
     }
     const p = r.pr !== null ? prOf(t, r.pr) : undefined
-    if (!p || p.paused || p.flags.blocked) return null
+    // Waiting on a peer's answer (request_change) is not owing tring anything either.
+    if (!p || p.paused || p.flags.blocked || (r.role === 'coder' && waitingOn(t, p.index) !== null)) return null
     const key = localKeyOf(t, p.index)
     if (r.role === 'reviewer') return p.reviewing ? { what: `reviewing ${key}`, tool: '`submit_review`' } : null
     switch (p.work) {
@@ -861,6 +875,7 @@ export class WorkflowRunner implements WorkflowTools {
             // The tiles open now, so a tap on the PR opens one that is there.
             slot: this.recordFor(t.id, 'coder', x.index)?.slot ?? null,
             reviewSlot: this.recordFor(t.id, 'reviewer', x.index)?.slot ?? null,
+            waitingOn: ((n) => n === null ? null : localKeyOf(t, n))(waitingOn(t, x.index)),
           }
         }),
       })),
@@ -946,11 +961,15 @@ export class WorkflowRunner implements WorkflowTools {
       return { decision: 'deny', reason: `${file} is outside your worktree (${pr.worktree}). Work only there.` }
     }
     if (planned.owns.some((g) => matches(g, rel))) return { decision: 'allow', reason: `${rel} is owned by ${localKeyOf(t, index)}.` }
+    if (leased(t, index, rel)) return { decision: 'allow', reason: `${localKeyOf(t, index)} may edit ${rel} too (leased).` }
     const owner = t.plan!.prs.find((x) => x.repo === planned.repo && x.index !== index && x.owns.some((g) => matches(g, rel)))
+    // Kept on the PR, so its card can offer the user to let it edit the file.
+    if (owner) void this.run(t.id, { type: 'editDenied', pr: index, path: rel, owner: owner.index })
     return {
       decision: 'deny',
       reason: owner
-        ? `${rel} belongs to ${localKeyOf(t, owner.index)}. Call request_change to ask it for the change instead.`
+        ? `${rel} belongs to ${localKeyOf(t, owner.index)}. Ask it, not the user: call request_change with to_pr ${owner.index}, ` +
+          `files ["${rel}"] and the change you need. Its agent makes it or lets you edit the file, and the answer is typed to you.`
         : `${rel} is not owned by any PR in the plan. If your PR needs it, call blocked and say so; the user decides.`,
     }
   }
@@ -1032,8 +1051,22 @@ export class WorkflowRunner implements WorkflowTools {
           type: 'resolveFinding', pr: r.pr!, finding: str('id'),
           outcome: str('outcome') === 'declined' ? 'declined' : 'fixed', note: str('note'),
         }), 'Recorded.')
-      case 'request_change':
-        return say(await this.run(t.id, { type: 'requestChange', from: r.pr!, to: Number(args['to_pr']), what: str('what') }), 'Sent to that PR.')
+      case 'request_change': {
+        const to = Number(args['to_pr'])
+        const files = (Array.isArray(args['files']) ? args['files'] : []).filter((f): f is string => typeof f === 'string')
+        const notice = await this.run(t.id, { type: 'requestChange', from: r.pr!, to, what: str('what'), files, ownerAway: this.away(t, to) })
+        if (notice) throw new ToolError(notice)
+        const req = this.d.store.get(t.id)!.requests!.at(-1)!
+        return req.status === 'leased'
+          ? `${localKeyOf(t, to)}'s agent is not at work, so tring lets you edit ${req.files.join(', ')} now. Make your change there, keeping clear of its lines.`
+          : `Asked ${localKeyOf(t, to)} (${req.id}). Carry on with the rest of your work; its answer is typed to you.`
+      }
+      case 'answer_request': {
+        const outcome = str('outcome')
+        if (outcome !== 'done' && outcome !== 'lease' && outcome !== 'decline') throw new ToolError('outcome is done, lease or decline')
+        return say(await this.run(t.id, { type: 'answerRequest', pr: r.pr!, id: str('id'), outcome, note: str('note') }),
+          outcome === 'decline' ? 'Declined: the user decides.' : 'Answered; it has been told.')
+      }
       case 'amend_interface':
         return say(await this.run(t.id, { type: 'amendInterface', pr: r.pr!, name: str('name'), contract: str('contract'), why: str('why') }),
           'Asked the user. Keep to the current contract until you hear back.')
@@ -1278,6 +1311,14 @@ export class WorkflowRunner implements WorkflowTools {
     const value = typeof args['value'] === 'number' ? args['value']
       : action === 'approve' && typeof args['strategy'] === 'string' ? `${args['strategy']}${args['combined'] === true ? ':combined' : ''}`
       : undefined
+    // The user lets a PR edit a file another PR owns: tring's gate stops refusing it.
+    if (action === 'lease') {
+      const file = typeof args['file'] === 'string' ? args['file'].trim() : ''
+      if (pr === undefined || !file) throw new ToolError('lease needs pr and file (repo-relative, e.g. app.ts)')
+      const notice = await this.run(t.id, { type: 'lease', pr, path: file, why: text || 'the user, through the orchestrator' })
+      if (notice) throw new ToolError(notice)
+      return `${localKeyOf(t, pr)} may edit ${file} now, alongside its owner; it has been told.`
+    }
     if (action === 'tell') {
       if (pr === undefined || !text) throw new ToolError('tell needs pr and text')
       const notice = await this.run(t.id, { type: 'tell', pr, text })

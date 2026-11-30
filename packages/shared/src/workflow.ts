@@ -237,6 +237,8 @@ export interface TicketView {
       slot: number | null
       /** Its reviewer's tile, while it is being reviewed. */
       reviewSlot?: number | null
+      /** The PR it asked for a change and waits on (request_change), e.g. "CHV-1-3"; not the user. */
+      waitingOn?: string | null
     }>
   }>
 }
@@ -329,6 +331,41 @@ export interface StackPr {
   changes?: string[]
   /** Making such a change: a head it moves restacks what sits on it without asking, until it is review-clean again. */
   changing?: boolean
+  /** Files another PR owns that its edits were refused, latest first: its card offers to let it edit them. */
+  denied?: Array<{ path: string; owner: number }>
+}
+
+/**
+ * Leave for a PR to edit a file another PR owns, the owner keeping it too: the
+ * owner granted it (answer_request), tring did while the owner was not at work,
+ * or the user did. Whole files: an edit's lines are not tracked.
+ */
+export interface FileLease {
+  repo: string
+  /** Repo-relative, forward slashes. */
+  path: string
+  /** The PR that may edit it now. */
+  to: number
+  /** The PR that owns it in the plan. */
+  owner: number
+  by: 'owner' | 'tring' | 'user'
+  why: string
+  at: number
+}
+
+/** A PR's ask of the PR that owns files it needs (request_change), answered by that PR's agent. */
+export interface PeerRequest {
+  /** r1, r2, … */
+  id: string
+  from: number
+  to: number
+  what: string
+  /** The files it is about, repo-relative: what a lease would cover. */
+  files: string[]
+  at: number
+  /** open until the owner answers: it made the change (done), let the asker edit the files (leased), or declined. */
+  status: 'open' | 'done' | 'leased' | 'declined'
+  answer?: string
 }
 
 /**
@@ -419,6 +456,10 @@ export interface Ticket {
   decisions: BuildDecision[]
   /** What its branches are named under: feature/, bugfix/ or hotfix/. Never the base branch. Absent: feature. */
   branchKind?: BranchKind
+  /** Files a PR may edit beyond the ones it owns. */
+  leases?: FileLease[]
+  /** The PRs' asks of each other (request_change), in order. */
+  requests?: PeerRequest[]
 }
 
 export const BRANCH_KINDS = ['feature', 'bugfix', 'hotfix'] as const

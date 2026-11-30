@@ -13,7 +13,10 @@ import { interviewLines, localKeyOf } from './tickets.ts'
 const rules = (t: Ticket): string => `Rules of this ticket (tring enforces them; a refused tool call says why):
 - You work in your own worktree only, on your own branch. Never develop, main or another branch, and no new branches.
   One agent per worktree.
-- You may edit only the files your PR owns. For anything else, call \`request_change\` to ask the PR that owns it.
+- You may edit only the files your PR owns, and files another PR has let you edit. When you need a change in a file
+  another PR owns, ask that PR, not the user: call \`request_change\` naming the file(s). Its agent makes the change
+  or lets you edit them, and its answer is typed to you; meanwhile carry on with the rest of your work. Never call
+  \`blocked\` over who owns a file.
 - Never create, edit or comment on tickets in any tracker (Goby, Jira, GitHub issues). tring keeps local tickets.
 ${t.strategy === 'single' ? `- Commit as you go, on your own branch. Never push: tring pushes the single PR.
 - Never open a PR, merge or rebase unless tring tells you to.` : `- Commit as you go. You may push your own branch whenever you like (\`git push -u origin HEAD\`; after a rebase,
@@ -253,8 +256,23 @@ export function noteText(t: Ticket, note: Note): string {
       return 'tring has not heard from you in a while. Summarise in a few lines where you are and what, if anything, is blocking you, then carry on or call `blocked`.'
     case 'tell':
       return `The user says: ${note.text}`
-    case 'changeRequest':
-      return `${localKeyOf(t, note.from)} asks for a change in files you own: ${note.what}\nIf it fits your scope, make it, commit and test; otherwise call \`blocked\` explaining why.`
+    case 'changeRequest': {
+      const files = note.files?.length ? ` (${note.files.join(', ')})` : ''
+      if (!note.id) return `${localKeyOf(t, note.from)} asks for a change in files you own${files}: ${note.what}\nIf it fits your scope, make it, commit and test.`
+      return `${localKeyOf(t, note.from)} asks (${note.id}) for a change in files you own${files}: ${note.what}\n` +
+        `Answer it with \`answer_request\` (id "${note.id}") soon: it waits on you. Either make the change yourself, commit ` +
+        'and test, then answer "done"; or, when the change belongs in its PR (it needs code only its branch has), answer ' +
+        '"lease" to let it edit the files too. Answer "decline", saying why, only when it goes against the plan: then the user decides.'
+    }
+    case 'peerAnswer': {
+      const who = `${localKeyOf(t, note.from)} ${note.by === 'tring' ? 'was not at work, so tring answered' : 'answered'} your request`
+      const said = note.note ? ` ("${note.note}")` : ''
+      if (note.outcome === 'leased') return `${who}: you may edit ${note.files.join(', ')} now${said}. Make your change there, keeping clear of its lines, and carry on.`
+      if (note.outcome === 'done') return `${who}: it made the change${said}. It reaches your branch when you are restacked onto it; carry on.`
+      return `${who}: declined${said}. The user decides now; wait for their answer.`
+    }
+    case 'leased':
+      return `The user lets you edit ${note.files.join(', ')}, which another PR owns. Make your change there, keeping clear of its lines, and carry on.`
     case 'interfaceChanged':
       return `The plan changed: the interface ${note.name} is now: ${note.contract}\nCode against the new contract.`
     case 'amendRejected':

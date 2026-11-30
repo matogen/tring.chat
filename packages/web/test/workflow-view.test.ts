@@ -167,6 +167,17 @@ describe('the stack rail and tab badge', () => {
     expect(rows[0]!.chips[1]!.on).toBe('CHV-9-1')
   })
 
+  it('says a PR waits on the peer it asked, not on the user', () => {
+    const [row] = workRows(view([
+      pr({ index: 3, status: 'review-clean' }),
+      pr({ index: 4, status: 'coding', on: 'CHV-9-3', work: 'coding', waitingOn: 'CHV-9-3' }),
+    ]))
+    expect(row!.chips.map((c) => [c.key, c.label, c.marks])).toEqual([
+      ['CHV-9-3', 'review clean', []],
+      ['CHV-9-4', 'waiting on CHV-9-3', []],
+    ])
+  })
+
   it('joins a stack\'s units bottom up, and leaves independent ones side by side on the base', () => {
     const stacked = workRows(view([pr({ index: 1 }), pr({ index: 2, on: 'CHV-9-1' }), pr({ index: 3 })]))[0]!
     expect(stacked.shape).toBe('stack')

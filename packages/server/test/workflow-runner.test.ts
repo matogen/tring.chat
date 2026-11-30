@@ -1018,6 +1018,127 @@ describe('WorkflowRunner: an agent that owes a report', () => {
   })
 })
 
+describe('WorkflowRunner: a file another PR owns', () => {
+  const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms))
+
+  /** Two PRs side by side, both coding: CHV-9-1 owns db/**, CHV-9-2 owns src/routes/**. */
+  async function twoAtWork() {
+    const r = await rig()
+    await r.runner.startTicket({ key: 'CHV-9', title: 'Orders', text: 'x', source: 'goby', repos: [{ path: ROOT }] })
+    await sleep(50)
+    await r.as('CHV-9 planner')('submit_plan', {
+      plan: {
+        ...plan, interfaces: [], advice: advice('independent'),
+        prs: [planned({ index: 1, title: 'Table', owns: ['db/**'] }), planned({ index: 2, title: 'API', owns: ['src/routes/**'] })],
+      },
+    })
+    await r.runner.ticketAction({ ticket: 'CHV-9', action: 'approve', strategy: 'independent' })
+    await sleep(50)
+    await r.flush()
+    const one = r.tile('CHV-9-1')!
+    const two = r.tile('CHV-9-2')!
+    const editAs = (s: FakeSession, pr: number) => () =>
+      r.runner.gate(s.id, 'Edit', { file_path: path.join(prOf(r.ticket(), pr)!.worktree!, 'db', 'orders.sql') })
+    const waiting = () => r.runner.ticketViews()[0]!.repos[0]!.prs.find((p) => p.index === 2)!.waitingOn
+    return { r, one, two, edit: editAs(two, 2), ownerEdit: editAs(one, 1), waiting }
+  }
+
+  it('asks the PR that owns it, not the user, and edits it once that PR lets it', async () => {
+    const { r, one, two, edit, ownerEdit, waiting } = await twoAtWork()
+    expect(edit()).toEqual({
+      decision: 'deny',
+      reason: expect.stringMatching(/^db\/orders\.sql belongs to CHV-9-1\. Ask it, not the user: call request_change with to_pr 1, files \["db\/orders\.sql"\]/),
+    })
+    await sleep(20)
+    expect(prOf(r.ticket(), 2)!.denied).toEqual([{ path: 'db/orders.sql', owner: 1 }])
+    expect(await r.as('CHV-9-2')('request_change', { to_pr: 1, what: 'add a status column', files: ['db/orders.sql'] }))
+      .toBe('Asked CHV-9-1 (r1). Carry on with the rest of your work; its answer is typed to you.')
+    // It waits on its peer: its lane says so, and nothing goes to the user.
+    expect(waiting()).toBe('CHV-9-1')
+    expect(cardsFor(r.ticket()).filter((c) => c.kind === 'blocked')).toEqual([])
+    const [before1, before2] = [one.typed.length, two.typed.length]
+    await r.flush()
+    expect(one.typed.slice(before1)).toEqual([expect.stringContaining('CHV-9-2 asks (r1) for a change in files you own (db/orders.sql): add a status column')])
+    expect(one.typed.at(-1)).toMatch(/answer_request/)
+    // No "you owe a report" while it waits.
+    r.advance(100_000); await r.flush()
+    expect(two.typed.slice(before2)).toEqual([])
+    expect(await r.as('CHV-9-1')('answer_request', { id: 'r1', outcome: 'lease', note: 'it needs your enum' })).toBe('Answered; it has been told.')
+    expect(edit()).toMatchObject({ decision: 'allow', reason: 'CHV-9-2 may edit db/orders.sql too (leased).' })
+    expect(ownerEdit()).toMatchObject({ decision: 'allow' })
+    expect(r.ticket().leases).toEqual([expect.objectContaining({ repo: 'api', path: 'db/orders.sql', to: 2, owner: 1, by: 'owner' })])
+    expect(waiting()).toBeNull()
+    await r.flush()
+    expect(two.typed.slice(before2)).toEqual([expect.stringContaining('CHV-9-1 answered your request: you may edit db/orders.sql now ("it needs your enum")')])
+    // Answered once.
+    await expect(r.as('CHV-9-1')('answer_request', { id: 'r1', outcome: 'done', note: 'x' })).rejects.toThrow(/already answered/)
+  })
+
+  it('lets the asker edit the files itself when the owner is not at work, or asks it to name them', async () => {
+    const { r, one, edit } = await twoAtWork()
+    // Its Claude Code is down: nobody to answer.
+    one.up = false
+    await expect(r.as('CHV-9-2')('request_change', { to_pr: 1, what: 'a status column' })).rejects.toThrow(/not at work: name the files/)
+    const before = one.typed.length
+    expect(await r.as('CHV-9-2')('request_change', { to_pr: 1, what: 'a status column', files: ['./db/orders.sql'] }))
+      .toBe('CHV-9-1\'s agent is not at work, so tring lets you edit db/orders.sql now. Make your change there, keeping clear of its lines.')
+    expect(edit()).toMatchObject({ decision: 'allow' })
+    expect(r.ticket().leases).toEqual([expect.objectContaining({ path: 'db/orders.sql', to: 2, by: 'tring' })])
+    expect(r.ticket().requests).toEqual([expect.objectContaining({ id: 'r1', status: 'leased' })])
+    expect(one.typed.slice(before)).toEqual([])
+    // Only the owner's files: another PR's are not its to lease.
+    await expect(r.as('CHV-9-1')('request_change', { to_pr: 2, what: 'x', files: ['db/orders.sql'] })).rejects.toThrow(/not CHV-9-2's/)
+  })
+
+  it('leaves an unanswered request to tring after the stuck time, without calling the waiting PR stuck', async () => {
+    const { r, two, edit } = await twoAtWork()
+    await r.as('CHV-9-2')('request_change', { to_pr: 1, what: 'a status column', files: ['db/orders.sql'] })
+    const before = two.typed.length
+    for (let i = 0; i < 21; i++) { r.advance(30_000); await r.flush() }
+    expect(edit()).toMatchObject({ decision: 'allow' })
+    expect(prOf(r.ticket(), 2)!.flags.blocked).toBeNull()
+    expect(two.typed.slice(before)).toContainEqual(expect.stringContaining('CHV-9-1 was not at work, so tring answered your request: you may edit db/orders.sql now'))
+  })
+
+  it('takes a decline to the user, whose card lets the asker edit the file', async () => {
+    const { r, two, edit } = await twoAtWork()
+    await r.as('CHV-9-2')('request_change', { to_pr: 1, what: 'a status column', files: ['db/orders.sql'] })
+    expect(await r.as('CHV-9-1')('answer_request', { id: 'r1', outcome: 'decline', note: 'the plan keeps statuses out of the table' })).toBe('Declined: the user decides.')
+    const card = cardsFor(r.ticket()).find((c) => c.kind === 'blocked' && c.prIndex === 2)!
+    expect(card.title).toBe('CHV-9-2 API needs you')
+    expect(card.body).toBe('CHV-9-1 declined CHV-9-2\'s request (a status column): the plan keeps statuses out of the table')
+    expect(card.actions.map((a) => [a.id, a.label])).toContainEqual(['lease:db/orders.sql', 'Let CHV-9-2 edit db/orders.sql'])
+    const before = two.typed.length
+    await r.runner.act(r.ticket().id, card.id, 'lease:db/orders.sql')
+    expect(edit()).toMatchObject({ decision: 'allow' })
+    expect(prOf(r.ticket(), 2)).toMatchObject({ work: 'coding', flags: expect.objectContaining({ blocked: null }) })
+    expect(r.ticket().leases).toEqual([expect.objectContaining({ path: 'db/orders.sql', to: 2, by: 'user' })])
+    await r.flush()
+    expect(two.typed.slice(before)).toContainEqual(expect.stringContaining('The user lets you edit db/orders.sql, which another PR owns.'))
+  })
+
+  it('applies the lease a user\'s answer implies, and not one it refuses (CHV-2864-4 and app.ts)', async () => {
+    const { r, edit } = await twoAtWork()
+    edit()
+    await sleep(20)
+    await r.as('CHV-9-2')('blocked', { reason: 'orders.sql belongs to CHV-9-1; may I edit it?' })
+    await expect(r.runner.ticketAction({ ticket: 'CHV-9', action: 'answer', pr: 2, text: 'No, leave orders.sql to CHV-9-1' })).resolves.toMatch(/Done/)
+    expect(edit()).toMatchObject({ decision: 'deny' })
+    await r.as('CHV-9-2')('blocked', { reason: 'then how do I add the column?' })
+    await r.runner.ticketAction({ ticket: 'CHV-9', action: 'answer', pr: 2, text: 'You make the orders.sql edits in CHV-9-2' })
+    expect(edit()).toMatchObject({ decision: 'allow' })
+    expect(r.ticket().leases).toEqual([expect.objectContaining({ path: 'db/orders.sql', to: 2, by: 'user' })])
+  })
+
+  it('lets the orchestrator give a PR a file the user said it may edit, card or not', async () => {
+    const { r, edit } = await twoAtWork()
+    expect(await r.runner.ticketAction({ ticket: 'CHV-9', action: 'lease', pr: 2, file: 'db/orders.sql' }))
+      .toBe('CHV-9-2 may edit db/orders.sql now, alongside its owner; it has been told.')
+    expect(edit()).toMatchObject({ decision: 'allow' })
+    await expect(r.runner.ticketAction({ ticket: 'CHV-9', action: 'lease', pr: 2 })).rejects.toThrow(/needs pr and file/)
+  })
+})
+
 describe('the stack engine after a restart', () => {
   it('starts the stuck clock again for work in flight, and lifts only the stuck flag tring set', async () => {
     const r = await approved()

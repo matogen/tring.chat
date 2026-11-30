@@ -102,11 +102,29 @@ const CODER: ToolDef[] = [
   },
   {
     name: 'request_change',
-    description: 'Ask the PR that owns a file for a change you need there (you may not edit it yourself).',
+    description: 'Ask the PR that owns a file for a change you need there, instead of the user. Its agent makes the change or lets you edit the files (a lease), and its answer is typed to you; when it is not at work, tring lets you edit them at once. Name the files.',
     inputSchema: {
       type: 'object',
-      properties: { to_pr: { type: 'integer', minimum: 1 }, what: { type: 'string' } },
+      properties: {
+        to_pr: { type: 'integer', minimum: 1, description: 'The PR that owns the file(s): the n in <KEY>-n.' },
+        what: { type: 'string', description: 'The change you need, and why your PR needs it.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'The files, relative to the repo root (e.g. "app.ts").' },
+      },
       required: ['to_pr', 'what'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'answer_request',
+    description: 'Answer another PR\'s request_change to you: "done" (you made the change), "lease" (it may edit the files itself, when the change needs code only its branch has), or "decline" (it goes against the plan; the user then decides).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'The request id, e.g. "r1".' },
+        outcome: { type: 'string', enum: ['done', 'lease', 'decline'] },
+        note: { type: 'string', description: 'What you changed, what it may change, or why you decline.' },
+      },
+      required: ['id', 'outcome', 'note'],
       additionalProperties: false,
     },
   },
@@ -135,7 +153,7 @@ const CODER: ToolDef[] = [
   },
   {
     name: 'blocked',
-    description: 'Only when going on would be destructive or wasted: a conflict in a file you do not own, something broken outside your PR, a plan that cannot work as written. It stops your PR and goes to the user on the ticket\'s card; their answer is typed back to you. A question the brief leaves open is not this: decide it and call record_decision.',
+    description: 'Only when going on would be destructive or wasted: a conflict in a file you do not own, something broken outside your PR, a plan that cannot work as written. It stops your PR and goes to the user on the ticket\'s card; their answer is typed back to you. A question the brief leaves open is not this: decide it and call record_decision. Nor is a file another PR owns: ask that PR with request_change.',
     inputSchema: {
       type: 'object',
       properties: { reason: { type: 'string', description: 'What stops you, and what you need to go on.' } },

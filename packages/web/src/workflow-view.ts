@@ -260,7 +260,9 @@ export function workRows(t: TicketView): WorkRow[] {
       slot: (p.reviewing ? p.reviewSlot : null) ?? p.slot ?? p.reviewSlot ?? null,
       joined: t.strategy !== 'independent' && n > 0 && r.prs[n - 1]!.key === p.on,
       verified: r.combined?.commits.find((c) => c.unit === p.index)?.verified ?? null,
+      // Waiting on a peer's answer is the PR's own business, not a card for the user.
       label: p.reviewing ? 'being reviewed' : p.queued ? 'queued'
+        : p.waitingOn ? `waiting on ${p.waitingOn}`
         : p.work === 'restacking' ? 'restacking'
         : p.work === 'pushing' ? 'pushing' : p.work === 'fixing' ? 'fixing' : STATUS_LABEL[p.status],
       marks: [
