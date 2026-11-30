@@ -784,6 +784,8 @@ function act(t: Ticket, e: Extract<EngineEvent, { type: 'action' }>, env: Engine
       return null
     }
     case 'answer':
+      // Before the reason goes: a file it names may be what the answer lets it edit.
+      leaseFromWords(t, pr!, text, env, out)
       pr!.flags.blocked = null
       pr!.lastActivity = env.now
       // Back at the coding it asked from, so tring watches it again (stuck
@@ -791,7 +793,6 @@ function act(t: Ticket, e: Extract<EngineEvent, { type: 'action' }>, env: Engine
       if (pr!.status === 'coding' && pr!.work === 'idle') pr!.work = 'coding'
       log(t, env, pr!.index, 'user', `answered: ${text}`)
       out.push({ do: 'note', pr: pr!.index, note: { kind: 'tell', text } })
-      leaseFromWords(t, pr!, text, env, out)
       return null
     case 'lease': {
       const file = e.action.slice('lease:'.length)
@@ -1834,7 +1835,11 @@ function answerRequest(t: Ticket, e: Extract<EngineEvent, { type: 'answerRequest
 /** Files another PR owns that a PR was refused or asked for, and may not edit yet: what its card offers to let it. */
 function leaseable(t: Ticket, pr: StackPr): string[] {
   const asked = (t.requests ?? []).filter((r) => r.from === pr.index && r.status !== 'done' && r.status !== 'leased').flatMap((r) => r.files)
-  return [...new Set([...(pr.denied ?? []).map((d) => d.path), ...asked])].filter((f) => !leased(t, pr.index, f)).slice(0, 3)
+  // And what its own blocked reason names that another PR owns ("app.ts belongs to CHV-2864-3").
+  const repo = plannedOf(t, pr)?.repo
+  const named = [...(pr.flags.blocked ?? '').matchAll(/[\w./-]+\.[A-Za-z]\w*/g)].map((m) => norm(m[0]).replace(/\.$/, ''))
+    .filter((f) => { const o = planOwner(t, repo, f); return o !== undefined && o !== pr.index })
+  return [...new Set([...(pr.denied ?? []).map((d) => d.path), ...asked, ...named])].filter((f) => !leased(t, pr.index, f)).slice(0, 3)
 }
 
 const NEGATED = /\b(not|no|never|don'?t|doesn'?t|shouldn'?t|mustn'?t|can'?t|cannot|won'?t)\b/i

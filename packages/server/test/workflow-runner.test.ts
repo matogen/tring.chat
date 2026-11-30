@@ -1130,6 +1130,15 @@ describe('WorkflowRunner: a file another PR owns', () => {
     expect(r.ticket().leases).toEqual([expect.objectContaining({ path: 'db/orders.sql', to: 2, by: 'user' })])
   })
 
+  it('offers the lease a blocked PR\'s own words ask for, with no refusal on record (after a restart)', async () => {
+    const { r, edit } = await twoAtWork()
+    await r.as('CHV-9-2')('blocked', { reason: 'tring\'s hook blocks Edit on db/orders.sql ("db/orders.sql belongs to CHV-9-1"). Needed: add db/orders.sql to CHV-9-2\'s files. src/routes/orders.ts is mine.' })
+    const card = cardsFor(r.ticket()).find((c) => c.kind === 'blocked' && c.prIndex === 2)!
+    expect(card.actions.filter((a) => a.id.startsWith('lease:')).map((a) => a.label)).toEqual(['Let CHV-9-2 edit db/orders.sql'])
+    await r.runner.ticketAction({ ticket: 'CHV-9', action: 'answer', pr: 2, text: 'Agreed: CHV-9-2 makes the orders.sql edits.' })
+    expect(edit()).toMatchObject({ decision: 'allow' })
+  })
+
   it('lets the orchestrator give a PR a file the user said it may edit, card or not', async () => {
     const { r, edit } = await twoAtWork()
     expect(await r.runner.ticketAction({ ticket: 'CHV-9', action: 'lease', pr: 2, file: 'db/orders.sql' }))
