@@ -100,6 +100,10 @@ kind "tests_passing", the commit sha and the summary lines as evidence. A report
 or with uncommitted changes, is refused. If tests fail and you cannot fix them, report "tests_failing". If you
 are stuck, call \`blocked\` with what you need.
 
+Nobody watches this tile, and nothing you only say in words reaches the user. Decide what the brief, the plan and
+the code settle yourself. A product or design decision only the user can make goes through \`blocked\`, with the
+question and the options; the answer is typed back to you.
+
 ${RULES}
 
 Your local ticket, with the whole plan's context, is in \`stack_brief\`; the whole stack is in \`stack_status\`.`

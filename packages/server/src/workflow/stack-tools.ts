@@ -101,10 +101,10 @@ const CODER: ToolDef[] = [
   },
   {
     name: 'blocked',
-    description: 'You cannot go on without help: a conflict in a file you do not own, a decision, something broken outside your PR.',
+    description: 'You cannot go on without the user: a conflict in a file you do not own, something broken outside your PR, or a product or design decision your brief, the plan and the code do not settle. It is the only way to reach the user: it goes on the ticket\'s card, and their answer is typed back to you. Not for what you can decide yourself.',
     inputSchema: {
       type: 'object',
-      properties: { reason: { type: 'string' } },
+      properties: { reason: { type: 'string', description: 'What you need. For a decision: the question and the options, with the one you would pick.' } },
       required: ['reason'],
       additionalProperties: false,
     },

@@ -64,6 +64,8 @@ export interface HttpOptions {
   stack?: StackApi | null
   /** The multi-PR workflow's say on a tool call in one of its tiles (see hook-route.ts). */
   gate?: (sessionId: string, tool: string, input: Record<string, unknown>) => GateDecision | null
+  /** Whether a tile is a multi-PR ticket's, driven by the runner: its turns make no reply cards (hook-route.ts). */
+  driven?: (sessionId: string) => boolean
   /** Every hook event from a tile, by session id (the workflow watches its agents with it). */
   onHook?: (sessionId: string, event: string) => void
   /** Each usage report as it is read; the workflow's quota guard uses its limits. */
@@ -351,7 +353,7 @@ export function createHandler(opts: HttpOptions) {
       res.on('close', () => { if (!res.writableFinished) gone.abort() })
       const output = await routeHook({
         inbox: opts.inbox, session: s, event: body.event, payload,
-        signal: gone.signal, onPermission: opts.onPermission,
+        signal: gone.signal, onPermission: opts.onPermission, driven: opts.driven?.(s.id) ?? false,
         ...(opts.gate ? { gate: (tool: string, input: Record<string, unknown>) => opts.gate!(s.id, tool, input) } : {}),
       })
       if (gone.signal.aborted) return

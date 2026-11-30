@@ -311,6 +311,46 @@ describe('WorkflowRunner: the gates', () => {
     expect(r.runner.ticketOf(r.tile('CHV-9-1')!.id)).toBe('CHV-9')
     expect(r.runner.ticketOf('someone-else')).toBeNull()
   })
+
+  it('drives its own tiles\' turns, so their hand-backs make no inbox card', async () => {
+    const r = await approved()
+    expect(r.runner.drives(r.tile('CHV-9-1')!.id)).toBe(true)
+    expect(r.runner.drives('someone-else')).toBe(false)
+  })
+
+  it('turns every role\'s AskUserQuestion back: a coder asks through blocked, the rest decide', async () => {
+    const r = await started()
+    const ask = (id: string) => r.runner.gate(id, 'AskUserQuestion', { questions: [] })
+    // Tiles open as their files are written: wait for the one asked about.
+    const tile = async (name: string): Promise<FakeSession> => {
+      const end = Date.now() + 5000
+      while (!r.tile(name) && Date.now() < end) await new Promise((res) => setTimeout(res, 10))
+      return r.tile(name)!
+    }
+    expect(ask((await tile('CHV-9 planner')).id)).toMatchObject({ decision: 'deny', reason: expect.stringMatching(/plan's summary/) })
+    await r.as('CHV-9 planner')('submit_plan', { plan })
+    await r.runner.act(r.ticket().id, cardsFor(r.ticket()).find((c) => c.kind === 'plan')!.id, 'approve')
+    expect(ask((await tile('CHV-9-1')).id)).toMatchObject({ decision: 'deny', reason: expect.stringMatching(/call `blocked` with the question/) })
+    await r.as('CHV-9-1')('report', { kind: 'tests_passing', sha: 'a1', evidence: 'ok' })
+    expect(ask((await tile('CHV-9-1 review')).id)).toMatchObject({ decision: 'deny', reason: expect.stringMatching(/submit_review/) })
+    expect(ask('someone-else')).toBeNull()
+  })
+
+  it('answers a coder that asked through blocked: the answer is typed into its tile and it is back at work', async () => {
+    const r = await approved()
+    await r.flush()
+    const coder = r.tile('CHV-9-1')!
+    await r.as('CHV-9-1')('blocked', { reason: 'Should orders be soft-deleted? (a) yes, a deleted_at column; (b) no. I would pick (a).' })
+    const card = cardsFor(r.ticket()).find((c) => c.kind === 'blocked')!
+    expect(card.title).toMatch(/CHV-9-1 .* needs you/)
+    expect(card.actions.find((a) => a.primary)!.id).toBe('answer')
+    expect(await r.runner.ticketAction({ ticket: 'CHV-9', action: 'answer', pr: 1, text: '(a), with an index on it' })).toMatch(/Done/)
+    await r.flush()
+    expect(coder.typed.at(-1)).toBe('The user says: (a), with an index on it')
+    const pr = r.ticket().prs[0]!
+    expect(pr.flags.blocked).toBeNull()
+    expect(pr.work).toBe('coding')
+  })
 })
 
 describe('WorkflowRunner: the orchestrator\'s ticket tools', () => {

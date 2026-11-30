@@ -102,6 +102,21 @@ const PUSH = /\bgit\b[^;&|\n]*\bpush\b/
 /** tring opens and retargets PRs itself (open_pr), with its own token. */
 const PR_EDIT = /\bgh\s+pr\s+(create|edit|ready)\b|\bapi\.bitbucket\.org\b/
 const MERGE = /\bgh\s+pr\s+merge\b|\bgit\b[^;&|\n]*\bmerge\b[^;&|\n]*\borigin\b/
+/**
+ * What a ticket's agent is told when it reaches for AskUserQuestion. Nobody
+ * watches its tile, and its questions are not the orchestrator's: it settles
+ * what it can, and a coder raises the rest on the ticket's card (`blocked`).
+ */
+const NOBODY = 'Nobody is watching this tile: tring runs it, and the user sees only what tring raises on the ticket\'s cards.'
+const ASK_INSTEAD: Record<Role, string> = {
+  coder: `${NOBODY} Settle what your brief, the plan and the code settle, and carry on. If it is a product or design ` +
+    'decision only the user can make, call `blocked` with the question and the options: it goes on the ticket\'s card, ' +
+    'and the answer is typed back to you.',
+  planner: `${NOBODY} Make the call the ticket and the code support, and write any question still open into the plan's ` +
+    'summary: the user reads it on the plan card, and asks for changes there before approving.',
+  reviewer: `${NOBODY} Decide from the evidence: what you cannot settle, raise as a finding with \`submit_review\`.`,
+  integrator: `${NOBODY} Decide from the evidence, and report with \`report_integration\`.`,
+}
 const READY_SETTLE_MS = 1500
 /** Activity is recorded at most this often per PR: hooks fire on every tool call. */
 const ACTIVITY_EVERY_MS = 60_000
@@ -839,6 +854,7 @@ export class WorkflowRunner implements WorkflowTools {
     if (!r) return null
     const t = this.d.store.get(r.ticketId)
     if (!t) return null
+    if (tool === 'AskUserQuestion') return { decision: 'deny', reason: ASK_INSTEAD[r.role] }
     if (EDIT_TOOLS.has(tool)) {
       if (r.role !== 'coder' || r.pr === null) return { decision: 'deny', reason: `This ${r.role} tile is read-only: it does not edit files.` }
       return this.editGate(t, r.pr, String(input['file_path'] ?? input['notebook_path'] ?? input['path'] ?? ''))
@@ -1081,6 +1097,11 @@ export class WorkflowRunner implements WorkflowTools {
 
   /* ---------- the orchestrator's ticket tools ---------- */
 
+  /** Whether a session is one of a ticket's tiles, whose turns the runner drives. */
+  drives(sessionId: string): boolean {
+    return this.recordOfSession(sessionId) !== undefined
+  }
+
   ticketOf(sessionId: string): string | null {
     const r = this.recordOfSession(sessionId)
     return r ? this.d.store.get(r.ticketId)?.localKey ?? null : null
@@ -1205,6 +1226,7 @@ export class WorkflowRunner implements WorkflowTools {
       'merged-final': () => [cards[0], `merged-final:${args['repo']}`],
       merged: () => [cards[0], `merged:${pr}`],
       resume: () => [cards[0], `resume:${pr}`],
+      answer: () => [byKind('blocked'), 'answer'],
       nudge: () => [byKind('blocked'), 'nudge'],
       fresh: () => [byKind('blocked'), 'fresh'],
       pause: () => [byKind('blocked'), 'pause'],

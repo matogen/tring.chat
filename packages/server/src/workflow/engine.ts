@@ -159,6 +159,12 @@ export const STUCK_MS = 10 * 60_000
 export const STUCK_REASON = `no activity for ${Math.round(STUCK_MS / 60_000)} minutes`
 /** Review rounds in a row that each bring new held findings before the PR counts as stuck. */
 export const MAX_HELD_ROUNDS = 3
+const HELD_REASON = `${MAX_HELD_ROUNDS} review rounds in a row brought new held findings`
+
+/** A blocked flag tring set itself (a stall), as opposed to the agent's own `blocked` (a question for the user). */
+export function stalled(reason: string): boolean {
+  return reason === STUCK_REASON || reason === HELD_REASON || reason.startsWith('tring could not ')
+}
 
 const RANK: Record<PrStatus, number> = {
   planned: 0, coding: 1, 'tests-passing': 2, 'in-review': 3, 'review-clean': 4, pushed: 5, merged: 6,
@@ -517,7 +523,7 @@ function review(t: Ticket, e: Extract<EngineEvent, { type: 'review' }>, env: Eng
   pr.heldRounds = held.length ? pr.heldRounds + 1 : 0
   pr.status = held.length ? 'in-review' : 'review-clean'
   if (pr.heldRounds >= MAX_HELD_ROUNDS) {
-    pr.flags.blocked = `${MAX_HELD_ROUNDS} review rounds in a row brought new held findings`
+    pr.flags.blocked = HELD_REASON
   }
   log(t, env, pr.index, 'reviewer', `round ${round}: ${held.length} held, ${fresh.length - held.length} advisory finding(s)`)
   return null
@@ -637,6 +643,15 @@ function act(t: Ticket, e: Extract<EngineEvent, { type: 'action' }>, env: Engine
       return null
     case 'later':
       pr!.restack!.deferred = true
+      return null
+    case 'answer':
+      pr!.flags.blocked = null
+      pr!.lastActivity = env.now
+      // Back at the coding it asked from, so tring watches it again (stuck
+      // check, reminders). A fix or restack is sent again by schedule.
+      if (pr!.status === 'coding' && pr!.work === 'idle') pr!.work = 'coding'
+      log(t, env, pr!.index, 'user', `answered: ${text}`)
+      out.push({ do: 'note', pr: pr!.index, note: { kind: 'tell', text } })
       return null
     case 'nudge':
       pr!.flags.blocked = null
@@ -1026,11 +1041,16 @@ export function cardsFor(t: Ticket): CardSpec[] {
     const key = `${t.localKey}-${pr.index}`
     const title = plannedOf(t, pr)?.title ?? ''
     if (pr.flags.blocked) {
+      // The agent's own `blocked` is a question for the user, answered into its
+      // conversation; tring's (no activity, review rounds, a failed step) is a stall.
+      const asked = !stalled(pr.flags.blocked)
       cards.push({
-        id: `${t.id}:blocked:${pr.index}`, kind: 'blocked', prIndex: pr.index, title: `${key} ${title} is stuck`,
+        id: `${t.id}:blocked:${pr.index}`, kind: 'blocked', prIndex: pr.index,
+        title: asked ? `${key} ${title} needs you` : `${key} ${title} is stuck`,
         body: pr.flags.blocked,
         actions: [
-          { id: 'nudge', label: 'Nudge', primary: true }, { id: 'fresh', label: 'Fresh context' }, { id: 'pause', label: 'Pause PR' },
+          { id: 'answer', label: 'Answer…', needsText: true, ...(asked ? { primary: true } : {}) },
+          { id: 'nudge', label: 'Nudge', ...(asked ? {} : { primary: true }) }, { id: 'fresh', label: 'Fresh context' }, { id: 'pause', label: 'Pause PR' },
         ],
       })
     }

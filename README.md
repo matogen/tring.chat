@@ -749,6 +749,15 @@ inbox, on the phone too) shows its progress and checklist; the tab shows a work 
 stack joined bottom up, independent units side by side, or a single PR's commits, each
 repo ending with its integration check.
 
+A ticket's tiles are tring's to drive, not yours to watch: the end of an agent's turn
+puts no "finished, waiting for you" card in the inbox, and an agent that reaches for
+AskUserQuestion is told to settle it itself (a coder raises a product or design decision
+with `blocked`, which comes to you as the PR's *needs you* card with an **Answer…**
+button that types your answer back into its tile). What reaches you is the ticket's own
+cards: the plan, a PR that is stuck or needs you, held review findings, an interface
+change, a restack, a push, and a failed or conflicting integration check, plus the
+permission prompts its agents' `--permission-mode auto` still asks about.
+
 Settings → Workflow also sets the default strategy, the final combined PR for independent
 PRs, the integration check, and a model and effort for each role (planner, coders,
 reviewers, integration checks; each tile starts with `claude --model … --effort …`).

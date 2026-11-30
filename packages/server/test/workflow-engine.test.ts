@@ -516,6 +516,25 @@ describe('stack engine: when things go wrong', () => {
     expect(r.click('blocked', 'fresh', { pr: 1 }).commands).toContainEqual({ do: 'freshCoder', pr: 1 })
   })
 
+  it('shows an agent\'s blocked as a question to answer, and tring\'s own stall as stuck', () => {
+    const r = rig()
+    r.approve()
+    r.send({ type: 'blocked', pr: 1, reason: 'Soft delete or hard delete?' })
+    const asked = r.card('blocked', 1)!
+    expect(asked.title).toMatch(/needs you$/)
+    expect(asked.actions.find((a) => a.primary)!.id).toBe('answer')
+    expect(r.click('blocked', 'answer', { pr: 1 }).notice).toMatch(/needs a reason/)
+    const res = r.click('blocked', 'answer', { pr: 1, text: 'soft' })
+    expect(res.commands).toContainEqual({ do: 'note', pr: 1, note: { kind: 'tell', text: 'soft' } })
+    expect(r.pr(1)).toMatchObject({ work: 'coding', flags: expect.objectContaining({ blocked: null }) })
+    // Back at work, so the stuck check watches it again.
+    r.advance(STUCK_MS + 1000)
+    r.send({ type: 'tick' })
+    const stuck = r.card('blocked', 1)!
+    expect(stuck.title).toMatch(/is stuck$/)
+    expect(stuck.actions.find((a) => a.primary)!.id).toBe('nudge')
+  })
+
   it('calls a working agent stuck after ten quiet minutes, and not before', () => {
     const r = rig()
     r.approve()

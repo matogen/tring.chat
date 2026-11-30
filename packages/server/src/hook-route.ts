@@ -49,6 +49,12 @@ export interface HookRequest {
    * the tile is not one of the workflow's, or it has nothing to say.
    */
   gate?: (tool: string, input: Record<string, unknown>) => GateDecision | null
+  /**
+   * The tile is a multi-PR ticket's: the runner drives its agent from turn to
+   * turn, and raises what needs the user on the ticket's own cards. So the end
+   * of a turn is no "finished, waiting for you" card.
+   */
+  driven?: boolean
 }
 
 export interface GateDecision {
@@ -84,8 +90,10 @@ export function routeHook(req: HookRequest): Promise<Record<string, unknown> | n
       return hold(req, { sessionId: session.id, kind: 'permission', tool, input: input ?? {} })
 
     case 'PreToolUse': {
-      if (tool !== 'AskUserQuestion') {
-        const g = tool ? req.gate?.(tool, input ?? {}) ?? null : null
+      // The workflow first, AskUserQuestion included: a ticket's agent asks
+      // through its own tools, so the question reaches the ticket's card.
+      const g = tool ? req.gate?.(tool, input ?? {}) ?? null : null
+      if (g || tool !== 'AskUserQuestion') {
         return Promise.resolve(g && {
           hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: g.decision, permissionDecisionReason: g.reason },
         })
@@ -103,6 +111,9 @@ export function routeHook(req: HookRequest): Promise<Record<string, unknown> | n
       const said = payload.last_assistant_message?.trim() ?? ''
       session.said?.(said)
       if (!said) return Promise.resolve(null)
+      // A ticket's agent hands back to the runner, not to you: it acts on the
+      // agent's report, and reminds an agent that stopped without one.
+      if (req.driven) { inbox.cancelReply(session.id); inbox.working(session.id); return Promise.resolve(null) }
       const delay = handBackDelay(payload, said)
       // Paused, not finished: a card from an earlier hand-back is over too.
       if (delay === null) { inbox.cancelReply(session.id); inbox.working(session.id) }

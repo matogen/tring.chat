@@ -94,7 +94,7 @@ const WORKFLOW_PHRASE: Record<string, string> = {
   finding: 'A review finding needs your call',
   review: 'A review finding needs your call',
   restack: 'A restack is waiting for you',
-  blocked: 'An agent is stuck',
+  blocked: 'An agent needs you',
   push: 'A PR is ready to push',
   amend: 'An interface change needs your call',
   integration: 'An integration check failed',

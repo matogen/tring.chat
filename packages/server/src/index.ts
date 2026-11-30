@@ -378,6 +378,7 @@ async function main(): Promise<void> {
     stack: runner,
     gate: (id, tool, input) => runner.gate(id, tool, input),
     onHook: (id) => runner.onHook(id),
+    driven: (id) => runner.drives(id),
     onUsage: (report) => { limits = report.limits },
     cleanup: { plan: (id) => runner.cleanupPlan(id), run: (id, items) => runner.cleanup(id, items) },
     voice: {
@@ -398,8 +399,12 @@ async function main(): Promise<void> {
   // is refused here never gets to send a `hello` at all.
   const wss = new WebSocketServer({ server, verifyClient: upgradeGuard(sameOrigin) })
   const hub = new Hub({ pm, token, inbox, auto, agent, workflow: runner })
-  onTickets = () => { inbox.syncWorkflow(runner.cardItems()); hub.refreshTickets() }
+  // A ticket's tiles hand back to the runner, so a reply card one of them
+  // left (from before this build, or saved across a restart) is dropped.
+  const dropDriven = (): void => { inbox.drop((i) => i.kind === 'reply' && runner.drives(i.sessionId)) }
+  onTickets = () => { inbox.syncWorkflow(runner.cardItems()); dropDriven(); hub.refreshTickets() }
   inbox.syncWorkflow(runner.cardItems(), false)
+  dropDriven()
   hubRef = hub
   hub.attach(wss)
   // The hub owns both change callbacks; saving the cards rides along. Tiles
