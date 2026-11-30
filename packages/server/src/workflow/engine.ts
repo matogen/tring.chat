@@ -32,6 +32,8 @@ export interface GitCheck {
   branch?: string
   /** restacked only: whether the unit's own change differs (git patch-id). */
   diffChanged?: boolean
+  /** restacked only: the commit it was rebased onto, as it was then. */
+  base?: string
 }
 
 export interface ReviewFinding {
@@ -83,8 +85,8 @@ export type EngineEvent =
   /** A coder's own call where its brief is silent (`record_decision`). */
   | { type: 'decision'; pr: number; decision: string; why: string }
   | { type: 'headMoved'; pr: number; sha: string }
-  /** units: the ones that would conflict with the moved base. */
-  | { type: 'baseMoved'; repo: string; commits: number; conflict: boolean; units?: number[] }
+  /** units: the ones that would conflict with the moved base; head: the base's new head. */
+  | { type: 'baseMoved'; repo: string; commits: number; conflict: boolean; units?: number[]; head?: string }
   /** A combined PR's feature branch is on origin now, or could not be pushed there. */
   | { type: 'combinedReady'; repo: string; error?: string }
   | { type: 'combinedOpened'; repo: string; url: string; byHand?: boolean }
@@ -103,7 +105,7 @@ export type EngineEvent =
 
 export type IntegrationResult =
   /** commits: a single PR's, one per unit, as assembled. */
-  | { status: 'merged'; sha: string; base: string; worktree?: string; commits?: Array<{ unit: number; sha: string; verified: boolean }> }
+  | { status: 'merged'; sha: string; base: string; worktree?: string; commits?: Array<{ unit: number; sha: string; verified: boolean }>; tree?: string }
   | { status: 'conflict'; units: number[]; files: string[] }
   | { status: 'passing' | 'failing'; sha: string; evidence: string }
   | { status: 'error'; why: string }
@@ -118,6 +120,11 @@ export interface EngineEnv {
   branchFor?: (t: Ticket, p: PlannedPr) => string
   /** The feature branch of a repo's combined PR, named like the repo's own. */
   combinedBranchFor?: (t: Ticket, repo: string) => string
+  /**
+   * How long a repo's tips must hold still, with nothing in flight, before its
+   * integration check starts (Ticket.settling). 0 or absent: at once.
+   */
+  integrationSettleMs?: number
 }
 
 /* ---------- outputs ---------- */
@@ -157,8 +164,12 @@ export type Command =
   | { do: 'createWorktree'; pr: number; repo: string; branch: string; from: string }
   | { do: 'work'; pr: number; job: Job; newTile: boolean }
   | { do: 'note'; pr: number; note: Note }
-  /** A fresh reviewer tile; `recheck` lists what the last round's coder fixed or declined. */
-  | { do: 'review'; pr: number; round: number; range: { base: string; head: string }; recheck: Finding[] }
+  /**
+   * A fresh reviewer tile; `recheck` lists what the last round's coder fixed or declined.
+   * `restack`: only what a rebase changed in a reviewed PR (git range-diff before..after).
+   */
+  | { do: 'review'; pr: number; round: number; range: { base: string; head: string }; recheck: Finding[];
+    restack?: { before: { base: string; head: string }; after: { base: string; head: string } } }
   | { do: 'closeCoder'; pr: number }
   /** The coder's tile again, with a fresh conversation and its brief. */
   | { do: 'freshCoder'; pr: number }
@@ -188,6 +199,8 @@ export const STUCK_REASON = `no activity for ${Math.round(STUCK_MS / 60_000)} mi
 /** Nudges tring sends a quiet agent itself, one per STUCK_MS, before it gives a coder a fresh agent. */
 export const AUTO_NUDGES = 2
 const isStuck = (reason: string | null): boolean => !!reason?.startsWith(STUCK_REASON)
+/** How many trees that passed a repo's integration check are remembered. */
+const PASSED_TREES = 10
 /** Review rounds in a row that each bring new held findings before the PR counts as stuck. */
 export const MAX_HELD_ROUNDS = 3
 const HELD_REASON = `${MAX_HELD_ROUNDS} review rounds in a row brought new held findings`
@@ -485,7 +498,7 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       t.baseMoved[e.repo] = { commits: e.commits, conflict: e.conflict, ...(e.units?.length ? { units: e.units } : {}) }
       // What was tested together no longer sits on the base as it is: test it again.
       const i = t.integration[e.repo]
-      if (e.commits > 0 && i && i.status !== 'running') i.status = 'waiting'
+      if (e.commits > 0 && i && i.status !== 'running' && !(e.head && i.base === e.head)) i.status = 'waiting'
       return null
     }
 
@@ -664,13 +677,20 @@ function report(t: Ticket, e: Extract<EngineEvent, { type: 'report' }>, env: Eng
       const why = verified(e)
       if (why) return reject(why)
       const parent = parentOf(t, pr)
-      pr.baseSha = parent ? parent.headSha : null
+      const before = { base: pr.restack.from, head: pr.headSha ?? '' }
+      // What it sits on now: the PR below's head, or the base commit it was rebased onto.
+      pr.baseSha = parent ? parent.headSha : e.git.base ?? null
       pr.restack = null
       pr.work = 'idle'
       if (e.git.diffChanged && atLeast(pr, 'tests-passing') && !atLeast(pr, 'pushed')) {
-        // Its own change is different now, so its review no longer holds.
+        // Its own change is different now, so its review no longer holds as it is. A PR
+        // that was review-clean is looked at again only where the rebase changed it.
+        const after = { base: pr.baseSha ?? '', head: e.git.head }
+        const narrow = env.settings.requireFreshReview && pr.status === 'review-clean' && !!pr.review &&
+          !!before.base && !!before.head && !!after.base
         pr.status = env.settings.requireFreshReview ? 'tests-passing' : 'review-clean'
-        pr.review = null
+        if (narrow) pr.restackReview = { before, after }
+        else pr.review = null
       }
       log(t, env, pr.index, 'coder', `restacked to ${e.git.head.slice(0, 8)}${e.git.diffChanged ? ' (its diff changed)' : ''}: ${e.evidence}`)
       if (pr.status === 'pushed' && pr.headSha !== e.git.head) pr.flags.repush = true
@@ -727,6 +747,7 @@ function review(t: Ticket, e: Extract<EngineEvent, { type: 'review' }>, env: Eng
     })
   }
   pr.review = { round, reviewer: null, range: e.range, findings: [...kept, ...fresh] }
+  pr.restackReview = null
   const held = fresh.filter((f) => f.holds)
   pr.heldRounds = held.length ? pr.heldRounds + 1 : 0
   pr.status = held.length ? 'in-review' : 'review-clean'
@@ -746,8 +767,16 @@ function integration(t: Ticket, repo: string, r: IntegrationResult, env: EngineE
     case 'merged':
       i.sha = r.sha
       i.base = r.base
+      i.tree = r.tree ?? null
       if (r.worktree) i.worktree = r.worktree
       if (r.commits && t.combined[repo]) t.combined[repo]!.commits = r.commits
+      // The same code passed before (a restack that changed no file, a base that
+      // came back): nothing to run. A single PR's unverified commits still are.
+      if (r.tree && i.passed?.includes(r.tree) && (r.commits ?? []).every((c) => c.verified)) {
+        i.status = 'passing'
+        i.evidence = `the same tree (${r.tree.slice(0, 8)}) passed before: not run again`
+        log(t, env, null, 'tring', `integration of ${repo}: ${i.evidence}`)
+      }
       return null
     case 'conflict':
       i.status = 'conflict'
@@ -764,6 +793,7 @@ function integration(t: Ticket, repo: string, r: IntegrationResult, env: EngineE
       if (r.sha !== i.sha) return `tring is checking ${i.sha?.slice(0, 8) ?? 'another merge'} in ${repo}, not ${r.sha.slice(0, 8)}`
       i.status = r.status
       i.evidence = r.evidence
+      if (r.status === 'passing' && i.tree) i.passed = [...(i.passed ?? []).filter((x) => x !== i.tree), i.tree].slice(-PASSED_TREES)
       log(t, env, null, 'integrator', `${repo} ${r.status === 'passing' ? 'passes' : 'fails'} together on ${r.sha.slice(0, 8)}: ${r.evidence}`)
       return null
   }
@@ -1143,6 +1173,7 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
     out.push({
       do: 'review', pr: p.index, round: (p.review?.round ?? 0) + 1,
       range: { base: p.baseSha ?? '', head: p.headSha ?? '' }, recheck: toCheck,
+      ...(first && p.restackReview ? { restack: p.restackReview } : {}),
     })
   }
 
@@ -1150,7 +1181,9 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
   for (const p of order) {
     if (!ready(p) || p.work !== 'idle' || p.reviewing || !p.restack?.approved) continue
     const parent = parentOf(t, p)
-    if (parent && (parent.restack || parent.work === 'restacking')) continue
+    // Not onto a PR whose agent is still moving its head (coding, fixing, a
+    // change): one restack once it is done, not one per commit.
+    if (parent && (parent.restack || parent.work !== 'idle')) continue
     if (!take(!p.coder)) continue
     const repo = repoOf(t, p)!
     const onto = parent ? parent.branch : `origin/${repo.baseBranch}`
@@ -1185,13 +1218,26 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
     for (const repo of t.repos) {
       const units = unitsIn(t, repo.id)
       if (!units.length || units.some((p) => !ready(p) || !atLeast(p, 'review-clean') || p.reviewing || p.work !== 'idle' || p.restack)) continue
+      // Its base moved and its lanes are still to be rebased onto it: test once they are.
+      if ((t.baseMoved[repo.id]?.commits ?? 0) > 0) continue
       const tips = tipsOf(t, repo.id)
       if (!tips) continue
       const i = t.integration[repo.id]
       if (i && i.status !== 'waiting' && sameTips(i.tips, tips)) continue
       if (i?.status === 'running') continue
+      // Settled: the same tips, nothing in flight, for a while.
+      const settle = env.integrationSettleMs ?? 0
+      if (settle > 0) {
+        const s = t.settling?.[repo.id]
+        if (!s || !sameTips(s.tips, tips)) { t.settling = { ...t.settling, [repo.id]: { tips, since: env.now } }; continue }
+        if (env.now - s.since < settle) continue
+      }
       if (!take(true)) continue
-      t.integration[repo.id] = { status: 'running', base: null, tips, sha: null, conflict: null, evidence: null, worktree: i?.worktree ?? null }
+      if (t.settling?.[repo.id]) { const { [repo.id]: _, ...rest } = t.settling; t.settling = rest }
+      t.integration[repo.id] = {
+        status: 'running', base: null, tips, sha: null, conflict: null, evidence: null, worktree: i?.worktree ?? null,
+        ...(i?.passed?.length ? { passed: i.passed } : {}),
+      }
       out.push({
         do: 'integrate', repo: repo.id,
         // A final PR's feature branch holds the units merged into it so far: the rest are tested on it.

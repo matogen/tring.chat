@@ -167,8 +167,10 @@ evidence, and for a failure each failing test with the unit whose files it exerc
 (failures: [{ test, unit }]). Then you are done; this tile closes.`
 }
 
-export function reviewerBrief(t: Ticket, pr: StackPr, round: number, range: { base: string; head: string }, recheck: Finding[]): string {
+export function reviewerBrief(t: Ticket, pr: StackPr, round: number, range: { base: string; head: string }, recheck: Finding[],
+  restack?: { before: { base: string; head: string }; after: { base: string; head: string } }): string {
   const p = t.plan?.prs.find((x) => x.index === pr.index)
+  if (restack) return restackReviewBrief(t, pr, round, restack)
   return `You are a fresh reviewer for ${localKeyOf(t, pr.index)}: "${p?.title}" (ticket ${t.localKey} "${t.title}"), review round ${round}.
 
 Worktree: ${pr.worktree}. Review exactly this range: \`git diff ${range.base}..${range.head}\` (and \`git log\` of it).
@@ -190,6 +192,32 @@ building"). A reasonable one consistent with the plan is not a finding: the user
 the user anything; where you are unsure, judge against the plan and say what you assumed in your evidence.
 Submit with \`submit_review\`: every finding with severity, file, line, a summary the coder can act on and its
 proof, whether the tests passed, and their summary lines as evidence. Then you are done; this tile closes.`
+}
+
+/**
+ * A reviewed PR that was rebased and whose own change came out different: the
+ * reviewer looks only at what the rebase changed, not the whole PR again.
+ */
+function restackReviewBrief(t: Ticket, pr: StackPr, round: number,
+  r: { before: { base: string; head: string }; after: { base: string; head: string } }): string {
+  const p = t.plan?.prs.find((x) => x.index === pr.index)
+  return `You are a fresh reviewer for ${localKeyOf(t, pr.index)}: "${p?.title}" (ticket ${t.localKey} "${t.title}"), review round ${round}.
+
+This PR was already reviewed and found clean at ${r.before.head.slice(0, 12)} (on ${r.before.base.slice(0, 12)}). It has since
+been rebased onto ${r.after.base.slice(0, 12)}, and its own change came out different, most likely where a conflict was
+resolved. Review only what the rebase changed, not the whole PR again:
+
+  git range-diff ${r.before.base}..${r.before.head} ${r.after.base}..${r.after.head}
+
+Worktree: ${pr.worktree}. Your tile is read-only: do not edit, commit or push anything.
+Check that each difference keeps the PR's behaviour and its acceptance criteria (in \`stack_brief\`), and run its test
+commands on HEAD:
+${list(p?.tests.run ?? [])}
+
+A high or medium finding holds only with proof: a command that fails and its output, or the changed line that is
+wrong. Raise nothing about code the rebase did not change. Never ask the user anything.
+Submit with \`submit_review\`: your findings (often none), whether the tests passed, and their summary lines as
+evidence. Then you are done; this tile closes.`
 }
 
 /** A piece of work for a coder whose tile is already open (or the second half of a new tile's brief). */

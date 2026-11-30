@@ -127,13 +127,28 @@ export class StackGit {
    * not. Never prompts: a fetch that would need a password fails, with git's
    * words, for the feature card.
    */
-  async fetchBase(repo: string, base: string, since: string): Promise<{ commits: number; error: string | null }> {
+  async fetchBase(repo: string, base: string, since: string): Promise<{ commits: number; error: string | null; head?: string }> {
     const f = await git(repo, ['fetch', '--quiet', '--no-tags', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], {
       plain: true, timeout: 60_000, env: { GIT_TERMINAL_PROMPT: '0' },
     })
     if (!f.ok) return { commits: 0, error: lastLines(f.err) || 'git fetch failed' }
     const n = await git(repo, ['rev-list', '--count', `${since}..origin/${base}`])
-    return { commits: n.ok ? Number(n.out.trim()) || 0 : 0, error: n.ok ? null : lastLines(n.err) }
+    const head = await this.resolve(repo, `origin/${base}`)
+    return { commits: n.ok ? Number(n.out.trim()) || 0 : 0, error: n.ok ? null : lastLines(n.err), ...(head ? { head } : {}) }
+  }
+
+  /** The commit `ref` names now, or null. */
+  async resolve(dir: string, ref: string): Promise<string | null> {
+    if (ref.startsWith('-')) return null
+    const r = await git(dir, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])
+    return r.ok && r.out.trim() ? r.out.trim() : null
+  }
+
+  /** A commit's tree: two merges of the same code have the same one, whatever the commits are called. */
+  async treeOf(dir: string, sha: string): Promise<string | null> {
+    if (sha.startsWith('-')) return null
+    const r = await git(dir, ['rev-parse', '--verify', '--quiet', `${sha}^{tree}`])
+    return r.ok && r.out.trim() ? r.out.trim() : null
   }
 
   /** Whether `branch` is in `base` on origin (or locally): merged by a merge or a fast-forward. A squash merge is not. */

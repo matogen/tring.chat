@@ -42,6 +42,8 @@ function ticket(maxAgents: number): Ticket {
 interface RigOptions {
   review?: boolean; restack?: 'offer' | 'auto'; maxAgents?: number; plan?: Plan; integration?: boolean
   defaultStrategy?: 'auto' | 'independent' | 'stacked' | 'single'; combinedPr?: boolean
+  /** How long lanes hold still before their integration check; 0 (at once) by default. */
+  settleMs?: number
 }
 
 function rig(o: RigOptions = {}) {
@@ -55,6 +57,7 @@ function rig(o: RigOptions = {}) {
       defaultStrategy: o.defaultStrategy ?? 'auto', combinedPr: o.combinedPr ?? false,
     },
     repoIdForPath: (p) => p.split('/').pop()!,
+    integrationSettleMs: o.settleMs ?? 0,
   })
   const branchHead = (branch: string): string => {
     const owner = t.prs.find((p) => p.branch === branch)
@@ -423,10 +426,12 @@ describe('stack engine: tests and the fresh review gate', () => {
 })
 
 describe('stack engine: restacks', () => {
+  /** PR 1's interface is ready (so PR 2 is coding on it), and PR 1's agent is between jobs. */
   function stacked(o: RigOptions = {}) {
     const r = rig(o)
     r.approve()
     r.send({ type: 'report', pr: 1, kind: 'interface_ready' })
+    r.pr(1).work = 'idle'
     return r
   }
 
@@ -481,6 +486,33 @@ describe('stack engine: restacks', () => {
       r.send({ type: 'report', pr: 2, kind: 'restacked', sha: 'b9', evidence: 'ok', git: { head: 'b9', clean: true, diffChanged: changed } })
       expect(r.pr(2).status).toBe(changed ? 'in-review' : 'review-clean')
     }
+  })
+
+  it('reviews only what a rebase changed in a clean PR, keeping its review, not the whole PR again', () => {
+    const r = stacked({ restack: 'auto' })
+    r.clean(2, 'b1')
+    const before = { base: r.pr(2).baseSha!, head: 'b1' }
+    r.send({ type: 'headMoved', pr: 1, sha: 'a9' })
+    const res = r.send({ type: 'report', pr: 2, kind: 'restacked', sha: 'b9', evidence: 'ok', git: { head: 'b9', clean: true, diffChanged: true } })
+    expect(res.commands).toContainEqual(expect.objectContaining({
+      do: 'review', pr: 2, round: 2, restack: { before, after: { base: 'a9', head: 'b9' } },
+    }))
+    expect(r.pr(2).review?.round).toBe(1)
+    r.review(2)
+    expect(r.pr(2)).toMatchObject({ status: 'review-clean', restackReview: null, review: expect.objectContaining({ round: 2 }) })
+  })
+
+  it('restacks a lane onto the PR below once its agent is done with it, not after every commit', () => {
+    const r = rig({ restack: 'auto' })
+    r.approve()
+    r.send({ type: 'report', pr: 1, kind: 'interface_ready' })
+    r.pr(2).work = 'idle' // between jobs
+    // PR 1 is still coding: its head moves twice, and nothing is rebased onto it yet.
+    expect(jobs(r.send({ type: 'headMoved', pr: 1, sha: 'a2' }).commands)).toEqual([])
+    expect(jobs(r.send({ type: 'headMoved', pr: 1, sha: 'a3' }).commands)).toEqual([])
+    expect(r.pr(2).restack).toMatchObject({ approved: true })
+    // Done: one restack, onto where it ended up.
+    expect(jobs(r.pass(1, 'a3').commands)).toContainEqual({ pr: 2, job: 'restack' })
   })
 
   it('hides a restack put off until the PR below moves again', () => {
@@ -705,6 +737,59 @@ describe('stack engine: lanes, pushes and merges', () => {
     r.integrate('api')
     r.send({ type: 'headMoved', pr: 2, sha: 'b9' })
     expect(r.card('built')).toBeUndefined()
+  })
+
+  it('waits for a repo\'s lanes to hold still before testing them together, and starts again when a tip moves', () => {
+    const r = rig({ settleMs: 60_000 })
+    r.approve()
+    r.clean(1, 'a1')
+    r.clean(2, 'b1')
+    expect(r.t.integration['api']).toBeUndefined()
+    expect(r.t.settling?.['api']).toMatchObject({ tips: { 2: 'b1' } })
+    r.advance(30_000)
+    expect(kinds(r.send({ type: 'tick' }).commands)).not.toContain('integrate')
+    // A tip moves (a restack lands): the wait starts over, on the new tips.
+    r.send({ type: 'headMoved', pr: 2, sha: 'b2' })
+    expect(r.t.settling?.['api']).toMatchObject({ tips: { 2: 'b2' } })
+    r.advance(45_000)
+    expect(kinds(r.send({ type: 'tick' }).commands)).not.toContain('integrate')
+    r.advance(15_000)
+    expect(r.send({ type: 'tick' }).commands).toContainEqual(expect.objectContaining({ do: 'integrate', repo: 'api', tips: [expect.objectContaining({ unit: 2, sha: 'b2' })] }))
+    expect(r.t.settling?.['api']).toBeUndefined()
+  })
+
+  it('passes a merge whose tree passed before without running it again', () => {
+    const r = allClean()
+    r.send({ type: 'integration', repo: 'api', result: { status: 'merged', sha: 'm1', base: 'b0', tree: 't1' } })
+    r.send({ type: 'integration', repo: 'api', result: { status: 'passing', sha: 'm1', evidence: '709 passed' } })
+    expect(r.t.integration['api']!.passed).toEqual(['t1'])
+    // A restack gives new heads, and a new merge commit, of the same code.
+    r.send({ type: 'headMoved', pr: 2, sha: 'b2' })
+    expect(r.t.integration['api']).toMatchObject({ status: 'running', passed: ['t1'] })
+    r.send({ type: 'integration', repo: 'api', result: { status: 'merged', sha: 'm2', base: 'b0', tree: 't1' } })
+    expect(r.t.integration['api']).toMatchObject({ status: 'passing', sha: 'm2', evidence: expect.stringMatching(/same tree \(t1\) passed before/) })
+    // Different code is tested.
+    r.send({ type: 'headMoved', pr: 2, sha: 'b3' })
+    r.send({ type: 'integration', repo: 'api', result: { status: 'merged', sha: 'm3', base: 'b0', tree: 't3' } })
+    expect(r.t.integration['api']!.status).toBe('running')
+  })
+
+  it('leaves a passing check alone when a fetch finds the base where it was tested', () => {
+    const r = allClean()
+    r.integrate('api')
+    r.t.prs.forEach((p) => { p.status = 'pushed' })
+    r.send({ type: 'baseMoved', repo: 'api', commits: 3, conflict: false, head: 'b0' })
+    expect(r.t.integration['api']!.status).toBe('passing')
+    r.send({ type: 'baseMoved', repo: 'api', commits: 4, conflict: false, head: 'b5' })
+    expect(r.t.integration['api']!.status).not.toBe('passing')
+  })
+
+  it('records the base commit a lane was rebased onto, so the next base move is seen', () => {
+    const r = allClean({ restack: 'auto' })
+    r.integrate('api')
+    r.send({ type: 'baseMoved', repo: 'api', commits: 2, conflict: false })
+    r.send({ type: 'report', pr: 1, kind: 'restacked', sha: 'a2', evidence: 'ok', git: { head: 'a2', clean: true, diffChanged: false, base: 'base2' } })
+    expect(r.pr(1).baseSha).toBe('base2')
   })
 
   it('pushes without it when the integration check is off', () => {

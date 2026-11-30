@@ -71,6 +71,8 @@ function fakeGit(over: Partial<Record<keyof StackGit, unknown>> = {}): StackGit 
     landed: async () => true,
     originUrl: async () => 'git@bitbucket.org:matogen/api.git',
     integrate: async () => ({ sha: 'm1', base: 'b0', worktree: path.resolve('/wt/integration') }),
+    treeOf: async (_dir: string, sha: string) => `tree-${sha}`,
+    resolve: async (_dir: string, ref: string) => `sha-of-${ref}`,
     removeWorktree: async () => null,
     deleteBranch: async () => null,
     ...over,
@@ -101,6 +103,8 @@ async function rig(git = fakeGit(), forge?: Partial<Pick<Forge, 'pr' | 'open' | 
     store, settings: { get: () => settings }, git, pm, inbox: { list: () => [] }, quotaHigh: () => false,
     tileDir: path.join(dir, 'tiles'), url: 'http://127.0.0.1:7331', mcpScript: '/opt/tring/tring-mcp.js', node: '/usr/bin/node',
     now: () => now,
+    // Checks start as soon as the lanes are quiet; the settle time is the engine's to test.
+    integrationSettleMs: 0,
     type: (s, text) => { (s as FakeSession).typed.push(text) },
     ...(forge ? { forge: forge as Pick<Forge, 'pr' | 'open' | 'retarget'> } : {}),
   })
@@ -716,6 +720,39 @@ describe('WorkflowRunner: the integration check', () => {
     expect(items.find((i) => i.id === 'integration:api')).toMatchObject({ safe: true, label: expect.stringContaining(path.resolve('/wt/integration')) })
     await r.runner.cleanup(r.ticket().id, ['integration:api'])
     expect(removed).toEqual([path.resolve('/wt/integration')])
+  })
+
+  it('opens no integrator for a merge whose tree passed before', async () => {
+    let merges = 0
+    // Every merge commit is new; the code in it (its tree) is the same.
+    const r = await clean(fakeGit({
+      integrate: async () => ({ sha: `m${++merges}`, base: 'b0', worktree: path.resolve('/wt/integration') }),
+      treeOf: async () => 'same-tree',
+    }))
+    await r.as('CHV-9 api integration')('report_integration', { sha: 'm1', passed: true, evidence: '709 passed' })
+    await new Promise((res) => setTimeout(res, 3100))
+    expect(r.tile('CHV-9 api integration')).toBeUndefined()
+    // A restack moves the head: merged again, and passed without a tile.
+    await r.store.update(r.ticket().id, (t) => { t.prs[0]!.headSha = 'a2' })
+    await r.runner.run(r.ticket().id, { type: 'tick' })
+    await new Promise((res) => setTimeout(res, 50))
+    expect(merges).toBe(2)
+    expect(r.tile('CHV-9 api integration')).toBeUndefined()
+    expect(r.ticket().integration['api']).toMatchObject({ status: 'passing', sha: 'm2', tips: { 1: 'a2' } })
+  })
+
+  it('tells the engine about a base move once, not on every fetch that finds it still moved', async () => {
+    let fetched = 0
+    let looked = 0
+    const r = await clean(fakeGit({
+      fetchBase: async () => { fetched++; return { commits: 2, error: null, head: 'origin-b5' } },
+      conflicts: async () => { looked++; return false },
+    }))
+    await r.store.update(r.ticket().id, (t) => { t.prs[0]!.baseSha = 'base0' })
+    for (let n = 0; n < 3; n++) { r.advance(10 * 60_000 + 1); await r.runner.pump() }
+    expect(fetched).toBe(3)
+    // Only the first fetch went on to look for conflicts and tell the engine.
+    expect(looked).toBe(1)
   })
 
   it('reports a conflict without opening a tile, and a merge it could not make as a failure', async () => {

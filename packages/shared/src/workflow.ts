@@ -335,6 +335,12 @@ export interface StackPr {
   selfHelp?: { for: string; n: number }
   /** Files another PR owns that its edits were refused, latest first: its card offers to let it edit them. */
   denied?: Array<{ path: string; owner: number }>
+  /**
+   * Rebased after a clean review, and its own change differs (patch-id): the
+   * next review looks only at what the rebase changed (git range-diff), not the
+   * whole PR again. `before` is what was reviewed, `after` what it is now.
+   */
+  restackReview?: { before: { base: string; head: string }; after: { base: string; head: string } } | null
 }
 
 /**
@@ -462,6 +468,13 @@ export interface Ticket {
   leases?: FileLease[]
   /** The PRs' asks of each other (request_change), in order. */
   requests?: PeerRequest[]
+  /**
+   * Per repo: the tips its integration check would test, and since when they
+   * have held still with nothing in flight. The check starts once they have
+   * for a while (EngineEnv.integrationSettleMs), so a burst of restacks is
+   * tested once, at the end.
+   */
+  settling?: Record<string, { tips: Record<number, string>; since: number }>
 }
 
 export const BRANCH_KINDS = ['feature', 'bugfix', 'hotfix'] as const
@@ -476,6 +489,10 @@ export interface Integration {
   tips: Record<number, string>
   /** The merge (or assembled head) that was tested. */
   sha: string | null
+  /** Its tree (`git rev-parse <sha>^{tree}`): what a result is really about, whatever the merge commits are called. */
+  tree?: string | null
+  /** Trees that passed before, latest last: the same tree again passes without a run. */
+  passed?: string[]
   /** tring's own checkout of it, detached: offered by Clean up. */
   worktree?: string | null
   conflict: { units: number[]; files: string[] } | null

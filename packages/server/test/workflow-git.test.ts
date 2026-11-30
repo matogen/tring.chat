@@ -131,17 +131,32 @@ describe('StackGit', { timeout: 30_000 }, () => {
     const wt = await sg.createWorktree(repo, { branch: 'feat/lane', from: 'origin/develop' })
     const base = git(wt.path, 'rev-parse', 'HEAD')
     commit(wt.path, 'app.ts', 'export const a = 2\n', 'change a')
-    expect(await sg.fetchBase(repo, 'develop', base)).toEqual({ commits: 0, error: null })
+    expect(await sg.fetchBase(repo, 'develop', base)).toEqual({ commits: 0, error: null, head: base })
 
     commit(other, 'b.ts', 'b\n')
     git(other, 'push', '-q', 'origin', 'develop')
-    expect(await sg.fetchBase(repo, 'develop', base)).toEqual({ commits: 1, error: null })
+    expect(await sg.fetchBase(repo, 'develop', base)).toEqual({ commits: 1, error: null, head: git(other, 'rev-parse', 'HEAD') })
     expect(await sg.conflicts(repo, 'feat/lane', 'origin/develop')).toBe(false)
 
     commit(other, 'app.ts', 'export const a = 3\n', 'theirs')
     git(other, 'push', '-q', 'origin', 'develop')
     expect((await sg.fetchBase(repo, 'develop', base)).commits).toBe(2)
     expect(await sg.conflicts(repo, 'feat/lane', 'origin/develop')).toBe(true)
+  })
+
+  it('names a commit and its tree: two merges of the same code share a tree', async () => {
+    const head = git(repo, 'rev-parse', 'HEAD')
+    expect(await sg.resolve(repo, 'HEAD')).toBe(head)
+    expect(await sg.resolve(repo, 'no-such-branch')).toBeNull()
+    expect(await sg.treeOf(repo, head)).toBe(git(repo, 'rev-parse', 'HEAD^{tree}'))
+    const wt = await sg.createWorktree(repo, { branch: 'feat/tree', from: 'origin/develop' })
+    commit(wt.path, 'tree.ts', 'export const t = 1\n', 'tree')
+    const a = await sg.integrate(repo, { base: 'develop', tips: [{ unit: 1, branch: 'feat/tree' }], name: 'tree-a' })
+    await new Promise((res) => setTimeout(res, 1100)) // a new commit time, so a new merge commit
+    const b = await sg.integrate(repo, { base: 'develop', tips: [{ unit: 1, branch: 'feat/tree' }], name: 'tree-b' })
+    if ('conflict' in a || 'conflict' in b) throw new Error('conflict')
+    expect(a.sha).not.toBe(b.sha)
+    expect(await sg.treeOf(repo, a.sha)).toBe(await sg.treeOf(repo, b.sha))
   })
 
   it('fails a fetch it cannot make instead of waiting for a password', async () => {

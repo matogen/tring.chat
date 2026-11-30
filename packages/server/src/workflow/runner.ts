@@ -75,6 +75,8 @@ export interface RunnerDeps {
   onChange?: () => void
   /** Opens and retargets PRs, and reads their merges and CI: gh on GitHub, the REST API on Bitbucket. */
   forge?: Pick<Forge, 'pr' | 'open' | 'retarget'>
+  /** How long a repo's lanes must hold still before its integration check runs; INTEGRATION_SETTLE_MS by default. */
+  integrationSettleMs?: number
 }
 
 /** One thing Clean up… can remove, ticked when it is safe. */
@@ -144,6 +146,12 @@ const MAX_REMINDERS = 2
 /** The phases in which a ticket's agents are at work. */
 const AT_WORK = new Set(['planning', 'building', 'integrating'])
 const FORGE_MS = 2 * 60_000
+/**
+ * How long a repo's tips must hold still, nothing restacking, coding or under
+ * review there, before its integration check runs: a burst of restacks is
+ * tested once, at the end, not once per restack.
+ */
+export const INTEGRATION_SETTLE_MS = 60_000
 
 export class WorkflowRunner implements WorkflowTools {
   private tiles: TileRecord[] = []
@@ -172,6 +180,8 @@ export class WorkflowRunner implements WorkflowTools {
   private lastTick = 0
   private lastFetch = 0
   private lastForge = 0
+  /** Each repo's base head as last told to the engine, by `ticket:repo`: a fetch that finds it unchanged says nothing. */
+  private readonly baseHeads = new Map<string, string>()
   private readonly forge: Pick<Forge, 'pr' | 'open' | 'retarget'>
 
   constructor(private readonly d: RunnerDeps) {
@@ -233,6 +243,7 @@ export class WorkflowRunner implements WorkflowTools {
       },
       quotaHigh: this.d.quotaHigh(),
       repoIdForPath: (p) => path.basename(p),
+      integrationSettleMs: this.d.integrationSettleMs ?? INTEGRATION_SETTLE_MS,
       // Branches are the engine's own names: <kind>/<KEY>-<n>-<slug>, never a repo's base.
     }
   }
@@ -297,7 +308,7 @@ export class WorkflowRunner implements WorkflowTools {
       case 'review': {
         const pr = prOf(t, c.pr)!
         await this.spawn(t, 'reviewer', c.pr, pr.worktree!, null, c.range)
-        this.queue(t.id, 'reviewer', c.pr, reviewerBrief(t, pr, c.round, c.range, c.recheck))
+        this.queue(t.id, 'reviewer', c.pr, reviewerBrief(t, pr, c.round, c.range, c.recheck, c.restack))
         return
       }
       case 'closeCoder': {
@@ -387,7 +398,10 @@ export class WorkflowRunner implements WorkflowTools {
         return
       }
       const commits = 'commits' in made ? made.commits as Array<{ unit: number; sha: string; verified: boolean }> : undefined
-      if (await report({ status: 'merged', sha: made.sha, base: made.base, worktree: made.worktree, ...(commits ? { commits } : {}) })) return
+      const tree = await this.d.git.treeOf(repo.root, made.sha)
+      if (await report({ status: 'merged', sha: made.sha, base: made.base, worktree: made.worktree, ...(commits ? { commits } : {}), ...(tree ? { tree } : {}) })) return
+      // A tree that passed before passes again without an integrator (engine).
+      if (this.d.store.get(t.id)?.integration[repoId]?.status !== 'running') return
       await this.close(t.id, 'integrator', null, repoId)
       const fresh = this.d.store.get(t.id)!
       await this.spawn(fresh, 'integrator', null, made.worktree, null, undefined, repoId)
@@ -772,6 +786,12 @@ export class WorkflowRunner implements WorkflowTools {
     if (this.now - this.lastTick >= 30_000) {
       this.lastTick = this.now
       for (const t of active) await this.run(t.id, { type: 'tick' })
+    } else {
+      // A repo whose lanes have held still long enough starts its check now, not at the next tick.
+      const settle = this.d.integrationSettleMs ?? INTEGRATION_SETTLE_MS
+      for (const t of active) {
+        if (Object.values(t.settling ?? {}).some((s) => this.now - s.since >= settle)) await this.run(t.id, { type: 'tick' })
+      }
     }
     if (this.now - this.lastFetch >= BASE_FETCH_MS) {
       this.lastFetch = this.now
@@ -949,11 +969,15 @@ export class WorkflowRunner implements WorkflowTools {
       if (combined?.onOrigin === true) await this.d.git.fetchBase(repo.root, combined.branch, roots[0]!.baseSha!)
       const r = await this.d.git.fetchBase(repo.root, repo.baseBranch, roots[0]!.baseSha!)
       if (r.error || r.commits === 0) continue
+      // Unchanged since the last fetch said so: the engine knows already.
+      const seen = `${t.id}:${repo.id}`
+      if (r.head && this.baseHeads.get(seen) === r.head) continue
+      if (r.head) this.baseHeads.set(seen, r.head)
       const tops = t.prs.filter((p) => t.plan?.prs.find((x) => x.index === p.index && x.repo === repo.id) &&
         !t.plan.prs.some((x) => x.below === p.index))
       const units: number[] = []
       for (const top of tops) if (await this.d.git.conflicts(repo.root, top.branch, `origin/${repo.baseBranch}`)) units.push(top.index)
-      await this.run(t.id, { type: 'baseMoved', repo: repo.id, commits: r.commits, conflict: units.length > 0, units })
+      await this.run(t.id, { type: 'baseMoved', repo: repo.id, commits: r.commits, conflict: units.length > 0, units, ...(r.head ? { head: r.head } : {}) })
     }
   }
 
@@ -1198,7 +1222,13 @@ export class WorkflowRunner implements WorkflowTools {
           const onto = parentPr && parentPr.status !== 'merged' ? parentPr.branch : `origin/${this.repoOf(t, pr)!.baseBranch}`
           diffChanged = await this.d.git.diffChanged(pr.worktree!, { base: pr.restack.from, head: pr.headSha }, { base: onto, head: git.head })
         }
-        e = { type: 'report', pr: pr.index, kind, sha, evidence, git: { ...git, ...(diffChanged !== undefined ? { diffChanged } : {}) } }
+        let base: string | null = null
+        if (kind === 'restacked' && pr.restack) {
+          const below = t.plan?.prs.find((x) => x.index === pr.index)?.below
+          const lower = below != null ? prOf(t, below) : undefined
+          base = await this.d.git.resolve(pr.worktree!, lower && lower.status !== 'merged' ? lower.branch : `origin/${this.repoOf(t, pr)!.baseBranch}`)
+        }
+        e = { type: 'report', pr: pr.index, kind, sha, evidence, git: { ...git, ...(diffChanged !== undefined ? { diffChanged } : {}), ...(base ? { base } : {}) } }
         break
       }
       default: throw new ToolError(`unknown report kind ${kind}`)
