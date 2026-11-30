@@ -220,6 +220,17 @@ describe('workflow cards: what a digit key presses', () => {
     expect(v.buttons.map((b) => [b.id, b.keyed])).toEqual([['fix', true], ['skip', false]])
   })
 
+  it('a planning question\'s choices, 1 for A and on, but never "Enough questions", which ends the interview', () => {
+    const v = workflowCard(item({
+      id: 't1:ask:1',
+      actions: [
+        { id: 'pick:A', label: 'A. Soft delete', primary: true }, { id: 'pick:B', label: 'B. Hard delete' },
+        { id: 'other', label: 'Other answer…', needsText: true }, { id: 'enough', label: 'Enough questions: plan it' },
+      ],
+    }))
+    expect(v.buttons.filter((b) => b.keyed).map((b) => b.id)).toEqual(['pick:A', 'pick:B'])
+  })
+
   it('never what pushes, opens the final PR or cleans up', () => {
     const v = workflowCard(item({ id: 't1:push', actions: ['push', 'push-single', 'open-final', 'cleanup', 'later'].map((id) => ({ id, label: id })) }))
     expect(v.buttons.filter((b) => b.keyed).map((b) => b.id)).toEqual(['later'])

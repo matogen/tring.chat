@@ -749,6 +749,28 @@ inbox, on the phone too) shows its progress and checklist; the tab shows a work 
 stack joined bottom up, independent units side by side, or a single PR's commits, each
 repo ending with its integration check.
 
+You are asked things up front and shown the work at the end, not interrupted in between:
+
+1. **Planning.** Before it plans, the planner interviews you: one question at a time
+   (scope, design decisions, edge cases, anything the ticket and the code leave open),
+   each a card with a button per lettered choice, its recommendation marked, an
+   **Other answer…** box, and **Enough questions: plan it**. Your answers go on the plan
+   card and into every coder's brief.
+2. **Building.** Nobody asks you anything. Where its brief is silent, a coder makes the
+   most reasonable call consistent with the plan and records it (`record_decision`);
+   reviewers and integration checks decide from the evidence. The end of an agent's turn
+   puts no card in the inbox. What still reaches you: a PR that is stuck, or that cannot
+   go on without destroying or wasting work (`blocked`, with **Answer…**), held review
+   findings, an interface change, a restack, and a failed or conflicting integration
+   check, plus the permission prompts its agents' `--permission-mode auto` still asks
+   about.
+3. **Looking it over.** Once every PR is reviewed and passes together, and before
+   anything is pushed, a *built* card lists each PR and what it does, and every call the
+   agents made for you to check. **Change…** takes what to change in your words, naming
+   the PR (`CHV-2864-3: …`); the orchestrator's `ticket_action` *change*, or *tell* with
+   a PR, does the same. That PR's coder makes it, then it is tested and reviewed again,
+   and the PRs on it are restacked without asking. Then push from the push cards.
+
 Settings → Workflow also sets the default strategy, the final combined PR for independent
 PRs, the integration check, and a model and effort for each role (planner, coders,
 reviewers, integration checks; each tile starts with `claude --model … --effort …`).

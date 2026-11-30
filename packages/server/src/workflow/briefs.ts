@@ -1,6 +1,6 @@
 import { STRATEGY_NAMES, type Finding, type StackPr, type Ticket, type WorkflowSettings } from '@tring/shared/workflow'
 import type { Job, Note } from './engine.ts'
-import { localKeyOf } from './tickets.ts'
+import { interviewLines, localKeyOf } from './tickets.ts'
 
 /**
  * What each agent of a ticket is told: its brief when its tile opens, and the
@@ -25,6 +25,19 @@ export function plannerBrief(t: Ticket, defaultStrategy: WorkflowSettings['defau
 Split it into small units of work, 1 to 16 in all, each owned by one agent and small enough to review in one
 sitting (aim for 100 to 400 changed lines; 1000 is too many). Read the code first; do not edit anything (your tile
 is read-only).
+
+Interview the user first: this is the only time anyone asks them anything. The coders, reviewers and integration
+checks that build the plan never ask; where it is silent they decide and record it, and the user looks over the
+built work at the end. So once you have read the ticket and the code, ask about whatever would change the plan and
+that neither settles: scope (what is in, what is out), design decisions, edge cases, anything ambiguous. Ask with
+\`ask_user\`, one question at a time, the most consequential first: the question, why it matters, 2 to 6 choices,
+and the one you recommend. Then end your turn; the answer is typed to you, and you ask the next. Never ask what the
+code or the ticket already answers; stop when what is left you can decide well yourself (a clear ticket may need
+no questions). The user can say "enough" at any time: then decide the rest. Write every answer into the plan: the
+summary, and the scope and acceptance criteria of each PR it touches, so each coder has what it needs.${t.interview.some((q) => q.answer !== null) ? `
+
+Asked and answered so far:
+${interviewLines(t).join('\n')}` : ''}
 
 Then recommend how the units should land. The user picks one of the three on the plan card every time; your
 recommendation is marked there, with your reasons:
@@ -100,6 +113,14 @@ kind "tests_passing", the commit sha and the summary lines as evidence. A report
 or with uncommitted changes, is refused. If tests fail and you cannot fix them, report "tests_failing". If you
 are stuck, call \`blocked\` with what you need.
 
+${t.interview.some((q) => q.answer !== null) ? `Decided with the user while planning (build to these):
+${interviewLines(t).join('\n')}
+
+` : ''}Nobody watches this tile, and you never ask the user anything: their questions were asked while planning, and
+they look over the built work at the end. Where the brief and the plan are silent, make the most reasonable choice
+consistent with them, call \`record_decision\` with what you chose and why, and carry on. Call \`blocked\` only
+when going on would be destructive or wasted.
+
 ${RULES}
 
 Your local ticket, with the whole plan's context, is in \`stack_brief\`; the whole stack is in \`stack_status\`.`
@@ -123,7 +144,8 @@ Run each of these, then the repository's full test suite, and its integration an
 ${list(repoTests(t, repo))}
 
 Your tile is read-only: do not edit, commit or push anything. If a command needs setup (installing dependencies,
-a build), do it without changing tracked files.
+a build), do it without changing tracked files. Never ask the user anything: where you are unsure, decide from the
+evidence and say what you assumed in your evidence.
 
 ${t.strategy === 'single' && t.combined[repo] ? `This is a single PR: one commit per unit, in this order on top of the base. A commit marked verified is
 exactly the code its unit was reviewed and tested on; for each one not marked, check it out (git checkout --detach
@@ -153,6 +175,9 @@ Severity: high and medium hold the PR (bugs, missing tests, broken acceptance cr
 do not. A high or medium finding holds only with proof you can show: a command that fails and its output, or the
 line this PR changed that is wrong. Without proof, say it as low. A problem that was already on the base before
 this PR does not hold it: mark it pre_existing and it becomes a follow-up.
+The coder's own calls where the plan was silent are in its local ticket (\`stack_brief\`, "Decisions made while
+building"). A reasonable one consistent with the plan is not a finding: the user checks those themselves. Never ask
+the user anything; where you are unsure, judge against the plan and say what you assumed in your evidence.
 Submit with \`submit_review\`: every finding with severity, file, line, a summary the coder can act on and its
 proof, whether the tests passed, and their summary lines as evidence. Then you are done; this tile closes.`
 }
@@ -179,6 +204,15 @@ the evidence.${pr.prUrl ? ` Your PR (${pr.prUrl}) is already open: do not push t
         : `The user says push. Push your branch (\`git push -u origin HEAD\`), then call \`open_pr\` with a title and body:
 tring opens the draft PR against \`${job.base}\`. Write the body with the pr skill if it is installed, and say it is
 part of a stack and what it sits on. Never open or edit the PR yourself.`
+    case 'change':
+      return `The user looked over the built work and asks for this change to ${localKeyOf(t, pr.index)}:
+
+${job.text}
+
+Make it in the files you own (a change another PR's files need: \`request_change\`). Then commit, run your tests on
+that commit and call \`report\` with kind "tests_passing", the sha and the evidence; it is reviewed again after,
+and the PRs on yours are restacked. Where the request is open to reading, take the reading closest to the user's
+words and call \`record_decision\`.`
   }
 }
 
@@ -192,9 +226,11 @@ export function reminderText(what: string, tool: string, restarted: boolean): st
   return restarted
     ? `tring restarted, and reopened this conversation. You were ${what}. Call \`stack_brief\` to read your brief and ` +
       `where the stack is now. If you had already finished, call ${tool} now. Otherwise carry on where you left off, ` +
-      `and call ${tool} when you are done, or \`blocked\` with the reason if you cannot go on.`
+      `and call ${tool} when you are done.`
     : `You stopped, but tring has had no report from you: you are ${what}. If you are done, call ${tool} now. ` +
-      `If you are waiting on something or cannot go on, call \`blocked\` with the reason. Otherwise carry on.`
+      'Nobody will answer a question here: if something is unclear, make the most reasonable call consistent with the ' +
+      'plan (a coder records it with `record_decision`) and carry on. Only if going on would be destructive or wasted, ' +
+      'call `blocked` with the reason.'
 }
 
 export function noteText(t: Ticket, note: Note): string {
@@ -216,5 +252,11 @@ export function noteText(t: Ticket, note: Note): string {
       return `The plan changed: the interface ${note.name} is now: ${note.contract}\nCode against the new contract.`
     case 'amendRejected':
       return `The user kept the interface ${note.name} as planned. Implement it as agreed.`
+    case 'answer':
+      return note.closed
+        ? 'The user wants no more questions. Decide what is still open yourself, list those calls in the plan\'s summary ' +
+          'so the user can check them, and call `submit_plan`.'
+        : `The user answered question ${note.n} ("${note.question}"): ${note.answer}\n` +
+          'Ask your next question with `ask_user`, or call `submit_plan` once nothing that would change the plan is left open.'
   }
 }

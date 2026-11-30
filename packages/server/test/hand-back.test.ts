@@ -305,3 +305,44 @@ describe('CYPHERVIEW/7: "Waiting for the rerun." with its rerun in the backgroun
     expect(replies()).toEqual(['I pushed it. Waiting for the CI rerun on Bitbucket.'])
   })
 })
+
+describe('a multi-PR ticket\'s tile (driven by the runner)', () => {
+  const driven = (event: string, payload: HookPayload, gate?: (tool: string) => { decision: 'allow' | 'deny'; reason: string } | null): Promise<unknown> =>
+    routeHook({
+      inbox, session: s, event, payload: { ...BASE, hook_event_name: event, ...payload }, signal: new AbortController().signal, driven: true,
+      ...(gate ? { gate } : {}),
+    })
+
+  it('makes no "finished, waiting for you" card at the end of a turn', async () => {
+    await driven('Stop', stop('I added the translations and reported tests_passing; CHV-2864-16 is now in review.'))
+    vi.advanceTimersByTime(60_000)
+    expect(replies()).toEqual([])
+    expect(added).toEqual([])
+  })
+
+  it('not even for a turn that ends on a question', async () => {
+    await driven('Stop', stop('Should the tab go before or after Cloudflare services?'))
+    vi.advanceTimersByTime(60_000)
+    expect(inbox.list()).toEqual([])
+  })
+
+  it('ends a card the tile had settling from before', async () => {
+    await fire('Stop', stop('Done.'))
+    await driven('Stop', stop('Done again.'))
+    vi.advanceTimersByTime(60_000)
+    expect(replies()).toEqual([])
+  })
+
+  it('turns AskUserQuestion back with what to do instead, and opens no question card', async () => {
+    const input = { questions: [{ question: 'Which locale first?', options: [{ label: 'en' }, { label: 'de' }] }] }
+    const out = await driven('PreToolUse', { tool_name: 'AskUserQuestion', tool_input: input },
+      (tool) => tool === 'AskUserQuestion' ? { decision: 'deny', reason: 'call `blocked` with the question' } : null)
+    expect(out).toEqual({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'call `blocked` with the question' } })
+    expect(inbox.list()).toEqual([])
+  })
+
+  it('still brings its permission prompts to the inbox', async () => {
+    void driven('PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'npm ci' } })
+    expect(inbox.list()).toMatchObject([{ kind: 'permission', tool: 'Bash' }])
+  })
+})

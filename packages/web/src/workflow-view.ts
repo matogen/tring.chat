@@ -146,7 +146,7 @@ export function pickerValue(p: PickerView, selected: string, optionChecked: bool
 const phrase = (label: string): string => label === 'Single PR' ? 'a single PR' : label.replace(/^\w/, (c) => c.toLowerCase())
 
 /** The actions that take a click or a tap, never a digit key (WorkflowButton.keyed). */
-const UNKEYED = new Set(['approve', 'cancel', 'push', 'push-single', 'open-final', 'cleanup'])
+const UNKEYED = new Set(['approve', 'cancel', 'push', 'push-single', 'open-final', 'cleanup', 'enough'])
 
 export function workflowCard(item: InboxItem): WorkflowCardView {
   const pick = (item.actions ?? []).find((a) => a.choices?.length)

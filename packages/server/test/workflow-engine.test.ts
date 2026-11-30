@@ -35,6 +35,7 @@ function ticket(maxAgents: number): Ticket {
     projectId: 'p1', phase: 'planning', plan: null, prs: [], maxAgents, log: [], createdAt: 0,
     amendments: [], baseMoved: {}, planErrors: [],
     strategy: null, combinedPr: false, integrationCheck: true, integration: {}, combined: {}, followUps: [],
+    interview: [], decisions: [],
   }
 }
 
@@ -516,6 +517,25 @@ describe('stack engine: when things go wrong', () => {
     expect(r.click('blocked', 'fresh', { pr: 1 }).commands).toContainEqual({ do: 'freshCoder', pr: 1 })
   })
 
+  it('shows an agent\'s blocked as a question to answer, and tring\'s own stall as stuck', () => {
+    const r = rig()
+    r.approve()
+    r.send({ type: 'blocked', pr: 1, reason: 'Soft delete or hard delete?' })
+    const asked = r.card('blocked', 1)!
+    expect(asked.title).toMatch(/needs you$/)
+    expect(asked.actions.find((a) => a.primary)!.id).toBe('answer')
+    expect(r.click('blocked', 'answer', { pr: 1 }).notice).toMatch(/needs a reason/)
+    const res = r.click('blocked', 'answer', { pr: 1, text: 'soft' })
+    expect(res.commands).toContainEqual({ do: 'note', pr: 1, note: { kind: 'tell', text: 'soft' } })
+    expect(r.pr(1)).toMatchObject({ work: 'coding', flags: expect.objectContaining({ blocked: null }) })
+    // Back at work, so the stuck check watches it again.
+    r.advance(STUCK_MS + 1000)
+    r.send({ type: 'tick' })
+    const stuck = r.card('blocked', 1)!
+    expect(stuck.title).toMatch(/is stuck$/)
+    expect(stuck.actions.find((a) => a.primary)!.id).toBe('nudge')
+  })
+
   it('calls a working agent stuck after ten quiet minutes, and not before', () => {
     const r = rig()
     r.approve()
@@ -936,5 +956,115 @@ describe('stack engine: a single PR of agent commits', () => {
     expect(r.t.phase).not.toBe('done')
     r.click('feature', 'merged-final:web')
     expect(r.t.phase).toBe('done')
+  })
+})
+
+describe('stack engine: questions up front, decisions during the build, the user\'s look at the end', () => {
+  const ask = (r: ReturnType<typeof rig>, question: string, recommended = 0) => r.send({
+    type: 'ask', question, why: 'it decides the schema', recommended,
+    choices: [{ label: 'Soft delete', note: 'a deleted_at column' }, { label: 'Hard delete' }],
+  })
+
+  it('puts the planner\'s questions to the user one at a time, each on its own card with a button per choice', () => {
+    const r = rig()
+    r.send({ type: 'start' })
+    expect(ask(r, 'How are orders deleted?').notice).toBeNull()
+    const card = r.card('ask')!
+    expect(card.title).toBe('CHV-1 planning, question 1: How are orders deleted?')
+    expect(card.body).toContain('**A.** Soft delete (recommended): a deleted_at column')
+    expect(card.actions.map((a) => a.id)).toEqual(['pick:A', 'pick:B', 'other', 'enough'])
+    expect(card.actions.find((a) => a.primary)!.id).toBe('pick:A')
+    // One at a time, and no plan while one waits.
+    expect(ask(r, 'And paging?').notice).toMatch(/still waiting for the user/)
+    expect(r.send({ type: 'planSubmitted', plan: ordersPlan() }).notice).toMatch(/not answered your question 1/)
+    expect(r.click('ask', 'pick:B').commands).toContainEqual({
+      do: 'notePlanner', note: { kind: 'answer', n: 1, question: 'How are orders deleted?', answer: 'B. Hard delete', closed: false },
+    })
+    expect(r.card('ask')).toBeUndefined()
+    ask(r, 'How are orders paged?', 1)
+    expect(r.card('ask')!.id).toBe('t1:ask:2')
+    expect(r.click('ask', 'other').notice).toMatch(/needs a reason/)
+    r.click('ask', 'other', { text: 'cursor-based, 50 a page' })
+    ask(r, 'Export to CSV?')
+    const enough = r.click('ask', 'enough')
+    expect(enough.commands).toContainEqual(expect.objectContaining({ do: 'notePlanner', note: expect.objectContaining({ kind: 'answer', closed: true }) }))
+    expect(ask(r, 'One more?').notice).toMatch(/no more questions/)
+    expect(r.t.interview.map((q) => q.answer)).toEqual(['B. Hard delete', 'cursor-based, 50 a page', 'left to the planner'])
+    // The answers travel with the plan.
+    r.send({ type: 'planSubmitted', plan: ordersPlan() })
+    expect(r.card('plan')!.body).toContain('Decided with you while planning:\n- How are orders deleted? → B. Hard delete\n- How are orders paged? → cursor-based, 50 a page')
+  })
+
+  it('takes no question once the plan is in', () => {
+    const r = rig()
+    r.approve()
+    expect(ask(r, 'Late?').notice).toMatch(/before the plan is submitted/)
+  })
+
+  /** Every PR reviewed, both repos passing together. */
+  function built() {
+    const r = rig()
+    r.approve()
+    r.clean(1, 'a1')
+    r.send({ type: 'decision', pr: 2, decision: 'Totals round half up', why: 'the plan gives no rounding; the API rounds that way' })
+    r.clean(2, 'b1')
+    r.clean(3, 'c1')
+    r.integrate('api')
+    r.integrate('web')
+    return r
+  }
+
+  it('shows the built work for the user to look over before anything is pushed, with the agents\' own calls', () => {
+    const r = rig()
+    r.approve()
+    r.clean(1, 'a1')
+    expect(r.card('built')).toBeUndefined()
+    const b = built()
+    const card = b.card('built')!
+    expect(card.title).toBe('CHV-1 is built: look it over')
+    expect(card.body).toContain('**CHV-1-2 Orders API**')
+    expect(card.body).toContain('- CHV-1-2: Totals round half up (the plan gives no rounding; the API rounds that way)')
+    expect(card.actions).toEqual([{ id: 'change', label: 'Change…', needsText: true, primary: true }])
+    expect(b.t.log.some((l) => l.who === 'coder' && l.text.startsWith('decided: Totals round half up'))).toBe(true)
+  })
+
+  it('sends a change the user names to that PR\'s coder, then tests, reviews and restacks it again', () => {
+    const r = built()
+    expect(r.click('built', 'change', { text: 'make it faster' }).notice).toMatch(/say which PR/)
+    const res = r.click('built', 'change', { text: 'CHV-1-1: add an index on orders.created_at' })
+    expect(jobs(res.commands)).toEqual([{ pr: 1, job: 'change' }])
+    expect(res.commands).toContainEqual(expect.objectContaining({ do: 'work', pr: 1, job: { kind: 'change', text: 'CHV-1-1: add an index on orders.created_at' } }))
+    expect(r.pr(1)).toMatchObject({ status: 'coding', work: 'coding', review: null, changing: true, changes: [] })
+    expect(r.t.phase).toBe('building')
+    expect(r.card('built')).toBeUndefined()
+    expect(r.card('push', 1)).toBeUndefined()
+    // Its new head restacks the PR on it without a restack card.
+    r.send({ type: 'headMoved', pr: 1, sha: 'a2' })
+    expect(r.pr(2).restack).toMatchObject({ approved: true })
+    expect(r.card('restack', 2)).toBeUndefined()
+    // Tested and reviewed again.
+    r.pass(1, 'a2')
+    expect(r.pr(1).reviewing).toBe(true)
+    r.review(1)
+    expect(r.pr(1)).toMatchObject({ status: 'review-clean', changing: false })
+  })
+
+  it('takes the orchestrator\'s tell to a built PR as a change, and to one still building as a note', () => {
+    const r = rig()
+    r.approve()
+    expect(r.send({ type: 'tell', pr: 1, text: 'use bigint ids' }).commands).toContainEqual({ do: 'note', pr: 1, note: { kind: 'tell', text: 'use bigint ids' } })
+    const b = built()
+    expect(jobs(b.send({ type: 'tell', pr: 3, text: 'show totals in bold' }).commands)).toEqual([{ pr: 3, job: 'change' }])
+  })
+
+  it('holds a change for a PR that is being reviewed until the review is in', () => {
+    const r = rig()
+    r.approve()
+    r.send({ type: 'report', pr: 1, kind: 'interface_ready' })
+    r.pass(1, 'a1')
+    expect(r.pr(1).reviewing).toBe(true)
+    expect(jobs(r.send({ type: 'tell', pr: 1, text: 'rename total to amount' }).commands)).toEqual([])
+    expect(r.pr(1).changes).toEqual(['rename total to amount'])
+    expect(jobs(r.review(1).commands)).toContainEqual({ pr: 1, job: 'change' })
   })
 })

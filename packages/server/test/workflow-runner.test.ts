@@ -311,6 +311,46 @@ describe('WorkflowRunner: the gates', () => {
     expect(r.runner.ticketOf(r.tile('CHV-9-1')!.id)).toBe('CHV-9')
     expect(r.runner.ticketOf('someone-else')).toBeNull()
   })
+
+  it('drives its own tiles\' turns, so their hand-backs make no inbox card', async () => {
+    const r = await approved()
+    expect(r.runner.drives(r.tile('CHV-9-1')!.id)).toBe(true)
+    expect(r.runner.drives('someone-else')).toBe(false)
+  })
+
+  it('turns every role\'s AskUserQuestion back: the planner asks with ask_user, the rest decide', async () => {
+    const r = await started()
+    const ask = (id: string) => r.runner.gate(id, 'AskUserQuestion', { questions: [] })
+    // Tiles open as their files are written: wait for the one asked about.
+    const tile = async (name: string): Promise<FakeSession> => {
+      const end = Date.now() + 5000
+      while (!r.tile(name) && Date.now() < end) await new Promise((res) => setTimeout(res, 10))
+      return r.tile(name)!
+    }
+    expect(ask((await tile('CHV-9 planner')).id)).toMatchObject({ decision: 'deny', reason: expect.stringMatching(/Ask with `ask_user` instead/) })
+    await r.as('CHV-9 planner')('submit_plan', { plan })
+    await r.runner.act(r.ticket().id, cardsFor(r.ticket()).find((c) => c.kind === 'plan')!.id, 'approve')
+    expect(ask((await tile('CHV-9-1')).id)).toMatchObject({ decision: 'deny', reason: expect.stringMatching(/call `record_decision` with what you chose/) })
+    await r.as('CHV-9-1')('report', { kind: 'tests_passing', sha: 'a1', evidence: 'ok' })
+    expect(ask((await tile('CHV-9-1 review')).id)).toMatchObject({ decision: 'deny', reason: expect.stringMatching(/submit_review/) })
+    expect(ask('someone-else')).toBeNull()
+  })
+
+  it('answers a coder that asked through blocked: the answer is typed into its tile and it is back at work', async () => {
+    const r = await approved()
+    await r.flush()
+    const coder = r.tile('CHV-9-1')!
+    await r.as('CHV-9-1')('blocked', { reason: 'Should orders be soft-deleted? (a) yes, a deleted_at column; (b) no. I would pick (a).' })
+    const card = cardsFor(r.ticket()).find((c) => c.kind === 'blocked')!
+    expect(card.title).toMatch(/CHV-9-1 .* needs you/)
+    expect(card.actions.find((a) => a.primary)!.id).toBe('answer')
+    expect(await r.runner.ticketAction({ ticket: 'CHV-9', action: 'answer', pr: 1, text: '(a), with an index on it' })).toMatch(/Done/)
+    await r.flush()
+    expect(coder.typed.at(-1)).toBe('The user says: (a), with an index on it')
+    const pr = r.ticket().prs[0]!
+    expect(pr.flags.blocked).toBeNull()
+    expect(pr.work).toBe('coding')
+  })
 })
 
 describe('WorkflowRunner: the orchestrator\'s ticket tools', () => {
@@ -801,5 +841,59 @@ describe('the stack engine after a restart', () => {
     expect(one!.flags.blocked).toBeNull()
     expect(one!.lastActivity).toBe(9_000_000)
     expect(two!.flags.blocked).toBe('needs the DB password')
+  })
+})
+
+describe('WorkflowRunner: questions up front, decisions during the build, the user\'s look at the end', () => {
+  const question = {
+    question: 'How are orders deleted?', why: 'it decides the schema', recommended: 0,
+    choices: [{ label: 'Soft delete', note: 'a deleted_at column' }, { label: 'Hard delete' }],
+  }
+
+  it('puts the planner\'s ask_user on the ticket\'s card, types the answer back, and does not nag it while it waits', async () => {
+    const r = await started()
+    await r.flush()
+    const planner = r.tile('CHV-9 planner')!
+    expect(await r.as('CHV-9 planner')('ask_user', question)).toMatch(/Asked \(question 1\)/)
+    await expect(r.as('CHV-9 planner')('ask_user', { ...question, question: 'And paging?' })).rejects.toThrow(/one at a time/)
+    const card = r.runner.cardItems().find((c) => c.id.includes(':ask:'))!
+    expect(card).toMatchObject({ kind: 'workflow', title: 'CHV-9 planning, question 1: How are orders deleted?' })
+    expect(card.actions!.map((a) => a.label)).toEqual(['A. Soft delete', 'B. Hard delete', 'Other answer…', 'Enough questions: plan it'])
+    // Waiting on the user owes tring nothing: no reminder however long it takes.
+    r.advance(10 * 60_000); await r.flush()
+    expect(planner.typed.some((t) => /no report from you/.test(t))).toBe(false)
+    // The orchestrator answers it for the user with the choice's letter.
+    expect(await r.runner.ticketAction({ ticket: 'CHV-9', action: 'answer', text: 'b' })).toMatch(/Answered/)
+    await r.flush()
+    expect(planner.typed.at(-1)).toMatch(/^The user answered question 1 \("How are orders deleted\?"\): B\. Hard delete/)
+    expect(r.ticket().interview[0]!.answer).toBe('B. Hard delete')
+  })
+
+  it('hands the planning answers to every coder, and records a coder\'s own calls for the user', async () => {
+    const r = await started()
+    await r.as('CHV-9 planner')('ask_user', question)
+    await r.runner.act(r.ticket().id, r.runner.cardItems().find((c) => c.id.includes(':ask:'))!.id, 'pick:A')
+    await r.as('CHV-9 planner')('submit_plan', { plan })
+    await r.runner.act(r.ticket().id, cardsFor(r.ticket()).find((c) => c.kind === 'plan')!.id, 'approve')
+    await new Promise((res) => setTimeout(res, 50))
+    await r.flush()
+    const coder = r.tile('CHV-9-1')!
+    expect(coder.typed.join('\n')).toContain('Decided with the user while planning (build to these):\n- How are orders deleted? → A. Soft delete')
+    expect(coder.typed.join('\n')).toContain('you never ask the user anything')
+    expect(await r.as('CHV-9-1')('record_decision', { decision: 'deleted_at is a timestamptz', why: 'the other timestamps are' })).toMatch(/Recorded/)
+    expect(r.ticket().decisions).toEqual([expect.objectContaining({ pr: 1, decision: 'deleted_at is a timestamptz' })])
+    expect(await r.runner.ticketStatus('CHV-9')).toContain('Decided while building, CHV-9-1: deleted_at is a timestamptz (the other timestamps are)')
+  })
+
+  it('sends a change the user asks for after the review to the PR\'s coder, with what to do next', async () => {
+    const r = await approved()
+    await r.flush()
+    await r.as('CHV-9-1')('report', { kind: 'tests_passing', sha: 'a1', evidence: 'ok' })
+    await r.as('CHV-9-1 review')('submit_review', { findings: [], tests_passed: true, evidence: 'ok' })
+    expect(r.ticket().prs[0]!.status).toBe('review-clean')
+    expect(await r.runner.ticketAction({ ticket: 'CHV-9', action: 'tell', pr: 1, text: 'index orders.created_at' })).toMatch(/Queued as a change to CHV-9-1/)
+    await r.flush()
+    expect(r.tile('CHV-9-1')!.typed.at(-1)).toMatch(/^The user looked over the built work and asks for this change to CHV-9-1:\n\nindex orders\.created_at/)
+    expect(r.ticket().prs[0]).toMatchObject({ status: 'coding', work: 'coding', changing: true })
   })
 })
