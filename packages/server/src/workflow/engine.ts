@@ -106,7 +106,6 @@ export type Job =
 
 /** A message for an agent that is not a piece of work: delivered when it is next idle. */
 export type Note =
-  | { kind: 'planErrors'; errors: string[] }
   | { kind: 'revise'; text: string }
   | { kind: 'rejected'; why: string }
   | { kind: 'lowerMoved'; lower: number; from: string; to: string }
@@ -188,8 +187,11 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       const repos = [...t.repos, ...(e.addedRepos ?? []).filter((r) => !t.repos.some((x) => x.id === r.id))]
       const r = validatePlan(e.plan, { repos, repoIdForPath: env.repoIdForPath })
       if (!r.ok) {
+        // The planner hears these as submit_plan's own result, in the same turn
+        // (runner.ts). Not queued for its tile as well: delivered once its turn
+        // ends, which is after it has fixed them and the plan card is up, it
+        // read as "your plan was not accepted" and sent it to re-plan.
         t.planErrors = r.errors
-        out.push({ do: 'notePlanner', note: { kind: 'planErrors', errors: r.errors } })
         log(t, env, null, 'planner', `submitted a plan with ${r.errors.length} problem(s)`)
         return null
       }

@@ -128,11 +128,12 @@ describe('stack engine: planning', () => {
     expect(kinds(r.send({ type: 'start' }).commands)).toEqual(['startPlanner'])
   })
 
-  it('sends a bad plan back to the planner with every problem, and shows the user nothing', () => {
+  it('keeps a bad plan\'s problems for submit_plan to answer with, queues nothing for the tile, and shows the user nothing', () => {
     const r = rig()
     r.send({ type: 'start' })
     const res = r.send({ type: 'planSubmitted', plan: { ...ordersPlan(), prs: [] } })
-    expect(res.commands).toEqual([{ do: 'notePlanner', note: { kind: 'planErrors', errors: [expect.stringMatching(/1 to 16 PRs/)] } }])
+    expect(res.commands).toEqual([])
+    expect(r.t.planErrors).toEqual([expect.stringMatching(/1 to 16 PRs/)])
     expect(r.t.phase).toBe('planning')
     expect(r.card('plan')).toBeUndefined()
   })

@@ -184,8 +184,6 @@ part of a stack and what it sits on. Never open or edit the PR yourself.`
 
 export function noteText(t: Ticket, note: Note): string {
   switch (note.kind) {
-    case 'planErrors':
-      return `Your plan was not accepted. Fix all of these and call submit_plan again:\n${list(note.errors)}`
     case 'revise':
       return `The user wants changes to the plan: ${note.text}\nRevise it and call submit_plan again.`
     case 'rejected':

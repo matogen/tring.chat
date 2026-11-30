@@ -221,6 +221,28 @@ describe('WorkflowRunner: the tiles\' tools', () => {
     expect(r.ticket().phase).toBe('awaiting-approval')
   })
 
+  it('never tells the planner, once its fixed plan is on the card, that the first one was not accepted', async () => {
+    // CHV-2864: the planner fixed the problems submit_plan gave back and resubmitted in the same turn.
+    // When that turn ended, the first submission's problems were typed in as well ("Your plan was not
+    // accepted"), and it set about re-planning under a plan card the user had not answered.
+    const r = await started()
+    const tile = r.tile('CHV-9 planner')!
+    await r.flush()
+    const briefed = tile.typed.length
+    const planner = r.as('CHV-9 planner')
+    await expect(planner('submit_plan', { plan: { ...plan, prs: [] } })).rejects.toThrow(/1 to 16 PRs/)
+    await planner('submit_plan', { plan })
+    for (let i = 0; i < 5; i++) { r.advance(10_000); await r.flush() }
+    expect(tile.typed.slice(briefed)).toEqual([])
+    expect(r.ticket().phase).toBe('awaiting-approval')
+    expect(cardsFor(r.ticket()).map((c) => c.kind)).toContain('plan')
+    // And across a restart: the card is the ticket's, read back from disk.
+    const again = new TicketStore(path.join(r.dir, 'tickets.json'), path.join(r.dir, 'tickets'))
+    await again.load()
+    expect(again.list()[0]!.phase).toBe('awaiting-approval')
+    expect(cardsFor(again.list()[0]!).find((c) => c.kind === 'plan')?.actions.map((a) => a.id)).toEqual(['approve', 'revise', 'cancel', 'agents'])
+  })
+
   it('on approval closes the planner and opens the first coder in its new worktree, named like the repo\'s branches', async () => {
     const r = await approved()
     expect(r.tile('CHV-9 planner')).toBeUndefined()
