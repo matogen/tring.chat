@@ -137,6 +137,23 @@ export class StackGit {
     return { commits: n.ok ? Number(n.out.trim()) || 0 : 0, error: n.ok ? null : lastLines(n.err), ...(head ? { head } : {}) }
   }
 
+  /**
+   * How many commits `origin/<base>` has that `branch` does not: how far the
+   * lane really is behind its base, whatever tring recorded it was built on.
+   * Null when either is missing. Run after fetchBase.
+   */
+  async behind(repo: string, branch: string, base: string): Promise<number | null> {
+    if (branch.startsWith('-') || base.startsWith('-')) return null
+    const r = await git(repo, ['rev-list', '--count', `refs/heads/${branch}..refs/remotes/origin/${base}`])
+    return r.ok ? Number(r.out.trim()) || 0 : null
+  }
+
+  /** Whether `ancestor` is in `ref`'s history: a lane already on top of what it would be rebased onto. */
+  async contains(repo: string, ref: string, ancestor: string): Promise<boolean> {
+    if (ref.startsWith('-') || ancestor.startsWith('-')) return false
+    return (await git(repo, ['merge-base', '--is-ancestor', ancestor, ref])).ok
+  }
+
   /** The commit `ref` names now, or null. */
   async resolve(dir: string, ref: string): Promise<string | null> {
     if (ref.startsWith('-')) return null

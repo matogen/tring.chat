@@ -241,7 +241,7 @@ const COMBINED_LABEL = { local: 'not pushed yet', pushed: 'open', merged: 'merge
 /** The work view's heading: the ticket, how it lands, and where it is. */
 export function workTitle(t: TicketView): string {
   const name = t.strategy ? STRATEGY_NAMES[t.strategy].replace(/^\w/, (c) => c.toLowerCase()) : null
-  return [t.localKey, ...(name ? [name] : []), t.phase.replace('-', ' ')].join(' · ')
+  return [t.localKey, ...(name ? [name] : []), t.ready ? 'ready to push' : t.phase.replace('-', ' ')].join(' · ')
 }
 
 const STATUS_LABEL: Record<PrStatus, string> = {

@@ -239,6 +239,7 @@ describe('the stack rail and tab badge', () => {
   it('titles the work view with the ticket, its strategy and its phase', () => {
     expect(workTitle(view([], { strategy: 'single', phase: 'awaiting-approval' }))).toBe('CHV-9 · single PR · awaiting approval')
     expect(workTitle(view([], { strategy: null, phase: 'planning' }))).toBe('CHV-9 · planning')
+    expect(workTitle(view([], { strategy: 'stacked', phase: 'integrating', ready: true }))).toBe('CHV-9 · stacked PRs · ready to push')
   })
 })
 

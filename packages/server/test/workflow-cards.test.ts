@@ -82,7 +82,7 @@ describe('phone notifications for workflow cards', () => {
     const { n, sent } = notifier([phone])
     await n.fire(wf('t1:ask:1', { title: 'CHV-9 planning, question 1: secret scope?', message: 'secret' }))
     await n.fire(wf('t1:built:1.a1-2.b1', { title: 'CHV-9 is built: look it over', message: 'secret' }))
-    expect(sent.map((s) => (s as { body: string }).body)).toEqual(['The planner has a question for you', 'A ticket is built: look it over'])
+    expect(sent.map((s) => (s as { body: string }).body)).toEqual(['The planner has a question for you', 'A ticket is ready to push: look it over'])
     expect(JSON.stringify(sent)).not.toContain('secret')
   })
 

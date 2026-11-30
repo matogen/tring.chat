@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest'
 import type { Plan, PlannedPr, Ticket } from '@tring/shared/workflow'
 import { advice } from './workflow-advice.ts'
 import {
-  cardsFor, checklist, prOf, step, STUCK_MS, STUCK_REASON, type Command, type EngineEnv, type EngineEvent, type StepResult,
+  cardsFor, checklist, prOf, step, STALL_MS, STUCK_MS, STUCK_REASON, type Command, type EngineEnv, type EngineEvent, type StepResult,
 } from '../src/workflow/engine.ts'
 
 const repos = [
@@ -1209,6 +1209,142 @@ describe('stack engine: a single PR of agent commits', () => {
   })
 })
 
+describe('stack engine: never idle without saying why', () => {
+  /** PRs 1 and 2 (api) and 3 (web) review-clean. */
+  function allClean(o: RigOptions = {}) {
+    const r = rig(o)
+    r.approve()
+    r.clean(1, 'a1')
+    r.clean(2, 'b1')
+    r.clean(3, 'c1')
+    return r
+  }
+
+  it('restacks a restack put off with Later once restacks are automatic, so "needs restack" always has an owner', () => {
+    const r = rig({ restack: 'offer' })
+    r.approve()
+    r.send({ type: 'report', pr: 1, kind: 'interface_ready' })
+    r.pr(1).work = 'idle'
+    r.pr(2).work = 'idle'
+    r.send({ type: 'headMoved', pr: 1, sha: 'a9' })
+    r.click('restack', 'later', { pr: 2 })
+    expect(r.pr(2).flags.needsRestack).toBe(true)
+    const res = step(r.t, { type: 'tick' }, { now: 5_000, quotaHigh: false, repoIdForPath: (p) => p, settings: {
+      requireFreshReview: true, autoRestack: 'auto', integrationCheck: true, defaultStrategy: 'auto', combinedPr: false } })
+    expect(res.commands).toContainEqual(expect.objectContaining({ do: 'work', pr: 2, job: expect.objectContaining({ kind: 'restack' }) }))
+  })
+
+  it('restacks a PR on request though its card is hidden, and clears the flag where the lane is already on top', () => {
+    const r = rig({ restack: 'offer' })
+    r.approve()
+    r.send({ type: 'report', pr: 1, kind: 'interface_ready' })
+    r.pr(1).work = 'idle'
+    r.pr(2).work = 'idle'
+    r.send({ type: 'headMoved', pr: 1, sha: 'a9' })
+    r.click('restack', 'later', { pr: 2 })
+    expect(jobs(r.send({ type: 'restackNow', pr: 2 }).commands)).toEqual([{ pr: 2, job: 'restack' }])
+    const s = rig({ restack: 'offer' })
+    s.approve()
+    s.send({ type: 'report', pr: 1, kind: 'interface_ready' })
+    s.send({ type: 'headMoved', pr: 1, sha: 'a9' })
+    s.send({ type: 'onTop', pr: 2, base: 'a9' })
+    expect(s.pr(2)).toMatchObject({ restack: null, baseSha: 'a9', flags: expect.objectContaining({ needsRestack: false }) })
+    expect(s.card('restack', 2)).toBeUndefined()
+  })
+
+  it('takes a restack report said again (after a restart) as already recorded, not as an error', () => {
+    const r = rig({ restack: 'auto' })
+    r.approve()
+    r.send({ type: 'report', pr: 1, kind: 'interface_ready' })
+    r.pr(1).work = 'idle'
+    r.pr(2).work = 'idle'
+    r.send({ type: 'headMoved', pr: 1, sha: 'a9' })
+    // A no-op rebase: the head stays where it was, and the flag goes.
+    const head = r.pr(2).headSha!
+    expect(r.send({ type: 'report', pr: 2, kind: 'restacked', sha: head, evidence: 'Current branch is up to date', git: { head, clean: true, diffChanged: false } }).notice).toBeNull()
+    expect(r.pr(2).flags.needsRestack).toBe(false)
+    expect(r.send({ type: 'report', pr: 2, kind: 'restacked', sha: head, evidence: 'again', git: { head, clean: true } }).notice).toBeNull()
+  })
+
+  it('tests a repo together with a paused unit that is already review-clean', () => {
+    const r = rig()
+    r.approve()
+    r.clean(1, 'a1')
+    r.pr(1).paused = true
+    r.clean(2, 'b1')
+    expect(r.t.integration['api']).toMatchObject({ status: 'running' })
+  })
+
+  it('restacks a paused lane onto a moved base, resuming it for that', () => {
+    const r = allClean()
+    r.integrate('api')
+    r.integrate('web')
+    r.pr(1).paused = true
+    expect(jobs(r.send({ type: 'baseMoved', repo: 'api', commits: 2, conflict: false, units: [1] }).commands)).toEqual([{ pr: 1, job: 'restack' }])
+    expect(r.pr(1).paused).toBe(false)
+  })
+
+  it('moves a quiet ticket on by itself after a few minutes, and says what it did', () => {
+    const r = rig()
+    r.approve()
+    r.clean(1, 'a1')
+    // PR 2 says it is coding, but no agent is at work on it (a restart lost it).
+    r.pr(2).work = 'idle'
+    r.pr(3).paused = true
+    r.pr(3).status = 'coding'
+    r.pr(3).paused = false
+    r.pr(3).work = 'idle'
+    r.send({ type: 'tick' })
+    expect(r.t.stall).toMatchObject({ since: expect.any(Number) })
+    r.advance(STALL_MS + 1)
+    const res = r.send({ type: 'tick' })
+    expect(res.commands).toContainEqual(expect.objectContaining({ do: 'work', pr: 2, job: { kind: 'code' } }))
+    expect(r.t.log.map((l) => l.text)).toContainEqual(expect.stringMatching(/^watchdog: CHV-1-2 was coding with no agent at work/))
+    expect(r.t.stall).toBeNull()
+  })
+
+  it('raises one card saying why when it cannot move a quiet ticket on, and drops it once it moves', () => {
+    const r = rig()
+    r.approve()
+    r.clean(1, 'a1')
+    r.pr(2).work = 'idle'
+    r.click('feature', 'agents', { value: 4 })
+    r.pr(2).paused = true
+    r.pr(3).paused = true
+    r.send({ type: 'tick' })
+    r.advance(STALL_MS + 1)
+    r.send({ type: 'tick' })
+    const card = r.card('stalled')!
+    expect(card.title).toBe('CHV-1 is stalled: tring cannot move it on by itself')
+    expect(card.body).toContain('CHV-1-2 is paused at coding: resume it to carry on.')
+    expect(card.actions.map((a) => a.id)).toEqual(['resume:2', 'resume:3'])
+    expect(r.t.log.at(-1)!.text).toMatch(/^watchdog: stalled: /)
+    expect(cardsFor(r.t).filter((c) => c.kind === 'stalled')).toHaveLength(1)
+    r.click('stalled', 'resume:2')
+    expect(r.card('stalled')).toBeUndefined()
+  })
+
+  it('leaves a ticket alone while the user has a card to answer', () => {
+    const r = allClean()
+    r.integrate('api', 'failing')
+    r.integrate('web')
+    r.advance(STALL_MS + 1)
+    r.send({ type: 'tick' })
+    r.advance(STALL_MS + 1)
+    r.send({ type: 'tick' })
+    expect(r.card('stalled')).toBeUndefined()
+    expect(r.t.stall ?? null).toBeNull()
+  })
+
+  it('says plainly when it is ready to push', () => {
+    const r = allClean()
+    r.integrate('api')
+    r.integrate('web')
+    expect(r.card('built')!.title).toBe('CHV-1 is ready to push: look it over')
+    expect(r.card('feature')!.body).toContain('Ready to push')
+  })
+})
+
 describe('stack engine: questions up front, decisions during the build, the user\'s look at the end', () => {
   const ask = (r: ReturnType<typeof rig>, question: string, recommended = 0) => r.send({
     type: 'ask', question, why: 'it decides the schema', recommended,
@@ -1271,7 +1407,7 @@ describe('stack engine: questions up front, decisions during the build, the user
     expect(r.card('built')).toBeUndefined()
     const b = built()
     const card = b.card('built')!
-    expect(card.title).toBe('CHV-1 is built: look it over')
+    expect(card.title).toBe('CHV-1 is ready to push: look it over')
     expect(card.body).toContain('**CHV-1-2 Orders API**')
     expect(card.body).toContain('- CHV-1-2: Totals round half up (the plan gives no rounding; the API rounds that way)')
     expect(card.actions).toEqual([

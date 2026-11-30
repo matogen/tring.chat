@@ -85,6 +85,10 @@ export type EngineEvent =
   /** A coder's own call where its brief is silent (`record_decision`). */
   | { type: 'decision'; pr: number; decision: string; why: string }
   | { type: 'headMoved'; pr: number; sha: string }
+  /** A PR with a restack pending already sits on what it would be rebased onto (git merge-base): nothing to do. */
+  | { type: 'onTop'; pr: number; base: string }
+  /** Restack a PR now, whatever its restack card says (the orchestrator's ticket_action restack). */
+  | { type: 'restackNow'; pr: number }
   /** units: the ones that would conflict with the moved base; head: the base's new head. */
   | { type: 'baseMoved'; repo: string; commits: number; conflict: boolean; units?: number[]; head?: string }
   /** A combined PR's feature branch is on origin now, or could not be pushed there. */
@@ -249,6 +253,16 @@ function selfHelp(t: Ticket, pr: StackPr, env: EngineEnv, out: Command[]): void 
  */
 function housekeep(t: Ticket, env: EngineEnv): void {
   if (t.phase !== 'building' && t.phase !== 'integrating') return
+  // A restack waiting on nobody: under Auto, tring does it. Put off with Later or
+  // offered before Auto was on, it would otherwise keep "needs restack" for ever.
+  if (env.settings.autoRestack === 'auto') {
+    for (const pr of t.prs) {
+      if (!pr.restack || pr.restack.approved || pr.status === 'merged') continue
+      pr.restack = { ...pr.restack, approved: true, deferred: false }
+      log(t, env, pr.index, 'tring', `restacking ${keyOf(t, pr.index)} onto what it sits on (restacks are automatic)`)
+    }
+  }
+  for (const [repo, m] of Object.entries(t.baseMoved)) if (m.commits > 0) updateLanes(t, repo, env)
   for (const pr of t.prs) {
     if (!pr.paused) continue
     // Work handed to it since: findings routed to it, a restack, a change the user asked for.
@@ -258,7 +272,6 @@ function housekeep(t: Ticket, env: EngineEnv): void {
     pr.lastActivity = env.now
     log(t, env, pr.index, 'tring', `resumed: it has ${why}`)
   }
-  for (const [repo, m] of Object.entries(t.baseMoved)) if (m.commits > 0) updateLanes(t, repo, env)
 }
 
 /**
@@ -272,17 +285,20 @@ function housekeep(t: Ticket, env: EngineEnv): void {
 function updateLanes(t: Ticket, repo: string, env: EngineEnv): void {
   const m = t.baseMoved[repo]!
   if (t.integration[repo]?.status === 'running') return
-  const only = t.strategy === 'independent' ? m.units : undefined
+  // The roots the fetch found behind the base (and for independent units, those that would conflict).
+  const only = m.units
   const roots = t.prs.filter((p) => plannedOf(t, p)?.repo === repo && parentOf(t, p) === null && p.status !== 'merged' &&
-    p.worktree && p.baseSha && !(only?.length && !only.includes(p.index)))
+    p.worktree && !(only?.length && !only.includes(p.index)))
   let later = false
   const left: string[] = []
   for (const root of roots) {
     if (root.restack?.approved) continue
     if (atLeast(root, 'pushed')) { left.push(keyOf(t, root.index)); continue }
     const lane = t.prs.filter((p) => { for (let q: StackPr | null = p; q; q = parentOf(t, q)) if (q === root) return true; return false })
-    if (lane.some((p) => p.work !== 'idle' || p.reviewing || p.paused || p.flags.blocked)) { later = true; continue }
-    root.restack = { from: root.baseSha!, approved: true, deferred: false }
+    // A paused lane is restacked too: work handed to it resumes it (housekeep).
+    if (lane.some((p) => p.work !== 'idle' || p.reviewing || p.flags.blocked)) { later = true; continue }
+    // Without a recorded base, `git rebase --onto origin/<base> origin/<base>`: every commit not on the base.
+    root.restack = { from: root.baseSha ?? `origin/${repoOf(t, root)?.baseBranch ?? 'develop'}`, approved: true, deferred: false }
     log(t, env, root.index, 'tring', `${repo}'s base moved (${m.commits} new): restacking ${keyOf(t, root.index)}${lane.length > 1 ? ' and the lane on it' : ''} onto it`)
   }
   if (later) return
@@ -319,6 +335,7 @@ export function step(ticket: Ticket, event: EngineEvent, env: EngineEnv): StepRe
     schedule(t, env, out)
     // What schedule started can move the phase back (a change to a built PR).
     settle(t)
+    watch(t, env, out, event.type === 'tick')
   }
   return { ticket: notice === null ? t : ticket, commands: notice === null ? out : [], notice }
 }
@@ -491,6 +508,25 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       if (pr.headSha === e.sha) return 'unchanged'
       // A change the user asked for carries on up the stack without asking again.
       moved(t, pr, e.sha, !!pr.changing, env, out)
+      return null
+    }
+
+    case 'onTop': {
+      const pr = prOf(t, e.pr)
+      if (!pr?.restack || pr.work === 'restacking') return 'no restack is waiting'
+      pr.restack = null
+      pr.baseSha = e.base
+      log(t, env, pr.index, 'tring', `already on ${e.base.slice(0, 8)}: nothing to restack`)
+      return null
+    }
+
+    case 'restackNow': {
+      const pr = prOf(t, e.pr)
+      if (!pr) return `no PR ${e.pr}`
+      if (!pr.restack) return `${keyOf(t, e.pr)} has no restack waiting`
+      if (pr.restack.approved && !pr.restack.deferred) return `${keyOf(t, e.pr)}'s restack is already on its way`
+      pr.restack = { ...pr.restack, approved: true, deferred: false }
+      log(t, env, pr.index, 'user', 'restack')
       return null
     }
 
@@ -673,7 +709,11 @@ function report(t: Ticket, e: Extract<EngineEvent, { type: 'report' }>, env: Eng
       return null
 
     case 'restacked': {
-      if (pr.work !== 'restacking' || !pr.restack) return 'no restack was asked for'
+      if (!pr.restack) {
+        // Said again (after a restart, a reminder): what it reports is already recorded.
+        if (pr.headSha === e.git.head && pr.work !== 'restacking') return null
+        return 'no restack was asked for'
+      }
       const why = verified(e)
       if (why) return reject(why)
       const parent = parentOf(t, pr)
@@ -1126,6 +1166,99 @@ function settle(t: Ticket): void {
   else if (t.phase === 'integrating' && t.prs.some((p) => !atLeast(p, 'review-clean'))) t.phase = 'building'
 }
 
+/** How long a ticket may sit with nothing at work, queued or waiting on the user before the watchdog acts. */
+export const STALL_MS = 3 * 60_000
+
+/**
+ * The watchdog. A ticket that is not done, not waiting on the user, and has
+ * nothing at work or about to start for STALL_MS is moved on by tring: it works
+ * out the next step from the state and starts it. Only when it cannot does it
+ * say why, on one card (cardsFor, 'stalled'). Never silence.
+ */
+function watch(t: Ticket, env: EngineEnv, out: Command[], ticking: boolean): void {
+  if (t.phase !== 'building' && t.phase !== 'integrating') { if (t.stall) t.stall = null; return }
+  const moving = working(t) > 0 || Object.keys(t.settling ?? {}).length > 0 || out.some((c) => c.do !== 'note')
+  const userHasIt = cardsFor(t).some((c) => c.kind !== 'feature' && c.kind !== 'stalled')
+  if (moving || userHasIt) { if (t.stall) t.stall = null; return }
+  t.stall ??= { since: env.now }
+  // Once it has said why, any change (a resume, an answer) is looked at again at once.
+  if ((!ticking && !t.stall.reasons) || env.now - t.stall.since < STALL_MS) return
+  const acted = unstick(t, env, out)
+  if (acted.length) {
+    for (const a of acted) log(t, env, null, 'tring', `watchdog: ${a}`)
+    t.stall = null
+    housekeep(t, env)
+    schedule(t, env, out)
+    settle(t)
+    return
+  }
+  const reasons = stallReasons(t, env)
+  if (reasons.join('\n') !== (t.stall.reasons ?? []).join('\n')) log(t, env, null, 'tring', `watchdog: stalled: ${reasons.join(' ')}`)
+  t.stall = { since: t.stall.since, reasons }
+}
+
+/** What the watchdog can do itself to move a quiet ticket on: each thing done, in words. */
+function unstick(t: Ticket, env: EngineEnv, out: Command[]): string[] {
+  const done: string[] = []
+  for (const p of t.prs) {
+    if (p.paused || p.flags.blocked || p.status === 'merged' || p.work !== 'idle' || p.reviewing) continue
+    const key = keyOf(t, p.index)
+    // Coding with no agent at work on it: start its agent on it again.
+    if (p.status === 'coding' && waitingOn(t, p.index) === null && !p.restack) {
+      p.work = 'coding'
+      p.lastActivity = env.now
+      out.push({ do: 'work', pr: p.index, job: { kind: 'code' }, newTile: !p.coder })
+      done.push(`${key} was coding with no agent at work: started its agent on it again`)
+    }
+    // Waiting for a review that is no longer required.
+    if (p.status === 'tests-passing' && !env.settings.requireFreshReview) {
+      p.status = 'review-clean'
+      done.push(`${key} passed its tests and reviews are off: marked it review-clean`)
+    }
+    // A restack nobody will approve (Offer mode, put off with Later): tring does it.
+    if (p.restack && !p.restack.approved) {
+      p.restack = { ...p.restack, approved: true, deferred: false }
+      done.push(`${key} had a restack nobody approved: restacking it`)
+    }
+  }
+  // A base move recorded for a repo with no lane left to rebase.
+  for (const [repo, m] of Object.entries(t.baseMoved)) {
+    if (m.commits > 0 && !unitsIn(t, repo).some((p) => !atLeast(p, 'pushed') && p.worktree)) {
+      t.baseMoved[repo] = { commits: 0, conflict: false }
+      done.push(`${repo}'s base move had no lane left to rebase: cleared it`)
+    }
+  }
+  return done
+}
+
+/** Why a quiet ticket cannot move on by itself, in words the user can act on. */
+function stallReasons(t: Ticket, env: EngineEnv): string[] {
+  const out: string[] = []
+  if (env.quotaHigh) out.push('Claude usage is past 90 %: tring starts no new agent until it drops.')
+  for (const p of t.prs) {
+    const key = keyOf(t, p.index)
+    if (p.paused && !atLeast(p, 'review-clean')) out.push(`${key} is paused at ${p.status}: resume it to carry on.`)
+    else if (p.paused && p.restack) out.push(`${key} is paused with a restack waiting: resume it so it can be rebased.`)
+    const parent = parentOf(t, p)
+    if (p.restack?.approved && parent && (parent.paused || parent.flags.blocked)) {
+      out.push(`${key} waits to be restacked onto ${keyOf(t, parent.index)}, which is ${parent.paused ? 'paused' : 'blocked'}.`)
+    }
+    const peer = waitingOn(t, p.index)
+    if (peer !== null) out.push(`${key} waits on ${keyOf(t, peer)} to answer its request.`)
+  }
+  for (const repo of t.repos) {
+    const units = unitsIn(t, repo.id)
+    if (!units.length || !t.integrationCheck || integrationPassing(t, repo.id)) continue
+    if (units.some((p) => !atLeast(p, 'review-clean'))) continue
+    if ((t.baseMoved[repo.id]?.commits ?? 0) > 0) out.push(`${repo.id}'s lanes wait to be rebased onto its moved base before they are tested together.`)
+  }
+  if (!out.length) {
+    out.push('tring found nothing it can start, and no reason it knows of. Its PRs: ' +
+      t.prs.map((p) => `${keyOf(t, p.index)} ${p.status}${p.paused ? ' (paused)' : ''}`).join(', ') + '.')
+  }
+  return out
+}
+
 /** How many of this ticket's agents are working now. */
 export function working(t: Ticket): number {
   return t.prs.filter((p) => p.work !== 'idle').length + t.prs.filter((p) => p.reviewing).length +
@@ -1217,7 +1350,8 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
   if (t.integrationCheck) {
     for (const repo of t.repos) {
       const units = unitsIn(t, repo.id)
-      if (!units.length || units.some((p) => !ready(p) || !atLeast(p, 'review-clean') || p.reviewing || p.work !== 'idle' || p.restack)) continue
+      // A paused unit that is review-clean is done: it needs no agent to be tested with the rest.
+      if (!units.length || units.some((p) => !!p.flags.blocked || !atLeast(p, 'review-clean') || p.reviewing || p.work !== 'idle' || p.restack)) continue
       // Its base moved and its lanes are still to be rebased onto it: test once they are.
       if ((t.baseMoved[repo.id]?.commits ?? 0) > 0) continue
       const tips = tipsOf(t, repo.id)
@@ -1300,7 +1434,7 @@ export interface CardAction {
 
 export interface CardSpec {
   id: string
-  kind: 'plan' | 'finding' | 'review' | 'restack' | 'blocked' | 'push' | 'amendment' | 'feature' | 'integration' | 'ask' | 'built'
+  kind: 'plan' | 'finding' | 'review' | 'restack' | 'blocked' | 'push' | 'amendment' | 'feature' | 'integration' | 'ask' | 'built' | 'stalled'
   prIndex?: number
   /** An ask card's planning question (InterviewQuestion.n). */
   question?: number
@@ -1342,8 +1476,19 @@ export function cardsFor(t: Ticket): CardSpec[] {
   if (built(t)) {
     cards.push({
       id: `${t.id}:built:${t.prs.map((p) => `${p.index}.${(p.headSha ?? '').slice(0, 7)}`).join('-')}`, kind: 'built',
-      title: `${t.localKey} is built: look it over`, body: builtBody(t),
+      title: `${t.localKey} is ready to push: look it over`, body: builtBody(t),
       actions: [{ id: 'change', label: 'Change…', needsText: true, primary: true }, ...pushActions(t)],
+    })
+  }
+
+  if (t.stall?.reasons?.length) {
+    const paused = t.prs.filter((p) => p.paused)
+    cards.push({
+      id: `${t.id}:stalled:${t.stall.since}`, kind: 'stalled',
+      title: `${t.localKey} is stalled: tring cannot move it on by itself`,
+      body: ['Nothing is at work and nothing is waiting on you, and tring found no next step it can take:', '',
+        ...t.stall.reasons.map((r) => `- ${r}`)].join('\n'),
+      actions: paused.map((p, n): CardAction => ({ id: `resume:${p.index}`, label: `Resume ${keyOf(t, p.index)}`, ...(n === 0 ? { primary: true } : {}) })),
     })
   }
 
@@ -1522,7 +1667,8 @@ function featureCard(t: Ticket): CardSpec {
   const body = [
     `${t.phase} · ${Math.round(progress(t) * 100)} %`,
     ...(asking ? [`The planner's question ${asking.n} is waiting for you.`] : []),
-    ...(built(t) ? ['Built: look it over, and say what to change.'] : []),
+    ...(built(t) ? ['Ready to push: every lane is reviewed and tested together. Look it over, and say what to change.'] : []),
+    ...(t.stall?.reasons?.length ? ['Stalled: its card says why.'] : []),
     ...Object.entries(c).map(([k, v]) => `${v === true ? '✅' : v === false ? '⬜' : '❔'} ${k}`),
     ...t.prs.map((p) => `- ${t.localKey}-${p.index} ${plannedOf(t, p)?.title ?? ''}: ${p.status}${p.flags.needsRestack ? ' ⟳' : ''}` +
       `${p.flags.blocked ? ' ⚠' : ''}${p.paused ? ' ⏸' : ''}`),
@@ -1734,7 +1880,7 @@ function askChange(t: Ticket, p: StackPr, text: string, env: EngineEnv): void {
  * the machine: every PR reviewed and quiet, every repo passing together
  * where the check runs, nothing changing, and something still to push.
  */
-function built(t: Ticket): boolean {
+export function built(t: Ticket): boolean {
   if (t.phase !== 'integrating' || !t.prs.length) return false
   if (t.prs.some((p) => p.work !== 'idle' || p.reviewing || p.restack || p.changes?.length || p.flags.blocked)) return false
   if (t.integrationCheck && t.repos.some((r) => unitsIn(t, r.id).length && !integrationPassing(t, r.id))) return false

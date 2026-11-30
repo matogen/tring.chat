@@ -10,7 +10,7 @@ import { secretEquals } from '../security.ts'
 import { TAB_NAME_MAX, ToolError, type ToolDef, type WorkflowTools } from '../orchestrator-tools.ts'
 import { cleanPrompt, typePrompt } from '../type-prompt.ts'
 import { coderBrief, integratorBrief, jobText, noteText, plannerBrief, reminderText, repoTests, reviewerBrief } from './briefs.ts'
-import { cancelWarning, cardsFor, checklist, leased, NOT_RUNNING, openQuestion, prOf, pushBase, step, waitingOn, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
+import { built, cancelWarning, cardsFor, checklist, leased, NOT_RUNNING, openQuestion, prOf, pushBase, step, waitingOn, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
 import { HeadWatcher, type StackGit } from './git.ts'
 import { matches } from './plan.ts'
 import { toolsFor, type Role } from './stack-tools.ts'
@@ -785,7 +785,8 @@ export class WorkflowRunner implements WorkflowTools {
     const active = this.d.store.list().filter((t) => t.phase === 'building' || t.phase === 'integrating')
     if (this.now - this.lastTick >= 30_000) {
       this.lastTick = this.now
-      for (const t of active) await this.run(t.id, { type: 'tick' })
+      for (const t of active) await this.onTop(t)
+      for (const t of this.d.store.list().filter((x) => x.phase === 'building' || x.phase === 'integrating')) await this.run(t.id, { type: 'tick' })
     } else {
       // A repo whose lanes have held still long enough starts its check now, not at the next tick.
       const settle = this.d.integrationSettleMs ?? INTEGRATION_SETTLE_MS
@@ -931,6 +932,7 @@ export class WorkflowRunner implements WorkflowTools {
       done: t.prs.filter((p) => ['review-clean', 'pushed', 'merged'].includes(p.status)).length,
       total: t.prs.length,
       strategy: t.strategy,
+      ready: built(t),
       repos: t.repos.map((repo) => ({
         id: repo.id,
         baseBranch: repo.baseBranch,
@@ -960,24 +962,67 @@ export class WorkflowRunner implements WorkflowTools {
     }))
   }
 
+  /**
+   * Fetches each repo's base and asks, lane by lane, how far its root branch is
+   * behind origin/<base>: never the local base branch, and never what tring once
+   * recorded the lane was built on (an agent may have rebased it since). Only a
+   * change from what the engine was last told is sent.
+   */
   private async fetchBases(t: Ticket): Promise<void> {
     for (const repo of t.repos) {
-      const roots = t.prs.filter((p) => t.plan?.prs.find((x) => x.index === p.index && x.repo === repo.id && x.below === null) && p.baseSha)
+      const roots = t.prs.filter((p) => t.plan?.prs.find((x) => x.index === p.index && x.repo === repo.id && x.below === null) &&
+        p.worktree && p.status !== 'merged')
       if (!roots.length) continue
       // A final PR's feature branch moves as units merge into it: keep origin's copy current.
       const combined = t.combined[repo.id]
-      if (combined?.onOrigin === true) await this.d.git.fetchBase(repo.root, combined.branch, roots[0]!.baseSha!)
-      const r = await this.d.git.fetchBase(repo.root, repo.baseBranch, roots[0]!.baseSha!)
-      if (r.error || r.commits === 0) continue
-      // Unchanged since the last fetch said so: the engine knows already.
+      if (combined?.onOrigin === true) await this.d.git.fetchBase(repo.root, combined.branch, roots[0]!.baseSha ?? `origin/${combined.branch}`)
+      const r = await this.d.git.fetchBase(repo.root, repo.baseBranch, `origin/${repo.baseBranch}`)
+      if (r.error) continue
+      const behind: number[] = []
+      let commits = 0
+      for (const p of roots) {
+        const n = await this.d.git.behind(repo.root, p.branch, repo.baseBranch)
+        if (!n) continue
+        behind.push(p.index)
+        commits = Math.max(commits, n)
+      }
+      const was = t.baseMoved[repo.id]?.commits ?? 0
       const seen = `${t.id}:${repo.id}`
-      if (r.head && this.baseHeads.get(seen) === r.head) continue
+      // Nothing behind: say so once, if the engine still thinks the base moved.
+      if (!commits) {
+        if (was > 0) await this.run(t.id, { type: 'baseMoved', repo: repo.id, commits: 0, conflict: false })
+        if (r.head) this.baseHeads.set(seen, r.head)
+        continue
+      }
+      // Unchanged since the last fetch said so: the engine knows already.
+      if (r.head && this.baseHeads.get(seen) === r.head && was > 0) continue
+      if (r.head && this.baseHeads.get(seen) === r.head && !behind.some((i) => !['pushed', 'merged'].includes(prOf(t, i)!.status))) continue
       if (r.head) this.baseHeads.set(seen, r.head)
       const tops = t.prs.filter((p) => t.plan?.prs.find((x) => x.index === p.index && x.repo === repo.id) &&
         !t.plan.prs.some((x) => x.below === p.index))
-      const units: number[] = []
-      for (const top of tops) if (await this.d.git.conflicts(repo.root, top.branch, `origin/${repo.baseBranch}`)) units.push(top.index)
-      await this.run(t.id, { type: 'baseMoved', repo: repo.id, commits: r.commits, conflict: units.length > 0, units, ...(r.head ? { head: r.head } : {}) })
+      const clashing: number[] = []
+      for (const top of tops) if (await this.d.git.conflicts(repo.root, top.branch, `origin/${repo.baseBranch}`)) clashing.push(top.index)
+      // Independent units sit on the base alone: only those that would conflict need rebasing.
+      const units = t.strategy === 'independent' && clashing.length ? behind.filter((i) => clashing.includes(i)) : behind
+      await this.run(t.id, { type: 'baseMoved', repo: repo.id, commits, conflict: clashing.length > 0, units, ...(r.head ? { head: r.head } : {}) })
+    }
+  }
+
+  /**
+   * A PR with a restack pending whose branch already has what it would be
+   * rebased onto: the flag goes, rather than wait on a rebase that would do
+   * nothing (or on nobody at all).
+   */
+  private async onTop(t: Ticket): Promise<void> {
+    for (const p of t.prs) {
+      if (!p.restack || p.work === 'restacking' || p.status === 'merged' || !p.worktree) continue
+      const repo = this.repoOf(t, p)
+      if (!repo) continue
+      const below = t.plan?.prs.find((x) => x.index === p.index)?.below
+      const lower = below != null ? prOf(t, below) : undefined
+      const onto = lower && lower.status !== 'merged' ? lower.branch : `origin/${repo.baseBranch}`
+      const sha = await this.d.git.resolve(repo.root, onto)
+      if (sha && await this.d.git.contains(repo.root, `refs/heads/${p.branch}`, sha)) await this.run(t.id, { type: 'onTop', pr: p.index, base: sha })
     }
   }
 
@@ -1374,7 +1419,8 @@ export class WorkflowRunner implements WorkflowTools {
       ...t.interview.map((q) => `Planning question ${q.n}: ${q.question} — ${q.answer ?? `waiting for the user (${q.choices.map((c) => `${c.key}. ${c.label}`).join('; ')}; recommended ${q.recommended})`}`),
       ...(t.plan ? [`Plan v${t.plan.version}: ${t.plan.summary}`] : []),
       ...t.decisions.map((d) => `Decided while building, ${localKeyOf(t, d.pr)}: ${d.decision} (${d.why})`),
-      ...(cardsFor(t).some((c) => c.kind === 'built') ? ['Built: waiting for the user to look it over (ticket_action change, or tell with pr).'] : []),
+      ...(cardsFor(t).some((c) => c.kind === 'built') ? ['Ready to push: every lane is reviewed and tested together; waiting for the user to look it over (ticket_action change, or tell with pr) or push.'] : []),
+      ...(t.stall?.reasons?.length ? ['Stalled (the watchdog found no next step):', ...t.stall.reasons.map((r) => `- ${r}`)] : []),
       ...t.prs.map((p) => {
         const findings = (p.review?.findings ?? []).map((f) =>
           `    ${f.id} [${f.severity}${f.holds ? ', holds' : ''}] ${f.summary} — ${typeof f.resolution === 'string' ? f.resolution : JSON.stringify(f.resolution)}`)
@@ -1415,6 +1461,12 @@ export class WorkflowRunner implements WorkflowTools {
       const notice = await this.run(t.id, { type: 'lease', pr, path: file, why: text || 'the user, through the orchestrator' })
       if (notice) throw new ToolError(notice)
       return `${localKeyOf(t, pr)} may edit ${file} now, alongside its owner; it has been told.`
+    }
+    // A restack waiting without a card (put off with Later): restack it now all the same.
+    if (action === 'restack' && pr !== undefined && !cardsFor(t).some((c) => c.kind === 'restack' && c.prIndex === pr)) {
+      const notice = await this.run(t.id, { type: 'restackNow', pr })
+      if (notice) throw new ToolError(notice)
+      return `Restacking ${localKeyOf(t, pr)} now.`
     }
     // Retry on a check still marked running: its agent is gone or stuck, so it runs again from the start.
     if (action === 'retry' && typeof args['repo'] === 'string' && t.integration[args['repo']]?.status === 'running') {

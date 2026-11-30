@@ -210,6 +210,8 @@ export interface TicketView {
   total: number
   /** How its units land; null until the plan is approved (or picked on the plan card). */
   strategy: Strategy | null
+  /** Ready to push: every lane reviewed and tested together, waiting only to go up. */
+  ready?: boolean
   /** One row per repo, its PRs bottom up. */
   repos: Array<{
     id: string
@@ -475,6 +477,12 @@ export interface Ticket {
    * tested once, at the end.
    */
   settling?: Record<string, { tips: Record<number, string>; since: number }>
+  /**
+   * The watchdog (engine watch): since when nothing has been at work, queued or
+   * waiting on the user; once it found no next step it can take, why, for the
+   * one card that says so.
+   */
+  stall?: { since: number; reasons?: string[] } | null
 }
 
 export const BRANCH_KINDS = ['feature', 'bugfix', 'hotfix'] as const

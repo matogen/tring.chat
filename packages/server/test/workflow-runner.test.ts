@@ -73,6 +73,8 @@ function fakeGit(over: Partial<Record<keyof StackGit, unknown>> = {}): StackGit 
     integrate: async () => ({ sha: 'm1', base: 'b0', worktree: path.resolve('/wt/integration') }),
     treeOf: async (_dir: string, sha: string) => `tree-${sha}`,
     resolve: async (_dir: string, ref: string) => `sha-of-${ref}`,
+    behind: async () => 0,
+    contains: async () => false,
     removeWorktree: async () => null,
     deleteBranch: async () => null,
     ...over,
@@ -747,12 +749,50 @@ describe('WorkflowRunner: the integration check', () => {
     const r = await clean(fakeGit({
       fetchBase: async () => { fetched++; return { commits: 2, error: null, head: 'origin-b5' } },
       conflicts: async () => { looked++; return false },
+      behind: async () => 2,
     }))
     await r.store.update(r.ticket().id, (t) => { t.prs[0]!.baseSha = 'base0' })
     for (let n = 0; n < 3; n++) { r.advance(10 * 60_000 + 1); await r.runner.pump() }
     expect(fetched).toBe(3)
     // Only the first fetch went on to look for conflicts and tell the engine.
     expect(looked).toBe(1)
+  })
+
+  it('measures a base move from each lane\'s branch against origin/<base>, and clears one that turns out to be none', async () => {
+    const asked: Array<[string, string]> = []
+    let behind = 45
+    const r = await clean(fakeGit({
+      fetchBase: async () => ({ commits: 0, error: null, head: 'origin-b1' }),
+      behind: async (_repo: string, branch: string, base: string) => { asked.push([branch, base]); return behind },
+    }))
+    await r.as('CHV-9 api integration')('report_integration', { sha: 'm1', passed: true, evidence: 'ok' })
+    r.advance(10 * 60_000 + 1); await r.runner.pump()
+    expect(asked[0]).toEqual([r.ticket().prs[0]!.branch, 'develop'])
+    expect(r.ticket().log.map((l) => l.text)).toContainEqual("api's base moved (45 new): restacking CHV-9-1 onto it")
+    // Its rebase was a no-op after all, and the base is where the branch is: nothing is pending.
+    behind = 0
+    await r.store.update(r.ticket().id, (t) => { t.prs[0]!.restack = null; t.prs[0]!.work = 'idle'; t.baseMoved['api'] = { commits: 45, conflict: false } })
+    r.advance(10 * 60_000 + 1); await r.runner.pump()
+    expect(r.ticket().baseMoved['api']).toEqual({ commits: 0, conflict: false })
+  })
+
+  it('drops a pending restack where the branch already sits on what it would be rebased onto', async () => {
+    const r = await clean(fakeGit({ contains: async () => true }))
+    await r.store.update(r.ticket().id, (t) => { t.prs[0]!.restack = { from: 'old', approved: false, deferred: true } })
+    r.advance(31_000); await r.runner.pump()
+    expect(r.ticket().prs[0]!.restack).toBeNull()
+    expect(r.ticket().log.at(-1)!.text).toBe('already on sha-of-o: nothing to restack')
+  })
+
+  it('restacks on the orchestrator\'s word even when the restack was put off and has no card', async () => {
+    const r = await approved()
+    await r.store.update(r.ticket().id, (t) => {
+      t.prs[1]!.restack = { from: 'old', approved: false, deferred: true }
+      t.prs[1]!.work = 'idle'
+      t.prs[0]!.work = 'idle'
+    })
+    expect(await r.runner.ticketAction({ ticket: 'CHV-9', action: 'restack', pr: 2 })).toBe('Restacking CHV-9-2 now.')
+    expect(r.ticket().prs[1]!.work).toBe('restacking')
   })
 
   it('reports a conflict without opening a tile, and a merge it could not make as a failure', async () => {
