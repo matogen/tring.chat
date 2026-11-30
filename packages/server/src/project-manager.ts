@@ -184,6 +184,16 @@ export class ProjectManager {
     return this.ensure(projectId)?.list() ?? []
   }
 
+  /**
+   * The tiles a restored project will reopen, while it has not been opened:
+   * list() truthfully reports none, but the orchestrator still has to see
+   * them, or every tile's work looks gone after a restart.
+   */
+  asleep(id: string): PersistedSession[] {
+    const e = this.entries.get(id)
+    return e && !e.manager ? e.pending.map((p) => ({ ...p })) : []
+  }
+
   managerFor(id: string): SessionManager | null {
     return this.entries.get(id)?.manager ?? null
   }

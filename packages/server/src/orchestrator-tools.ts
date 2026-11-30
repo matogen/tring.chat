@@ -27,6 +27,12 @@ import { defaultTranscriptDir } from './usage.ts'
 
 /** The slice of a Session the tools use, so tests can pass a stub. */
 export interface ToolSession {
+  /**
+   * Set on a tile of a project restored from disk but not opened since
+   * (ProjectManager's lazy respawn): it is listed and searched, and addressing
+   * it opens its project's tiles first. Not a live tile until then.
+   */
+  asleep?: true
   id: string
   projectId: string
   slot: number
@@ -55,6 +61,10 @@ export interface ToolDeps {
     findSession(id: string): ToolSession | undefined
     findProject(ref: string): ProjectInfo | undefined
     create(projectId: string | undefined, spec: { cwd?: string; command?: string | null; name?: string | null }): ToolSession | null
+    /** A project's tiles that are restored but not yet spawned; none once it has opened. */
+    asleep?(projectId: string): AsleepTile[]
+    /** Spawns a restored project's tiles without switching the view (ProjectManager.ensure). */
+    ensure?(projectId: string): unknown
   }
   inbox: { list(): InboxItem[] }
   git?: GitOps
@@ -72,6 +82,29 @@ export interface ToolDeps {
   /** The multi-PR workflow (workflow/runner.ts); its tools are listed only while it is switched on. */
   workflow?: WorkflowTools | null
 }
+
+/** A tile saved before a restart, in a project that has not been opened since. */
+export interface AsleepTile {
+  slot: number
+  name: string | null
+  cwd: string
+  command: string | null
+  claude?: { id: string; cwd: string } | null
+}
+
+/** An asleep tile, readable like a live one; it has no screen and takes no input. */
+function sleeper(projectId: string, a: AsleepTile): ToolSession {
+  return {
+    asleep: true, id: `asleep:${projectId}:${a.slot}`, projectId, slot: a.slot, name: a.name, title: null, cwd: a.cwd,
+    agentCwd: a.claude?.cwd ?? null, transcript: null, command: a.command, claude: a.claude ?? null,
+    lastMessage: null, stoppedAt: 0, promptedAt: 0, tracker: { status: 'idle' }, recentText: () => '',
+    write: () => { throw new ToolError('that tile has not started yet') }, prompted: () => {},
+  }
+}
+
+/** A tile's status as the agent reads it. */
+const statusOf = (s: ToolSession): string => (s.asleep ? ASLEEP : s.tracker.status)
+const ASLEEP = 'asleep (its tab has not been opened since tring restarted; addressing it starts it)'
 
 /** What the orchestrator's ticket tools call. */
 export interface WorkflowTools {
@@ -360,6 +393,12 @@ export class OrchestratorTools {
     if (!r) throw new ToolError('session is required')
     const byId = this.d.pm.findSession(r)
     if (byId) return byId
+    const sleeping = /^asleep:(.+):(d+)$/.exec(r)
+    if (sleeping) {
+      const p = this.d.pm.list().find((x) => x.id === sleeping[1])
+      if (!p) throw new ToolError(`no project ${sleeping[1]}; see list_sessions`)
+      return this.liveAt(p, Number(sleeping[2]))
+    }
     const at = r.lastIndexOf('/')
     const projectRef = at >= 0 ? r.slice(0, at) : null
     const slot = Number(at >= 0 ? r.slice(at + 1) : r)
@@ -368,6 +407,19 @@ export class OrchestratorTools {
       : this.d.pm.list().find((p) => p.id === this.d.pm.activeProjectId)
     if (!project) throw new ToolError(`no project ${projectRef ?? '(none is being viewed)'}; see list_sessions`)
     if (!Number.isInteger(slot)) throw new ToolError(`cannot read "${r}" as a session; use an id or "<project>/<slot>"`)
+    return this.liveAt(project, slot)
+  }
+
+  /**
+   * The live tile in a slot. A project restored at startup has none until it
+   * is opened, so addressing one of its tiles opens it first, as viewing the
+   * tab would, without moving the user's view.
+   */
+  private liveAt(project: ProjectInfo, slot: number): ToolSession {
+    if (!project.sessions.some((s) => s.slot === slot) && this.sleepers(project.id).some((s) => s.slot === slot)) {
+      this.d.pm.ensure?.(project.id)
+      project = this.d.pm.list().find((p) => p.id === project.id) ?? project
+    }
     const info = project.sessions.find((s) => s.slot === slot)
     const s = info && this.d.pm.findSession(info.id)
     if (!s) throw new ToolError(`slot ${slot} in ${project.name} is empty`)
@@ -418,9 +470,15 @@ export class OrchestratorTools {
   }
 
   private allSessions(): ToolSession[] {
-    return this.d.pm.list().flatMap((p) => p.sessions)
+    const live = this.d.pm.list().flatMap((p) => p.sessions)
       .map((i) => this.d.pm.findSession(i.id))
       .filter((s): s is ToolSession => !!s)
+    return [...live, ...this.d.pm.list().flatMap((p) => this.sleepers(p.id))]
+  }
+
+  /** A project's asleep tiles (ToolSession.asleep). */
+  private sleepers(projectId: string): ToolSession[] {
+    return (this.d.pm.asleep?.(projectId) ?? []).map((a) => sleeper(projectId, a))
   }
 
   /** Every tile with its repository and worktree, in one pass of git calls. */
@@ -457,7 +515,11 @@ export class OrchestratorTools {
       id: p.id,
       root: p.root,
       viewing: p.id === this.d.pm.activeProjectId,
-      sessions: p.sessions.map((info) => {
+      // Live tiles, and those of a project not opened since the restart (asleep).
+      sessions: [
+        ...p.sessions.map((i) => ({ id: i.id, slot: i.slot, name: i.name ?? i.title ?? null, status: i.status as string, cwd: i.cwd })),
+        ...this.sleepers(p.id).map((z) => ({ id: z.id, slot: z.slot, name: z.name, status: ASLEEP, cwd: z.cwd })),
+      ].sort((a, b) => a.slot - b.slot).map((info) => {
         const pl = byId.get(info.id)
         const s = pl?.s
         const waiting = s ? this.waiting(s) : []
@@ -467,7 +529,7 @@ export class OrchestratorTools {
           ref: `${this.projectRef(p)}/${info.slot}`,
           id: info.id,
           slot: info.slot,
-          name: info.name ?? info.title ?? null,
+          name: info.name,
           status: info.status,
           cwd: info.cwd,
           ...(agentDir ? { agentCwd: agentDir } : {}),
@@ -520,7 +582,7 @@ export class OrchestratorTools {
             path: w.path,
             branch: w.branch ?? (w.detached ? '(detached)' : null),
             main,
-            tiles: tiles.map((t) => `${t.ref} ${t.s.tracker.status}${t.s.claude ? ' claude' : ''}`),
+            tiles: tiles.map((t) => `${t.ref} ${t.s.asleep ? 'asleep' : t.s.tracker.status}${t.s.claude ? ' claude' : ''}`),
             ...(w.locked ? { locked: true } : {}),
             ...(w.prunable ? { prunable: true } : {}),
           }
@@ -677,7 +739,7 @@ export class OrchestratorTools {
 
     const top = ranked.slice(0, 5)
     const lines = top.map((r) =>
-      `- ${this.label(r.p.s)} — ${r.p.s.tracker.status}${r.p.place?.branch ? `, on ${r.p.place.branch}` : ''}` +
+      `- ${this.label(r.p.s)} — ${statusOf(r.p.s)}${r.p.place?.branch ? `, on ${r.p.place.branch}` : ''}` +
       ` (score ${r.score.toFixed(1)}; matched ${r.why.join(', ')})\n  "${r.snippet}"`)
     const sure = top.filter((r) => r.confident)
     if (!sure.length) {
