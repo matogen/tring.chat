@@ -692,10 +692,16 @@ describe('stack engine: lanes, pushes and merges', () => {
     expect(kinds(r.click('integration', 'retry').commands)).toContain('integrate')
   })
 
-  it('tests again when the base moves, and after any head moves', () => {
+  it('restacks onto a base that moved by itself, and tests again after any head moves', () => {
     const r = allClean()
     r.integrate('api')
-    expect(kinds(r.send({ type: 'baseMoved', repo: 'api', commits: 2, conflict: false }).commands)).toContain('integrate')
+    expect(jobs(r.send({ type: 'baseMoved', repo: 'api', commits: 2, conflict: false }).commands)).toEqual([{ pr: 1, job: 'restack' }])
+    expect(r.t.log.at(-1)!.text).toBe("api's base moved (2 new): restacking CHV-1-1 and the lane on it onto it")
+    r.send({ type: 'report', pr: 1, kind: 'restacked', sha: 'a2', evidence: 'ok', git: { head: 'a2', clean: true, diffChanged: false } })
+    expect(r.t.baseMoved['api']).toEqual({ commits: 0, conflict: false })
+    // The lane on it follows, and then the check runs again on the new tips.
+    const up = r.send({ type: 'report', pr: 2, kind: 'restacked', sha: 'b2', evidence: 'ok', git: { head: 'b2', clean: true, diffChanged: false } })
+    expect(kinds(up.commands)).toContain('integrate')
     r.integrate('api')
     r.send({ type: 'headMoved', pr: 2, sha: 'b9' })
     expect(r.card('built')).toBeUndefined()
@@ -740,14 +746,50 @@ describe('stack engine: lanes, pushes and merges', () => {
     expect(next.commands).toContainEqual({ do: 'work', pr: 2, newTile: true, job: { kind: 'push', base: 'feature/CHV-1-1-orders-table' } })
   })
 
-  it('will not push a lane that would conflict with its moved base, and offers to update it', () => {
+  it('will not push a lane that would conflict with its moved base, and updates it by itself', () => {
     const r = allClean()
     r.integrate('api')
     r.integrate('web')
-    r.send({ type: 'baseMoved', repo: 'api', commits: 3, conflict: true })
+    const res = r.send({ type: 'baseMoved', repo: 'api', commits: 3, conflict: true })
     expect(r.card('built')).toBeUndefined()
-    const res = r.click('feature', 'update:api')
     expect(res.commands).toContainEqual(expect.objectContaining({ do: 'work', pr: 1, job: expect.objectContaining({ kind: 'restack', onto: 'origin/develop' }) }))
+    // Nothing for the user to press: an override at most, in the Manual menu.
+    expect(r.card('feature')!.actions.filter((a) => !a.manual).map((a) => a.id)).toEqual(['cancel'])
+  })
+
+  it('waits for a safe point to update a lane, and leaves a pushed lane alone', () => {
+    const r = allClean()
+    r.integrate('api')
+    r.integrate('web')
+    r.click('built', 'push-stack:3')
+    r.send({ type: 'report', pr: 3, kind: 'pushed', url: 'u3' })
+    // PR 2 is at work: api's lane waits; web's PR is pushed, so it is not rebased.
+    r.pr(2).work = 'coding'
+    expect(jobs(r.send({ type: 'baseMoved', repo: 'api', commits: 2, conflict: false }).commands)).toEqual([])
+    expect(r.pr(1).restack).toBeNull()
+    expect(jobs(r.send({ type: 'baseMoved', repo: 'web', commits: 4, conflict: false }).commands)).toEqual([])
+    expect(r.pr(3).restack).toBeNull()
+    expect(r.t.baseMoved['web']).toEqual({ commits: 0, conflict: false })
+    expect(r.t.log.map((l) => l.text)).toContain("web's base moved: left CHV-1-3 as pushed; rebasing would need a force-push")
+    // Free again: the next step updates it.
+    r.pr(2).work = 'idle'
+    expect(jobs(r.send({ type: 'tick' }).commands)).toEqual([{ pr: 1, job: 'restack' }])
+  })
+
+  it('resumes a paused PR that is handed work, and leaves one with nothing to do parked', () => {
+    const r = allClean()
+    r.send({ type: 'blocked', pr: 1, reason: 'x' })
+    r.click('blocked', 'pause', { pr: 1 })
+    r.send({ type: 'tick' })
+    expect(r.pr(1).paused).toBe(true)
+    expect(r.card('feature')!.actions.find((a) => a.id === 'resume:1')).toMatchObject({ manual: true })
+    r.send({ type: 'baseMoved', repo: 'api', commits: 2, conflict: false })
+    // A paused root holds its lane's update: still parked.
+    expect(r.pr(1).paused).toBe(true)
+    r.t.prs[0]!.restack = { from: 'x', approved: true, deferred: false }
+    expect(jobs(r.send({ type: 'tick' }).commands)).toContainEqual({ pr: 1, job: 'restack' })
+    expect(r.pr(1).paused).toBe(false)
+    expect(r.t.log.map((l) => l.text)).toContain('resumed: it has a restack')
   })
 
   it('after a merge restacks the PR above onto the base and retargets its PR; all merged is done', () => {
@@ -886,7 +928,7 @@ describe('stack engine: independent PRs', () => {
     r.approve(undefined, 'independent')
     r.send({ type: 'baseMoved', repo: 'api', commits: 2, conflict: false })
     const update = () => r.card('feature')!.actions.find((a) => a.id === 'update:api')
-    expect(update()).toBeDefined()
+    expect(update()).toMatchObject({ manual: true })
     // Both coders are still coding: the restacks wait for them.
     expect(jobs(r.click('feature', 'update:api').commands)).toEqual([])
     // The next base fetch still counts the commits, since nothing is rebased yet.

@@ -108,6 +108,8 @@ export interface WorkflowButton {
    * away), and a digit meant for somewhere else must not answer for you.
    */
   keyed: boolean
+  /** An override of what tring does by itself: in the card's Manual menu, never on a digit key. */
+  manual: boolean
   min?: number
   max?: number
   value?: number
@@ -164,11 +166,12 @@ export function workflowCard(item: InboxItem): WorkflowCardView {
       option: pick.option ?? null,
     } : null,
     buttons: (item.actions ?? []).map((a): WorkflowButton => a.needsValue
-      ? { id: a.id, label: a.label, primary: !!a.primary, input: 'value', keyed: false, min: a.needsValue.min, max: a.needsValue.max, value: a.needsValue.value }
+      ? { id: a.id, label: a.label, primary: !!a.primary, input: 'value', keyed: false, manual: !!a.manual, min: a.needsValue.min, max: a.needsValue.max, value: a.needsValue.value }
       : {
           id: a.id, label: a.label, primary: !!a.primary, input: a.needsText ? 'text' : 'none',
           // By its verb: push-stack:3 and push-single:api are pushes too.
-          keyed: !a.needsText && a !== pick && !UNKEYED.has(a.id.split(':')[0]!),
+          keyed: !a.needsText && !a.manual && a !== pick && !UNKEYED.has(a.id.split(':')[0]!),
+          manual: !!a.manual,
         }),
   }
 }

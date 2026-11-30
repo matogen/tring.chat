@@ -170,6 +170,26 @@ describe('HeadWatcher', { timeout: 30_000 }, () => {
   })
 })
 
+describe('StackGit: following a pushed PR', { timeout: 30_000 }, () => {
+  it('sees a branch squashed into the base as landed, though git would not call it merged', async () => {
+    const wt = await sg.createWorktree(repo, { branch: 'feat/squashed', from: 'origin/develop' })
+    commit(wt.path, 'sq1.ts', 'one\n')
+    commit(wt.path, 'sq2.ts', 'two\n')
+    git(repo, 'fetch', '-q', 'origin')
+    expect(await sg.landed(repo, 'feat/squashed', 'develop')).toBe(false)
+    // Bitbucket's squash merge: one new commit on develop with the branch's changes.
+    git(other, 'pull', '-q', '--ff-only', 'origin', 'develop')
+    writeFileSync(path.join(other, 'sq1.ts'), 'one\n')
+    writeFileSync(path.join(other, 'sq2.ts'), 'two\n')
+    git(other, 'add', '-A')
+    git(other, 'commit', '-qm', 'Squashed feat/squashed')
+    git(other, 'push', '-q', 'origin', 'HEAD:develop')
+    git(repo, 'fetch', '-q', 'origin')
+    expect(await sg.isMerged(repo, 'feat/squashed', 'develop')).toBe(false)
+    expect(await sg.landed(repo, 'feat/squashed', 'develop')).toBe(true)
+  })
+})
+
 describe('StackGit: cleaning up', { timeout: 30_000 }, () => {
   it('knows a branch merged into the base, and removes worktrees and branches only the safe way', async () => {
     const wt = await sg.createWorktree(repo, { branch: 'feat/done', from: 'origin/develop' })

@@ -106,14 +106,17 @@ describe('workflow cards', () => {
         { id: 'approve', label: 'Approve', primary: true },
         { id: 'revise', label: 'Change…', needsText: true },
         { id: 'agents', label: 'Agents', needsValue: { min: 4, max: 16, value: 6 } },
+        { id: 'resume:3', label: 'Resume CHV-9-3', manual: true },
       ],
     }))
     expect(v).toEqual({
       pinned: false, heading: 'Plan for CHV-9: 3 PR(s)', body: '**CHV-9-1** table', picker: null,
       buttons: [
-        { id: 'approve', label: 'Approve', primary: true, input: 'none', keyed: false },
-        { id: 'revise', label: 'Change…', primary: false, input: 'text', keyed: false },
-        { id: 'agents', label: 'Agents', primary: false, input: 'value', keyed: false, min: 4, max: 16, value: 6 },
+        { id: 'approve', label: 'Approve', primary: true, input: 'none', keyed: false, manual: false },
+        { id: 'revise', label: 'Change…', primary: false, input: 'text', keyed: false, manual: false },
+        { id: 'agents', label: 'Agents', primary: false, input: 'value', keyed: false, manual: false, min: 4, max: 16, value: 6 },
+        // An override of what tring does by itself: in the Manual menu, never on a digit key.
+        { id: 'resume:3', label: 'Resume CHV-9-3', primary: false, input: 'none', keyed: false, manual: true },
       ],
     })
     expect(workflowCard(item({ kind: 'feature', title: 'CHV-9 Orders' })).pinned).toBe(true)

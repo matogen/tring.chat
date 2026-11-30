@@ -960,6 +960,10 @@ pre.card-body {
 }
 .card-tool { margin-top: 4px; font: 11px var(--mono); color: var(--dim); }
 .card-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.card-manual { flex-basis: 100%; }
+.card-manual > summary { cursor: pointer; color: var(--dim); font-size: 12px; width: max-content; }
+.card-manual[open] { display: flex; flex-wrap: wrap; gap: 8px; }
+.card-manual[open] > summary { flex-basis: 100%; }
 .card-reason, .card-other, .card-reply {
   width: 100%;
   box-sizing: border-box;

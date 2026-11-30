@@ -228,6 +228,53 @@ function selfHelp(t: Ticket, pr: StackPr, env: EngineEnv, out: Command[]): void 
   log(t, env, pr.index, 'tring', pr.flags.blocked)
 }
 
+/**
+ * What tring does by itself rather than put on the ticket's card: restack the
+ * lanes onto a base that moved, and resume a paused PR that has been given work.
+ */
+function housekeep(t: Ticket, env: EngineEnv): void {
+  if (t.phase !== 'building' && t.phase !== 'integrating') return
+  for (const pr of t.prs) {
+    if (!pr.paused) continue
+    // Work handed to it since: findings routed to it, a restack, a change the user asked for.
+    const why = fixRequestsFor(t, pr.index).length ? 'findings to fix' : pr.restack?.approved ? 'a restack' : pr.changes?.length ? 'a change to make' : null
+    if (!why) continue
+    pr.paused = false
+    pr.lastActivity = env.now
+    log(t, env, pr.index, 'tring', `resumed: it has ${why}`)
+  }
+  for (const [repo, m] of Object.entries(t.baseMoved)) if (m.commits > 0) updateLanes(t, repo, env)
+}
+
+/**
+ * The base moved: each lane is restacked onto it at a safe point, nothing in
+ * it at work, under review, paused or blocked, and the repo's integration check
+ * not running. Its review stands where the change is the same, and the check
+ * runs again on the new tips. A pushed lane stays as it is: rebasing it would
+ * need a force-push, which waits for the user's push. Independent units: only
+ * those that would conflict, when the fetch said which.
+ */
+function updateLanes(t: Ticket, repo: string, env: EngineEnv): void {
+  const m = t.baseMoved[repo]!
+  if (t.integration[repo]?.status === 'running') return
+  const only = t.strategy === 'independent' ? m.units : undefined
+  const roots = t.prs.filter((p) => plannedOf(t, p)?.repo === repo && parentOf(t, p) === null && p.status !== 'merged' &&
+    p.worktree && p.baseSha && !(only?.length && !only.includes(p.index)))
+  let later = false
+  const left: string[] = []
+  for (const root of roots) {
+    if (root.restack?.approved) continue
+    if (atLeast(root, 'pushed')) { left.push(keyOf(t, root.index)); continue }
+    const lane = t.prs.filter((p) => { for (let q: StackPr | null = p; q; q = parentOf(t, q)) if (q === root) return true; return false })
+    if (lane.some((p) => p.work !== 'idle' || p.reviewing || p.paused || p.flags.blocked)) { later = true; continue }
+    root.restack = { from: root.baseSha!, approved: true, deferred: false }
+    log(t, env, root.index, 'tring', `${repo}'s base moved (${m.commits} new): restacking ${keyOf(t, root.index)}${lane.length > 1 ? ' and the lane on it' : ''} onto it`)
+  }
+  if (later) return
+  if (left.length) log(t, env, null, 'tring', `${repo}'s base moved: left ${left.join(', ')} as pushed; rebasing would need a force-push`)
+  t.baseMoved[repo] = { commits: 0, conflict: false }
+}
+
 /** A paused PR is not stuck: a stall tring flagged on it goes (its card with it). */
 function unstall(t: Ticket, pr: StackPr, env: EngineEnv): void {
   if (!isStuck(pr.flags.blocked)) return
@@ -253,6 +300,7 @@ export function step(ticket: Ticket, event: EngineEvent, env: EngineEnv): StepRe
   const notice = apply(t, event, env, out)
   if (notice === null) {
     settle(t)
+    housekeep(t, env)
     schedule(t, env, out)
     // What schedule started can move the phase back (a change to a built PR).
     settle(t)
@@ -1181,6 +1229,8 @@ export interface CardAction {
   primary?: boolean
   needsText?: boolean
   needsValue?: { min: number; max: number; value: number }
+  /** An override of what tring does by itself (update lanes, mark merged, resume): kept out of sight in the card's Manual menu. */
+  manual?: boolean
   /** The plan card's strategy picker: the choice goes with Approve as its value. */
   choices?: Array<{ value: Strategy; label: string; recommended?: boolean; note: string; misfit: string | null }>
   selected?: Strategy
@@ -1363,21 +1413,24 @@ function featureCard(t: Ticket): CardSpec {
   // Finished or cancelled: what is left is tidying up, chosen in a dialog (never automatic).
   if (t.phase === 'done' || t.phase === 'abandoned') actions.push({ id: 'cleanup', label: 'Clean up…' })
   if (t.phase !== 'done' && t.phase !== 'abandoned') {
-    actions.push({ id: 'agents', label: 'Agents', needsValue: { min: 4, max: 16, value: t.maxAgents } })
+    // tring does these itself (housekeep, and the runner's merge watch): they are
+    // only overrides now, in the card's Manual menu, not decisions on its face.
+    const manual = { manual: true }
+    actions.push({ id: 'agents', label: 'Agents', needsValue: { min: 4, max: 16, value: t.maxAgents }, ...manual })
     for (const p of t.prs) {
-      if (p.status === 'pushed' && t.strategy !== 'single') actions.push({ id: `merged:${p.index}`, label: `Mark ${t.localKey}-${p.index} merged` })
+      if (p.status === 'pushed' && t.strategy !== 'single') actions.push({ id: `merged:${p.index}`, label: `Mark ${t.localKey}-${p.index} merged`, ...manual })
     }
     for (const [repo, c] of Object.entries(t.combined)) {
-      if (c.status === 'pushed') actions.push({ id: `merged-final:${repo}`, label: `Mark the ${repo} final PR merged` })
+      if (c.status === 'pushed') actions.push({ id: `merged-final:${repo}`, label: `Mark the ${repo} final PR merged`, ...manual })
     }
     for (const p of t.prs) {
-      if (p.paused) actions.push({ id: `resume:${p.index}`, label: `Resume ${t.localKey}-${p.index}` })
+      if (p.paused) actions.push({ id: `resume:${p.index}`, label: `Resume ${t.localKey}-${p.index}`, ...manual })
     }
     for (const [repo, m] of Object.entries(t.baseMoved)) {
       // Not while the update already asked for waits on its PRs: the base still
       // reads as moved until they are rebased, and a second press does nothing more.
       const roots = t.prs.filter((p) => plannedOf(t, p)?.repo === repo && parentOf(t, p) === null && p.status !== 'merged' && p.worktree && p.baseSha)
-      if (m.commits > 0 && roots.some((p) => !p.restack?.approved)) actions.push({ id: `update:${repo}`, label: `Update ${repo} lanes (${m.commits} new on base)` })
+      if (m.commits > 0 && roots.some((p) => !p.restack?.approved)) actions.push({ id: `update:${repo}`, label: `Update ${repo} lanes now (${m.commits} new on base)`, ...manual })
     }
     actions.push({ id: 'cancel', label: 'Cancel ticket' })
   }

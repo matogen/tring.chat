@@ -775,7 +775,12 @@ You are asked things up front and shown the work at the end, not interrupted in 
    findings, an interface change, and a failed or conflicting integration check, plus the
    permission prompts its agents' `--permission-mode auto` still asks about. A PR whose
    lower PR moved is restacked without asking (Settings → Workflow → *When a lower PR
-   changes*: auto, the default).
+   changes*: auto, the default). Housekeeping is tring's too, and its card only says what
+   it did: when a base branch moves it restacks the lanes onto it once nothing in them is
+   at work or under review (a pushed lane stays as it is, since rebasing it would need a
+   force-push), it notices a pushed PR merged, and it resumes a paused PR that is handed
+   work. The overrides (*Update lanes now*, *Mark merged*, *Resume*, *Agents*) sit in the
+   card's **Manual** menu.
 3. **Looking it over, then pushing.** Once every PR is reviewed and passes together, and
    before anything is pushed, a *built* card lists each PR and what it does, every call
    the agents made for you to check, and where each branch goes when pushed.
@@ -815,7 +820,8 @@ opening and retargeting, and only reads the rest. It knows the forge from each r
   Builds on the PR (Pipelines or any CI that posts commit statuses) go on the checklist.
 - **Without a token** (or when `gh` fails), the push is still recorded and the card gives
   you the link to open the PR yourself. A merge is then seen once the branch is in the
-  base on `origin` (a merge commit or fast-forward); a squash merge needs *Mark merged*.
+  base on `origin`: a merge commit, a fast-forward, or a squash or rebase that left nothing of
+  it to merge.
 
 ## Claude Code
 

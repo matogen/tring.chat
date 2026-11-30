@@ -137,6 +137,21 @@ export class StackGit {
   }
 
   /** Whether `branch` is in `base` on origin (or locally): merged by a merge or a fast-forward. A squash merge is not. */
+  /**
+   * The branch's work is in `base` on origin: merged, or squashed or rebased
+   * in (Bitbucket's default), which leaves no ancestry, so merging it again
+   * would change nothing. For following a pushed PR; not for deleting a branch,
+   * which git refuses after a squash (isMerged).
+   */
+  async landed(repo: string, branch: string, base: string): Promise<boolean> {
+    if (await this.isMerged(repo, branch, base)) return true
+    const into = `refs/remotes/origin/${base}`
+    if (!(await git(repo, ['show-ref', '--verify', '--quiet', into])).ok) return false
+    const merged = await git(repo, ['merge-tree', '--write-tree', into, `refs/heads/${branch}`])
+    const tree = await git(repo, ['rev-parse', `${into}^{tree}`])
+    return merged.ok && tree.ok && merged.out.split('\n')[0]!.trim() === tree.out.trim()
+  }
+
   async isMerged(repo: string, branch: string, base: string): Promise<boolean> {
     for (const into of [`refs/remotes/origin/${base}`, `refs/heads/${base}`]) {
       if (!(await git(repo, ['show-ref', '--verify', '--quiet', into])).ok) continue

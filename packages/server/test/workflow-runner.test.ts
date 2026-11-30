@@ -68,6 +68,7 @@ function fakeGit(over: Partial<Record<keyof StackGit, unknown>> = {}): StackGit 
     fetchBase: async () => ({ commits: 0, error: null }),
     conflicts: async () => false,
     isMerged: async () => true,
+    landed: async () => true,
     originUrl: async () => 'git@bitbucket.org:matogen/api.git',
     integrate: async () => ({ sha: 'm1', base: 'b0', worktree: path.resolve('/wt/integration') }),
     removeWorktree: async () => null,
@@ -540,7 +541,7 @@ describe('WorkflowRunner: after the push', () => {
 
   it('without the forge, counts a PR merged once its branch is in the base on origin', async () => {
     let merged = false
-    const r = await rig(fakeGit({ isMerged: async () => merged }), { pr: async () => null })
+    const r = await rig(fakeGit({ landed: async () => merged }), { pr: async () => null })
     await pushed(r)
     await r.runner.readForge(r.ticket())
     expect(r.ticket().prs[0]!.status).toBe('pushed')

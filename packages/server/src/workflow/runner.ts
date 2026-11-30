@@ -745,7 +745,7 @@ export class WorkflowRunner implements WorkflowTools {
         const repo = this.repoOf(t, p)
         // Merged into what its PR targets: a final PR's feature branch, or the base.
         const into = repo ? t.combined[repo.id]?.branch ?? repo.baseBranch : ''
-        if (repo && await this.d.git.isMerged(repo.root, p.branch, into)) await this.run(t.id, { type: 'merged', pr: p.index })
+        if (repo && await this.d.git.landed(repo.root, p.branch, into)) await this.run(t.id, { type: 'merged', pr: p.index })
         continue
       }
       if (st.ci && this.d.store.get(t.id)?.ci?.[p.index] !== st.ci) {
@@ -764,7 +764,7 @@ export class WorkflowRunner implements WorkflowTools {
         await this.d.store.update(t.id, (x) => { x.ci = { ...(x.ci ?? {}), ...Object.fromEntries(c.units.map((u) => [u, ci])) } })
         this.d.onChange?.()
       }
-      const merged = st ? st.state === 'merged' : !!repo && await this.d.git.isMerged(repo.root, c.branch, c.base)
+      const merged = st ? st.state === 'merged' : !!repo && await this.d.git.landed(repo.root, c.branch, c.base)
       if (!merged) continue
       const feature = cardsFor(this.d.store.get(t.id)!).find((x) => x.kind === 'feature')!
       await this.run(t.id, { type: 'action', cardId: feature.id, action: `merged-final:${repoId}` })

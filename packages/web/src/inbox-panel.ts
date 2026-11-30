@@ -536,6 +536,9 @@ export class InboxPanel {
     ask.hidden = true
     const send = (id: string, text?: string, value?: number | string): void => this.cb.onAction?.(item.id, id, text, value)
     const plain: HTMLButtonElement[] = []
+    // Overrides of what tring does by itself, folded away: the card shows progress and decisions.
+    const manual = el('details', 'card-manual')
+    manual.append(el('summary', undefined, 'Manual'))
     // The strategy picker: radio buttons above the buttons; its pick goes with its button, whose label follows it.
     const picker = v.picker
     let picked = picker?.selected ?? ''
@@ -602,8 +605,10 @@ export class InboxPanel {
       })
       if (picker && b.id === picker.action) pickerButton = btn
       if (b.keyed) plain.push(btn)
-      actions.append(btn)
+      if (b.manual) manual.append(btn)
+      else actions.append(btn)
     }
+    if (manual.children.length > 1) actions.append(manual)
     foot.append(actions, ask)
     root.append(head, main, foot)
     return {
