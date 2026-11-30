@@ -159,6 +159,10 @@ export class WorkflowRunner implements WorkflowTools {
   private readonly reminders = new Map<string, { owes: string; sent: number; spell: number }>()
   /** Per tile whose agent is down while it has work: since when, and its relaunches (revive). */
   private readonly down = new Map<string, { since: number; tries: number; at: number; told: boolean }>()
+  /** Integration checks being made now (integrate), by tile key: no integrator yet, and none missing. */
+  private readonly checking = new Set<string>()
+  /** Since when a running check has had no integrator tile (orphanChecks). */
+  private readonly orphanSince = new Map<string, number>()
   /** Tickets whose lost tab is being made again (recover). */
   private readonly recovering = new Set<string>()
   /** The restart's resume, which the first pump waits for. */
@@ -370,6 +374,8 @@ export class WorkflowRunner implements WorkflowTools {
     assemble?: Array<{ unit: number; from: string; head: string; message: string }>): Promise<void> {
     const repo = t.repos.find((x) => x.id === repoId)!
     const report = (result: IntegrationResult): Promise<string | null> => this.apply(t.id, { type: 'integration', repo: repoId, result })
+    const k = this.key(t.id, 'integrator', null, repoId)
+    this.checking.add(k)
     try {
       const name = `tring-${safeName(t.localKey)}-${safeName(repoId)}-integration`
       // A single PR is assembled, a commit per unit; otherwise the tips are merged. Either way at the heads the engine recorded.
@@ -388,6 +394,8 @@ export class WorkflowRunner implements WorkflowTools {
       this.queue(t.id, 'integrator', null, integratorBrief(fresh, repoId, made.sha), repoId)
     } catch (err) {
       await report({ status: 'error', why: (err as Error).message })
+    } finally {
+      this.checking.delete(k)
     }
   }
 
@@ -459,6 +467,7 @@ export class WorkflowRunner implements WorkflowTools {
     if (s) this.d.pm.kill(s.id)
     this.tiles = this.tiles.filter((x) => x !== r)
     this.queues.delete(this.key(ticketId, role, pr, repo))
+    this.down.delete(this.key(ticketId, role, pr, repo))
     await this.saveTiles()
   }
 
@@ -647,13 +656,54 @@ export class WorkflowRunner implements WorkflowTools {
       return
     }
     const failed = d.tries >= MAX_RELAUNCHES && this.now - d.at >= RELAUNCH_MS
-    if (!exited && !failed && this.now - d.since < DOWN_MS) return
+    // An integrator or planner with no conversation to resume starts afresh at once, at its prompt.
+    const fresh = r.pr === null && !command && s.atShellPrompt() && this.now - d.since >= PROMPT_SETTLE_MS
+    if (!exited && !failed && !fresh && this.now - d.since < DOWN_MS) return
     d.told = true
     const why = exited ? 'its tile has closed'
       : d.tries ? `Claude Code did not come back in its tile (slot ${r.slot}) after ${d.tries} relaunch${d.tries > 1 ? 'es' : ''}`
         : `Claude Code is not running in its tile (slot ${r.slot}), and tring could not start it there`
-    if (r.pr !== null) void this.run(t.id, { type: 'blocked', pr: r.pr, reason: `${NOT_RUNNING}: ${why}. Start a fresh agent on it.` })
-    else console.warn(`tring: ${t.localKey} ${r.role}${r.repo ? ` (${r.repo})` : ''}: ${NOT_RUNNING}: ${why}`)
+    if (r.pr !== null) { void this.run(t.id, { type: 'blocked', pr: r.pr, reason: `${NOT_RUNNING}: ${why}. Start a fresh agent on it.` }); return }
+    // No card for the user: an integration check or a plan is tring's to start again.
+    void this.restart(t, r, why).catch((err) => { console.warn(`tring: ${t.localKey} ${r.role}: could not start it again: ${(err as Error).message}`) })
+  }
+
+  /**
+   * An integrator or planner whose agent will not come back, started again
+   * from the beginning: the check (a new merge and a new integrator), or a new
+   * planner with its brief and the interview so far.
+   */
+  private async restart(t: Ticket, r: TileRecord, why: string): Promise<void> {
+    if (r.role === 'integrator' && r.repo) {
+      await this.close(t.id, 'integrator', null, r.repo)
+      await this.run(t.id, { type: 'restartCheck', repo: r.repo, why: `its integrator was not running (${why})` })
+      return
+    }
+    if (r.role === 'planner' && t.phase === 'planning') {
+      await this.close(t.id, 'planner', null)
+      const fresh = this.d.store.get(t.id)!
+      await this.spawn(fresh, 'planner', null, fresh.repos[0]!.root, null)
+      this.queue(t.id, 'planner', null, plannerBrief(fresh, this.d.settings.get().defaultStrategy))
+    }
+  }
+
+  /**
+   * A repo's check marked running with no integrator tile at all, and none
+   * being made (integrate): a restart in the middle of making it, a tile
+   * closed by hand. It runs again rather than wait for an agent that is gone.
+   */
+  private async orphanChecks(): Promise<void> {
+    for (const t of this.d.store.list().filter((x) => x.phase === 'building' || x.phase === 'integrating')) {
+      for (const [repo, i] of Object.entries(t.integration)) {
+        const k = this.key(t.id, 'integrator', null, repo)
+        if (i.status !== 'running' || this.checking.has(k) || this.recordFor(t.id, 'integrator', null, repo)) { this.orphanSince.delete(k); continue }
+        const since = this.orphanSince.get(k) ?? this.now
+        this.orphanSince.set(k, since)
+        if (this.now - since < PROMPT_SETTLE_MS) continue
+        this.orphanSince.delete(k)
+        await this.run(t.id, { type: 'restartCheck', repo, why: 'it had no integrator' })
+      }
+    }
   }
 
   /** What runs the tile's Claude Code again in its conversation; null when tring does not know the conversation. */
@@ -716,6 +766,7 @@ export class WorkflowRunner implements WorkflowTools {
       if (s?.tracker.status === 'busy' && s.agentUp()) this.alive(r)
     }
     this.remind()
+    await this.orphanChecks()
     await this.deliver()
     const active = this.d.store.list().filter((t) => t.phase === 'building' || t.phase === 'integrating')
     if (this.now - this.lastTick >= 30_000) {
@@ -1330,6 +1381,14 @@ export class WorkflowRunner implements WorkflowTools {
       const notice = await this.run(t.id, { type: 'lease', pr, path: file, why: text || 'the user, through the orchestrator' })
       if (notice) throw new ToolError(notice)
       return `${localKeyOf(t, pr)} may edit ${file} now, alongside its owner; it has been told.`
+    }
+    // Retry on a check still marked running: its agent is gone or stuck, so it runs again from the start.
+    if (action === 'retry' && typeof args['repo'] === 'string' && t.integration[args['repo']]?.status === 'running') {
+      const repo = args['repo']
+      await this.close(t.id, 'integrator', null, repo)
+      const notice = await this.run(t.id, { type: 'restartCheck', repo, why: 'the user asked' })
+      if (notice) throw new ToolError(notice)
+      return `Running the ${repo} integration check again: a new merge and a new integrator.`
     }
     if (action === 'tell') {
       if (pr === undefined || !text) throw new ToolError('tell needs pr and text')

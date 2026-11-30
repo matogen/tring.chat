@@ -630,6 +630,61 @@ describe('WorkflowRunner: the integration check', () => {
     expect(r.ticket().integration['api']).toMatchObject({ status: 'running', sha: 'm1', base: 'b0' })
   })
 
+  it('runs Claude Code again in an integrator left at a shell prompt, and failing that runs the check again from the start', async () => {
+    let merges = 0
+    const r = await clean(fakeGit({ integrate: async () => ({ sha: `m${++merges}`, base: 'b0', worktree: path.resolve('/wt/integration') }) }))
+    await r.flush()
+    const old = r.tile('CHV-9 api integration')!
+    const conversation = old.claude!.id
+    // A restart left it at a bare PowerShell (CHV-2864's howen-driver check): nothing typed into it.
+    old.up = false; old.prompt = true
+    const before = old.typed.length
+    await r.runner.pump(); r.advance(6000); await r.runner.pump()
+    expect(old.wrote).toEqual([`${old.command} --resume ${conversation}\r`])
+    r.advance(31_000); await r.runner.pump()
+    r.advance(31_000); await r.runner.pump()
+    expect(old.wrote).toHaveLength(2)
+    expect(old.typed.slice(before)).toEqual([])
+    await new Promise((res) => setTimeout(res, 50))
+    // Neither came up: a new merge, a new integrator, briefed; no card for the user.
+    const tile = r.tile('CHV-9 api integration')!
+    expect(tile.id).not.toBe(old.id)
+    expect(merges).toBe(2)
+    expect(r.ticket().integration['api']).toMatchObject({ status: 'running', sha: 'm2' })
+    expect(r.ticket().log.map((l) => l.text)).toContainEqual(expect.stringMatching(/^its integrator was not running \(Claude Code did not come back.*\): running the api integration check again$/))
+    expect(cardsFor(r.ticket()).filter((c) => c.kind !== 'feature')).toEqual([])
+    await r.flush()
+    expect(tile.typed[0]).toContain('m2')
+  })
+
+  it('starts a check again at once when its integrator has no conversation to resume, or no tile at all', async () => {
+    let merges = 0
+    const r = await clean(fakeGit({ integrate: async () => ({ sha: `m${++merges}`, base: 'b0', worktree: path.resolve('/wt/integration') }) }))
+    const old = r.tile('CHV-9 api integration')!
+    old.claude = null; old.up = false; old.prompt = true
+    await r.runner.pump(); r.advance(6000); await r.runner.pump()
+    await new Promise((res) => setTimeout(res, 50))
+    expect(old.wrote).toEqual([])
+    expect(merges).toBe(2)
+    // Its tile closed by hand: the same.
+    r.pm.kill(r.tile('CHV-9 api integration')!.id)
+    await r.store.update(r.ticket().id, () => {})
+    ;(r.runner as unknown as { tiles: Array<{ role: string }> }).tiles = (r.runner as unknown as { tiles: Array<{ role: string }> }).tiles.filter((x) => x.role !== 'integrator')
+    await r.runner.pump(); r.advance(6000); await r.runner.pump()
+    await new Promise((res) => setTimeout(res, 50))
+    expect(merges).toBe(3)
+    expect(r.ticket().log.map((l) => l.text)).toContain('it had no integrator: running the api integration check again')
+  })
+
+  it('runs a check stuck at running again when the orchestrator says retry', async () => {
+    let merges = 0
+    const r = await clean(fakeGit({ integrate: async () => ({ sha: `m${++merges}`, base: 'b0', worktree: path.resolve('/wt/integration') }) }))
+    expect(await r.runner.ticketAction({ ticket: 'CHV-9', action: 'retry', repo: 'api' })).toBe('Running the api integration check again: a new merge and a new integrator.')
+    await new Promise((res) => setTimeout(res, 50))
+    expect(merges).toBe(2)
+    expect(r.ticket().integration['api']).toMatchObject({ status: 'running', sha: 'm2' })
+  })
+
   it('takes the integrator\'s verdict for that merge only', async () => {
     const r = await clean()
     const integrator = r.as('CHV-9 api integration')
@@ -1006,6 +1061,20 @@ describe('WorkflowRunner: an agent that owes a report', () => {
     coder.up = true; coder.prompt = false
     await r.flush()
     expect(coder.typed.slice(before)).toEqual([expect.stringContaining('use snake_case')])
+  })
+
+  it('starts a planner again with its brief when it is left at a shell prompt with no conversation', async () => {
+    const r = await started()
+    await r.flush()
+    const old = r.tile('CHV-9 planner')!
+    old.claude = null; old.up = false; old.prompt = true
+    await r.runner.pump(); r.advance(6000); await r.runner.pump()
+    await new Promise((res) => setTimeout(res, 50))
+    const planner = r.tile('CHV-9 planner')!
+    expect(planner.id).not.toBe(old.id)
+    expect(old.wrote).toEqual([])
+    await r.flush()
+    expect(planner.typed).toEqual([expect.stringMatching(/plan/i)])
   })
 
   it('says the agent is not running when its tile has closed', async () => {

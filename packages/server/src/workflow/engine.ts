@@ -69,6 +69,8 @@ export type EngineEvent =
   | { type: 'requestChange'; from: number; to: number; what: string; files?: string[]; ownerAway?: boolean }
   /** The owner's answer (answer_request): it made the change, lets the asker edit the files, or declines. */
   | { type: 'answerRequest'; pr: number; id: string; outcome: 'done' | 'lease' | 'decline'; note: string }
+  /** A repo's running integration check has no agent (its tile at a bare shell, closed, or never made): it runs again from the start. */
+  | { type: 'restartCheck'; repo: string; why: string }
   /** tring's edit gate refused a PR a file another PR owns. */
   | { type: 'editDenied'; pr: number; path: string; owner: number }
   /** The user lets a PR edit a file another PR owns (the orchestrator's ticket_action lease). */
@@ -391,6 +393,15 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
 
     case 'requestChange': return requestChange(t, e, env, out)
     case 'answerRequest': return answerRequest(t, e, env, out)
+
+    case 'restartCheck': {
+      const i = t.integration[e.repo]
+      if (i?.status !== 'running') return `the ${e.repo} integration check is not running`
+      // Waiting: schedule makes the merge again and opens a new integrator on it.
+      i.status = 'waiting'
+      log(t, env, null, 'tring', `${e.why}: running the ${e.repo} integration check again`)
+      return null
+    }
 
     case 'editDenied': {
       const pr = prOf(t, e.pr)
