@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest'
 import type { Plan, PlannedPr, Ticket } from '@tring/shared/workflow'
 import { advice } from './workflow-advice.ts'
 import {
-  cardsFor, checklist, prOf, step, STUCK_MS, type Command, type EngineEnv, type EngineEvent, type StepResult,
+  cardsFor, checklist, prOf, step, STUCK_MS, STUCK_REASON, type Command, type EngineEnv, type EngineEvent, type StepResult,
 } from '../src/workflow/engine.ts'
 
 const repos = [
@@ -534,6 +534,34 @@ describe('stack engine: when things go wrong', () => {
     const stuck = r.card('blocked', 1)!
     expect(stuck.title).toMatch(/is stuck$/)
     expect(stuck.actions.find((a) => a.primary)!.id).toBe('nudge')
+  })
+
+  it('leaves a paused PR alone: no stuck card, no reopening on a restart, and a stale stall goes (CHV-2864-3)', () => {
+    const r = rig()
+    r.approve()
+    r.send({ type: 'blocked', pr: 1, reason: 'x' })
+    r.click('blocked', 'pause', { pr: 1 })
+    r.advance(STUCK_MS + 1000)
+    r.send({ type: 'tick' })
+    expect(r.card('blocked', 1)).toBeUndefined()
+    expect(r.pr(1).flags.blocked).toBeNull()
+    // Flagged stuck by a build that watched paused PRs: the next tick or restart clears it, and nothing is reopened.
+    r.t.prs[0]!.flags.blocked = STUCK_REASON
+    r.send({ type: 'resumed' })
+    expect(r.card('blocked', 1)).toBeUndefined()
+    expect(r.t.log.map((l) => l.text)).not.toContain('restarted: reopened its agent')
+    r.t.prs[0]!.flags.blocked = STUCK_REASON
+    r.send({ type: 'tick' })
+    expect(r.pr(1).flags.blocked).toBeNull()
+    expect(r.t.log.filter((l) => l.text === STUCK_REASON)).toEqual([])
+  })
+
+  it('takes a PR whose findings all went elsewhere off fixing', () => {
+    const r = rig()
+    r.approve()
+    r.t.prs[0]!.work = 'fixing'
+    r.send({ type: 'tick' })
+    expect(r.pr(1).work).toBe('idle')
   })
 
   it('calls a working agent stuck after ten quiet minutes, and not before', () => {

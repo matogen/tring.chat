@@ -532,7 +532,8 @@ export class WorkflowRunner implements WorkflowTools {
           this.restarted.delete(k)
         } else if (r.role === 'coder' && r.pr !== null) {
           const p = prOf(fresh, r.pr)
-          if (!p?.worktree) continue
+          // Paused by the user: it comes back when they resume it.
+          if (!p?.worktree || p.paused) continue
           const conversation = p.coderConversation ?? p.coder?.claudeId ?? null
           await this.spawn(fresh, 'coder', r.pr, p.worktree, conversation)
           if (!conversation) {
@@ -630,6 +631,8 @@ export class WorkflowRunner implements WorkflowTools {
    * and offers a fresh one, not a nudge.
    */
   private revive(t: Ticket, r: TileRecord, s: RunnerSession, k: string): void {
+    // A paused PR's agent is left as it is until the user resumes it.
+    if (r.pr !== null && prOf(t, r.pr)?.paused) { this.down.delete(k); return }
     const d = this.down.get(k) ?? { since: this.now, tries: 0, at: 0, told: false }
     this.down.set(k, d)
     if (d.told) return

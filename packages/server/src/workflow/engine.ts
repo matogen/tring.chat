@@ -198,6 +198,13 @@ export function notRunning(reason: string): boolean {
   return reason.startsWith(NOT_RUNNING)
 }
 
+/** A paused PR is not stuck: a stall tring flagged on it goes (its card with it). */
+function unstall(t: Ticket, pr: StackPr, env: EngineEnv): void {
+  if (pr.flags.blocked !== STUCK_REASON) return
+  pr.flags.blocked = null
+  log(t, env, pr.index, 'tring', 'paused: no longer watched for activity')
+}
+
 /** A blocked flag tring set itself (a stall), as opposed to the agent's own `blocked` (a question for the user). */
 export function stalled(reason: string): boolean {
   return reason === STUCK_REASON || reason === HELD_REASON || reason.startsWith('tring could not ') || notRunning(reason)
@@ -475,6 +482,8 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       // whose agent did not come back keeps its clock, so the stuck card shows.
       if (e.newTab) log(t, env, null, 'tring', 'its tab was gone: opened a new one and brought its agents back')
       for (const pr of t.prs) {
+        // A PR the user paused is theirs: no agent of it is reopened or watched.
+        if (pr.paused) { unstall(t, pr, env); continue }
         if (pr.work === 'idle' && !pr.reviewing) continue
         if (e.prs && !e.prs.includes(pr.index)) continue
         pr.lastActivity = env.now
@@ -487,6 +496,7 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
 
     case 'tick':
       for (const pr of t.prs) {
+        if (pr.paused) { unstall(t, pr, env); continue }
         const busy = pr.work !== 'idle' || pr.reviewing
         // Waiting on a peer is not stuck: an unanswered request is dealt with below.
         if (busy && !pr.flags.blocked && waitingOn(t, pr.index) === null && env.now - pr.lastActivity > STUCK_MS) {
@@ -997,6 +1007,8 @@ function settle(t: Ticket): void {
   for (const pr of t.prs) {
     pr.flags.needsRestack = !!pr.restack
     pr.flags.baseFailing = upstream(t, pr.index).some((i) => failing.has(i))
+    // Its findings went elsewhere (routed to another PR) or were settled: nothing left to fix.
+    if (pr.work === 'fixing' && !fixRequestsFor(t, pr.index).length) pr.work = 'idle'
   }
   if (t.phase === 'building' && t.prs.length && t.prs.every((p) => atLeast(p, 'review-clean'))) t.phase = 'integrating'
   else if (t.phase === 'integrating' && t.prs.some((p) => !atLeast(p, 'review-clean'))) t.phase = 'building'
