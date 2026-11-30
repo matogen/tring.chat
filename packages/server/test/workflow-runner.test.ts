@@ -9,7 +9,7 @@ import type { Forge } from '../src/workflow/forge.ts'
 import type { StackGit } from '../src/workflow/git.ts'
 import { WorkflowRunner, type RunnerSession } from '../src/workflow/runner.ts'
 import { TicketStore } from '../src/workflow/tickets.ts'
-import { cardsFor } from '../src/workflow/engine.ts'
+import { cardsFor, prOf } from '../src/workflow/engine.ts'
 import { advice } from './workflow-advice.ts'
 
 const ROOT = path.resolve('/src/api')
@@ -695,6 +695,65 @@ describe('WorkflowRunner: an agent that owes a report', () => {
     const before = coder.typed.length
     await again.pump(); now += 6000; await again.pump(); now += 2000; await again.pump()
     expect(coder.typed.slice(before)).toEqual([expect.stringMatching(/^tring restarted, and reopened this conversation\. You were coding CHV-9-1\. Call `stack_brief`/)])
+  })
+
+  it('after a restart, makes a lost tab again and brings its coders back in their own conversations', async () => {
+    const r = await approved()
+    await r.flush()
+    const id = r.ticket().id
+    const coders = r.ticket().prs.filter((p) => p.work === 'coding').map((p) => ({ index: p.index, worktree: p.worktree!, conv: p.coderConversation! }))
+    expect(coders.map((c) => c.index)).toContain(1)
+    expect(coders.every((c) => c.conv)).toBe(true)
+    // projects.json lost the tab (CHV-2864): its tiles and agents are gone with it.
+    r.pm.projects.splice(0)
+    // Busy with no agent: the stuck check had fired, and this one has no tile to bring back.
+    const idle = r.ticket().prs.find((p) => p.work === 'idle' && !coders.some((c) => c.index === p.index))!
+    await r.store.update(id, (t) => {
+      for (const p of t.prs) if (p.work === 'coding') p.flags.blocked = 'no activity for 10 minutes'
+      const q = t.prs.find((x) => x.index === idle.index)!
+      q.work = 'coding'; q.flags.blocked = 'no activity for 10 minutes'
+    })
+    let now = 5_000_000
+    const again = new WorkflowRunner({
+      store: r.store, settings: { get: () => r.settings }, git: fakeGit(), pm: r.pm,
+      inbox: { list: () => [] }, quotaHigh: () => false, tileDir: path.join(r.dir, 'tiles'), url: 'http://127.0.0.1:7331',
+      mcpScript: '/opt/tring/tring-mcp.js', node: '/usr/bin/node', now: () => now,
+      type: (s, text) => { (s as FakeSession).typed.push(text) },
+    })
+    await again.load()
+    again.start()
+    again.stop()
+    await again.pump()
+    const t = r.store.get(id)!
+    expect(r.pm.projects).toEqual([expect.objectContaining({ name: 'CHV-9 Orders', root: ROOT, active: false })])
+    expect(t.projectId).toBe(r.pm.projects[0]!.id)
+    for (const c of coders) {
+      const tile = r.tile(`CHV-9-${c.index}`)!
+      expect(tile.cwd).toBe(c.worktree)
+      expect(tile.command).toMatch(new RegExp(`--resume ${c.conv}$`))
+      expect(prOf(t, c.index)!.flags.blocked).toBeNull()
+      expect(prOf(t, c.index)!.lastActivity).toBe(now)
+    }
+    // No agent came back for it: it stays stuck, so its card shows.
+    expect(prOf(t, idle.index)!.flags.blocked).toBe('no activity for 10 minutes')
+    expect(t.log.map((l) => l.text)).toContain('its tab was gone: opened a new one and brought its agents back')
+    // And each is told where it was, as after any restart.
+    const coder = r.tile('CHV-9-1')!
+    now += 6000; await again.pump(); now += 2000; await again.pump()
+    expect(reminders(coder.typed)).toEqual([expect.stringMatching(/^tring restarted, and reopened this conversation\. You were coding CHV-9-1\./)])
+  })
+
+  it('makes a ticket\'s tab again when it goes while tring runs', async () => {
+    const r = await approved()
+    await r.flush()
+    r.pm.projects.splice(0)
+    await r.runner.pump()
+    // The pump does not wait for it: the tab is made, then its tiles' files written.
+    const end = Date.now() + 5000
+    while (!r.tile('CHV-9-1') && Date.now() < end) await new Promise((res) => setTimeout(res, 10))
+    expect(r.pm.projects).toHaveLength(1)
+    expect(r.ticket().projectId).toBe(r.pm.projects[0]!.id)
+    expect(r.tile('CHV-9-1')).toBeDefined()
   })
 
   it('after a restart, runs a tile\'s command again when its conversation could not be reopened', async () => {

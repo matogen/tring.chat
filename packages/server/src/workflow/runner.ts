@@ -133,6 +133,10 @@ export class WorkflowRunner implements WorkflowTools {
   private readonly quietSince = new Map<string, number>()
   private readonly reminders = new Map<string, { owes: string; sent: number; spell: number }>()
   private readonly relaunched = new Set<string>()
+  /** Tickets whose lost tab is being made again (recover). */
+  private readonly recovering = new Set<string>()
+  /** The restart's resume, which the first pump waits for. */
+  private resuming: Promise<void> = Promise.resolve()
   private readonly watcher: HeadWatcher
   private timer: NodeJS.Timeout | null = null
   private lastTick = 0
@@ -165,7 +169,7 @@ export class WorkflowRunner implements WorkflowTools {
   start(): void {
     this.stop()
     this.startedAt = this.now
-    this.resume()
+    this.resuming = this.resume().catch((err) => { console.warn('tring: resuming tickets after the restart:', err) })
     this.timer = setInterval(() => { void this.pump() }, 2000)
     this.timer.unref?.()
     this.watcher.start(5000)
@@ -453,12 +457,75 @@ export class WorkflowRunner implements WorkflowTools {
    * agents' conversations come back: a restored tab is otherwise asleep until
    * someone views it (ProjectManager), and its agents with it.
    */
-  private resume(): void {
-    const working = this.d.store.list()
-      .filter((t) => t.projectId && AT_WORK.has(t.phase) && this.tiles.some((r) => r.ticketId === t.id))
-    for (const id of new Set(working.map((t) => t.projectId!))) this.d.pm.ensure?.(id)
-    // Before the first tick: the time tring was down must not count as theirs.
-    for (const t of working) void this.run(t.id, { type: 'resumed' })
+  private async resume(): Promise<void> {
+    const working = this.d.store.list().filter((t) => AT_WORK.has(t.phase) && this.tiles.some((r) => r.ticketId === t.id))
+    for (const t of working) {
+      if (!this.tabOf(t)) { await this.recover(t); continue }
+      this.d.pm.ensure?.(t.projectId!)
+      // Before the first tick: the time tring was down must not count as theirs.
+      void this.run(t.id, { type: 'resumed' })
+    }
+  }
+
+  private tabOf(t: Ticket): ProjectInfo | undefined {
+    return t.projectId ? this.d.pm.list().find((p) => p.id === t.projectId) : undefined
+  }
+
+  /** A ticket at work whose tab is gone, brought back once at a time (reopen). */
+  private async recover(t: Ticket): Promise<void> {
+    if (this.recovering.has(t.id)) return
+    this.recovering.add(t.id)
+    try {
+      await this.reopen(t)
+      const back = [...new Set(this.tiles.filter((r) => r.ticketId === t.id && r.pr !== null).map((r) => r.pr!))]
+      await this.run(t.id, { type: 'resumed', prs: back, newTab: true })
+    } finally {
+      this.recovering.delete(t.id)
+    }
+  }
+
+  /**
+   * Makes a new tab for a ticket whose tab is gone, and brings its agents back
+   * into it. projects.json can lose a tab (two daemons writing it), and a tab
+   * is otherwise made only when the ticket starts: without this a restart has
+   * nothing to reopen, the agents stay dead, and the card still says coding.
+   * A coder comes back in its own conversation where tring recorded it, else
+   * fresh with its brief; a planner, fresh. A reviewer or integrator is not
+   * recorded well enough to bring back, so it is dropped and its PR is left
+   * to the stuck check.
+   */
+  private async reopen(t: Ticket): Promise<void> {
+    const root = t.repos[0]?.root
+    if (!root) return
+    const name = ticketTabName(t.localKey, t.title, this.d.pm.list().map((p) => p.name))
+    const projectId = this.d.pm.createProject(name, root, false)
+    await this.d.store.update(t.id, (x) => { x.projectId = projectId })
+    const lost = this.tiles.filter((r) => r.ticketId === t.id)
+    this.tiles = this.tiles.filter((r) => r.ticketId !== t.id)
+    await this.saveTiles()
+    for (const r of lost) {
+      const k = this.key(r.ticketId, r.role, r.pr, r.repo)
+      const fresh = this.d.store.get(t.id)!
+      try {
+        if (r.role === 'planner' && fresh.phase === 'planning') {
+          await this.spawn(fresh, 'planner', null, root, null)
+          this.queue(t.id, 'planner', null, plannerBrief(fresh, this.d.settings.get().defaultStrategy))
+          this.restarted.delete(k)
+        } else if (r.role === 'coder' && r.pr !== null) {
+          const p = prOf(fresh, r.pr)
+          if (!p?.worktree) continue
+          const conversation = p.coderConversation ?? p.coder?.claudeId ?? null
+          await this.spawn(fresh, 'coder', r.pr, p.worktree, conversation)
+          if (!conversation) {
+            this.queue(t.id, 'coder', r.pr, `${coderBrief(fresh, p)}\n\nYou are taking over from an agent whose tile was lost. ` +
+              `Status: ${p.status}. Read \`git log\` and \`git status\` in your worktree, then carry on.`)
+            this.restarted.delete(k)
+          }
+        }
+      } catch (err) {
+        if (r.pr !== null) await this.apply(t.id, { type: 'blocked', pr: r.pr, reason: `tring could not bring its agent back: ${(err as Error).message}` })
+      }
+    }
   }
 
   /** What a tile's agent owes tring, if anything: what it is doing and the tool that reports it. */
@@ -498,6 +565,8 @@ export class WorkflowRunner implements WorkflowTools {
       const t = this.d.store.get(r.ticketId)
       const owes = t ? this.owed(t, r) : null
       const s = owes ? this.sessionOf(r) : undefined
+      // Not just a closed tile: the whole tab is gone, and the agent with it.
+      if (owes && !s && !this.tabOf(t!)) { void this.recover(t!); continue }
       if (!owes || !s || s.tracker.status === 'exited') { this.quietSince.delete(k); continue }
       if (!s.claude) {
         if (this.restarted.has(k) && !this.relaunched.has(k) && this.now - this.startedAt >= RELAUNCH_MS &&
@@ -565,6 +634,7 @@ export class WorkflowRunner implements WorkflowTools {
 
   /** The runner's clock: deliveries every pump, the engine's tick every 30 s, base fetches every 10 min. */
   async pump(): Promise<void> {
+    await this.resuming
     this.remind()
     await this.deliver()
     const active = this.d.store.list().filter((t) => t.phase === 'building' || t.phase === 'integrating')

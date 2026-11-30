@@ -73,8 +73,12 @@ export type EngineEvent =
   | { type: 'merged'; pr: number }
   | { type: 'tileClosed'; role: 'coder'; pr: number }
   | { type: 'activity'; pr: number }
-  /** tring restarted and reopened the ticket's agents: their stuck clocks start again. */
-  | { type: 'resumed' }
+  /**
+   * tring restarted and reopened the ticket's agents: their stuck clocks start
+   * again. `prs`, when given, are the only PRs whose agents came back (the
+   * ticket's tab was gone and had to be made again: runner reopen).
+   */
+  | { type: 'resumed'; prs?: number[]; newTab?: boolean }
   | { type: 'tick' }
 
 export type IntegrationResult =
@@ -370,9 +374,12 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
     case 'resumed':
       // The time tring was down is not the agents': each was reopened (runner
       // resume) and is reminded where it was, which is what Nudge would do.
-      // A stuck flag tring set goes with it; one an agent raised stays.
+      // A stuck flag tring set goes with it; one an agent raised stays. A PR
+      // whose agent did not come back keeps its clock, so the stuck card shows.
+      if (e.newTab) log(t, env, null, 'tring', 'its tab was gone: opened a new one and brought its agents back')
       for (const pr of t.prs) {
         if (pr.work === 'idle' && !pr.reviewing) continue
+        if (e.prs && !e.prs.includes(pr.index)) continue
         pr.lastActivity = env.now
         if (pr.flags.blocked === STUCK_REASON) {
           pr.flags.blocked = null
