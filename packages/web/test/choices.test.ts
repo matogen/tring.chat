@@ -352,3 +352,16 @@ describe('parseChoices: one question', () => {
     expect(parseChoices('Want me to start the tile?\n\n1. Yes, now\n2. Not yet')[0]!.options).toHaveLength(2)
   })
 })
+
+describe('a question that heads a list, not a choice', () => {
+  it('gives a "waiting on you" or "what is left" list no buttons', () => {
+    for (const lead of ['What is waiting on you?', "What's left?", '## What changed?', 'Anything still open?', 'What do I need from you?']) {
+      expect(parseChoices(`All pushed.\n\n${lead}\n1. Approve the plan card\n2. Merge PR 3 on GitHub`), lead).toEqual([])
+    }
+  })
+
+  it('still reads a real question as one, even with those words in it', () => {
+    expect(parseChoices('Which is next?\n1. Fix the hooks\n2. Fix the tabs')[0]?.options).toHaveLength(2)
+    expect(parseChoices('What should I do next?\n1. Fix the hooks\n2. Fix the tabs')[0]?.options).toHaveLength(2)
+  })
+})

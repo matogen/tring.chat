@@ -232,10 +232,17 @@ function runsIn(raw: string[]): Run[] {
  */
 function asks(line: string): boolean {
   const t = plain(line).replace(/[*_\s]+$/, '')
-  if (/\?\s*(?:\([^)]*\))?\s*:?$/.test(t)) return true
+  if (/\?\s*(?:\([^)]*\))?\s*:?$/.test(t)) return !STATUS.test(t) || PICK.test(t)
   const last = t.split(/(?<=[.!?])\s+(?=\S)/).pop() ?? t
   return PICK.test(last) && !/\.$/.test(last)
 }
+
+/**
+ * A question that heads a list of things rather than asking for one: "What is
+ * waiting on you?", "What's left?", "Anything still open?". The list under it
+ * is a report, so it gets no buttons, unless the line also says to pick.
+ */
+const STATUS = /^(?:#{1,6}\s*)?(?:what(?:'s|’s| is| are| was| were)?|anything|is anything|who(?:'s| is)?)\s+(?:\S+\s+){0,3}?(?:still\s+)?(?:waiting|left|next|pending|blocking|blocked|needed|remaining|outstanding|open|done|changed|fixed|happened|on you|from you)\b/i
 
 /** The line introduces a list that is not a choice: "It will:", "Next steps:", "Done:". */
 function introduces(line: string): boolean {
