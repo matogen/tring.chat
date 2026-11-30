@@ -793,7 +793,9 @@ export class WorkflowRunner implements WorkflowTools {
       repos: t.repos.map((repo) => ({
         id: repo.id,
         baseBranch: repo.baseBranch,
-        integration: t.integration[repo.id] ? { status: t.integration[repo.id]!.status, sha: t.integration[repo.id]!.sha } : null,
+        integration: t.integration[repo.id]
+          ? { status: t.integration[repo.id]!.status, sha: t.integration[repo.id]!.sha, slot: this.recordFor(t.id, 'integrator', null, repo.id)?.slot ?? null }
+          : null,
         combined: t.combined[repo.id] ? {
           branch: t.combined[repo.id]!.branch, status: t.combined[repo.id]!.status, prUrl: t.combined[repo.id]!.prUrl,
           commits: t.combined[repo.id]!.commits.map((c) => ({ unit: c.unit, verified: c.verified })),
@@ -807,7 +809,9 @@ export class WorkflowRunner implements WorkflowTools {
             branch: p?.branch ?? '', prUrl: p?.prUrl ?? null, work: p?.work ?? 'idle', reviewing: !!p?.reviewing,
             queued: !!p && p.status === 'planned' && t.phase === 'building',
             needsRestack: !!p?.flags.needsRestack, blocked: p?.flags.blocked ?? null, paused: !!p?.paused,
-            slot: p?.coder?.slot ?? null,
+            // The tiles open now, so a tap on the PR opens one that is there.
+            slot: this.recordFor(t.id, 'coder', x.index)?.slot ?? null,
+            reviewSlot: this.recordFor(t.id, 'reviewer', x.index)?.slot ?? null,
           }
         }),
       })),

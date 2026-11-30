@@ -583,6 +583,16 @@ describe('WorkflowRunner: after the push', () => {
       ['CHV-9-2', 'CHV-9-1', 'planned', true],
     ])
   })
+
+  it('gives each PR the tiles open for it now, so a tap on the phone opens one that is there', async () => {
+    const r = await approved()
+    const slots = () => r.runner.ticketViews()[0]!.repos[0]!.prs.map((p) => [p.key, p.slot, p.reviewSlot])
+    expect(slots()).toEqual([['CHV-9-1', r.tile('CHV-9-1')!.slot, null], ['CHV-9-2', null, null]])
+    await r.as('CHV-9-1')('report', { kind: 'tests_passing', sha: 'a1', evidence: 'ok' })
+    const end = Date.now() + 5000
+    while (!r.tile('CHV-9-1 review') && Date.now() < end) await new Promise((res) => setTimeout(res, 10))
+    expect(slots()[0]).toEqual(['CHV-9-1', r.tile('CHV-9-1')!.slot, r.tile('CHV-9-1 review')!.slot])
+  }, 20_000)
 })
 
 describe('WorkflowRunner: the integration check', () => {

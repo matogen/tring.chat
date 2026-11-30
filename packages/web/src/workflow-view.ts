@@ -202,7 +202,7 @@ export interface RailChip {
   marks: string[]
   /** What it sits on. */
   on: string
-  /** The coder's tile, to focus on a click. */
+  /** The tile a tap opens: its reviewer's while it is being reviewed, else its coder's; null when neither is open. */
   slot: number | null
   prUrl: string | null
   /** It sits on the chip before it (a stack): drawn joined to it. */
@@ -221,7 +221,8 @@ export interface WorkRow {
   base: string
   shape: 'stack' | 'side' | 'single'
   chips: RailChip[]
-  integration: { state: 'waiting' | 'running' | 'passing' | 'failing' | 'conflict'; label: string } | null
+  /** `slot`: its integration check's tile, while it runs. */
+  integration: { state: 'waiting' | 'running' | 'passing' | 'failing' | 'conflict'; label: string; slot: number | null } | null
   combined: { branch: string; label: string; prUrl: string | null } | null
 }
 
@@ -248,14 +249,15 @@ export function workRows(t: TicketView): WorkRow[] {
     repo: r.id,
     base: r.baseBranch,
     shape: t.strategy === 'single' ? 'single' : t.strategy === 'independent' ? 'side' : 'stack',
-    integration: r.integration ? { state: r.integration.status, label: INTEGRATION_LABEL[r.integration.status] } : null,
+    integration: r.integration ? { state: r.integration.status, label: INTEGRATION_LABEL[r.integration.status], slot: r.integration.slot ?? null } : null,
     combined: r.combined ? {
       branch: r.combined.branch, prUrl: r.combined.prUrl,
       label: t.strategy === 'single' ? COMBINED_LABEL[r.combined.status] === 'open' ? 'PR open' : COMBINED_LABEL[r.combined.status]
         : `final PR ${COMBINED_LABEL[r.combined.status]}`,
     } : null,
     chips: r.prs.map((p, n): RailChip => ({
-      key: p.key, title: p.title, status: p.status, on: p.on, slot: p.slot, prUrl: p.prUrl,
+      key: p.key, title: p.title, status: p.status, on: p.on, prUrl: p.prUrl,
+      slot: (p.reviewing ? p.reviewSlot : null) ?? p.slot ?? p.reviewSlot ?? null,
       joined: t.strategy !== 'independent' && n > 0 && r.prs[n - 1]!.key === p.on,
       verified: r.combined?.commits.find((c) => c.unit === p.index)?.verified ?? null,
       label: p.reviewing ? 'being reviewed' : p.queued ? 'queued'
@@ -268,6 +270,24 @@ export function workRows(t: TicketView): WorkRow[] {
       ],
     })),
   }))
+}
+
+/**
+ * What the tile picker calls a ticket's tiles, by slot: each PR's number and
+ * title, for its coder and its reviewer, and each repo's integration check.
+ * A slot not here (the planner, a tile of the user's) keeps its own name.
+ */
+export function ticketTileLabels(t: TicketView): Map<number, string> {
+  const out = new Map<number, string>()
+  for (const r of t.repos) {
+    for (const p of r.prs) {
+      const n = p.key.replace(`${t.localKey}-`, '')
+      if (p.slot != null) out.set(p.slot, `${n} ${p.title}`)
+      if (p.reviewSlot != null) out.set(p.reviewSlot, `${n} review: ${p.title}`)
+    }
+    if (r.integration?.slot != null) out.set(r.integration.slot, `${r.id}: testing together`)
+  }
+  return out
 }
 
 /**

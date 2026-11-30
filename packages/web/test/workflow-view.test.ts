@@ -128,7 +128,7 @@ describe('workflow cards', () => {
 })
 
 import type { TicketView } from '@tring/shared/workflow'
-import { tabBadges, workRows, workTitle } from '../src/workflow-view.ts'
+import { tabBadges, ticketTileLabels, workRows, workTitle } from '../src/workflow-view.ts'
 
 const pr = (over: Partial<TicketView['repos'][number]['prs'][number]> & { index: number }): TicketView['repos'][number]['prs'][number] => ({
   key: `CHV-9-${over.index}`, title: `PR ${over.index}`, status: 'planned', on: 'develop', branch: 'b', prUrl: null, work: 'idle',
@@ -190,9 +190,30 @@ describe('the stack rail and tab badge', () => {
       integration: { status: 'failing', sha: 'abc' },
       combined: { branch: 'feature/CHV-9-orders', status: 'pushed', prUrl: 'https://x/pr/9', commits: [] },
     }))[0]!
-    expect(row.integration).toEqual({ state: 'failing', label: 'fails together' })
+    expect(row.integration).toEqual({ state: 'failing', label: 'fails together', slot: null })
     expect(row.combined).toEqual({ branch: 'feature/CHV-9-orders', label: 'final PR open', prUrl: 'https://x/pr/9' })
     expect(workRows(view([pr({ index: 1 })]))[0]!.integration).toBeNull()
+  })
+
+  it('opens the tile at work on a PR: its reviewer\'s while it is reviewed, else its coder\'s; nothing when neither is open', () => {
+    const chips = workRows(view([
+      pr({ index: 1, status: 'coding', work: 'coding', slot: 2 }),
+      pr({ index: 2, status: 'in-review', reviewing: true, slot: 3, reviewSlot: 7 }),
+      pr({ index: 3, status: 'review-clean', slot: null, reviewSlot: 8 }),
+      pr({ index: 4, status: 'planned' }),
+    ]))[0]!.chips
+    expect(chips.map((c) => c.slot)).toEqual([2, 7, 8, null])
+    const row = workRows(view([pr({ index: 1 })], {}, { integration: { status: 'running', sha: 'm1', slot: 9 } }))[0]!
+    expect(row.integration).toMatchObject({ state: 'running', slot: 9 })
+  })
+
+  it('names a ticket\'s tiles for the picker by PR number and title, the planner and others keeping their own', () => {
+    const labels = ticketTileLabels(view([
+      pr({ index: 1, title: 'Orders table', slot: 2 }),
+      pr({ index: 2, title: 'Orders API', slot: 3, reviewSlot: 5 }),
+    ], {}, { integration: { status: 'running', sha: 'm1', slot: 6 } }))
+    expect([...labels.entries()]).toEqual([[2, '1 Orders table'], [3, '2 Orders API'], [5, '2 review: Orders API'], [6, 'api: testing together']])
+    expect(labels.has(1)).toBe(false)
   })
 
   it('titles the work view with the ticket, its strategy and its phase', () => {

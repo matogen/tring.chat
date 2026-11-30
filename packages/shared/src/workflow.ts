@@ -214,8 +214,8 @@ export interface TicketView {
   repos: Array<{
     id: string
     baseBranch: string
-    /** Its integration check, once one has run. */
-    integration: { status: Integration['status']; sha: string | null } | null
+    /** Its integration check, once one has run; `slot`: its integration check's tile, while it is open. */
+    integration: { status: Integration['status']; sha: string | null; slot?: number | null } | null
     /** Its single PR, or independent PRs' final PR. */
     combined: { branch: string; status: CombinedPr['status']; prUrl: string | null; commits: Array<{ unit: number; verified: boolean }> } | null
     prs: Array<{
@@ -235,6 +235,8 @@ export interface TicketView {
       paused: boolean
       /** The coder's tile, when it is open. */
       slot: number | null
+      /** Its reviewer's tile, while it is being reviewed. */
+      reviewSlot?: number | null
     }>
   }>
 }

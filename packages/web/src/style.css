@@ -1468,6 +1468,22 @@ body.card-full-open .term-voice { display: none; }
 .stack-integration.failing, .stack-integration.conflict { border-style: solid; border-color: var(--red, #d33); color: var(--text); }
 .stack-integration.running { border-color: var(--amber, #d9a400); }
 .stack-final { color: var(--muted); font-size: 11px; }
+button.stack-integration { font: inherit; background: none; cursor: pointer; }
+/* The phone's way between a ticket's overview and its tiles; the desktop shows both at once. */
+.stack-toggle { display: none; }
+@media (max-width: 720px) {
+  #stack { align-content: flex-start; }
+  .stack-toggle {
+    display: block; width: 100%; min-height: 44px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px;
+    background: none; color: var(--text); font: inherit; font-size: 14px; text-align: left; cursor: pointer;
+  }
+  /* Open, the overview is the screen (and scrolls); closed, it is the one bar that opens it again. */
+  #stack.open { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+  #stack.open ~ #ring { display: none; }
+  #stack:not(.open) > :not(.stack-toggle) { display: none; }
+  #stack.open .stack-row { width: 100%; }
+  #stack.open .stack-chip, #stack.open button.stack-integration { min-height: 44px; }
+}
 
 /* A tab opened without you (a ticket's): a mint underline until it is opened. */
 .tab.fresh:not(.active) { color: var(--text); border-bottom-color: var(--mint); animation: tab-fresh 1.2s ease-in-out 3; }

@@ -20,7 +20,7 @@ import { Dictation, recognitionFactory } from './dictation.ts'
 import { Voice, type VoiceTarget } from './voice.ts'
 import { voiceSection } from './voice-settings.ts'
 import { workflowSection } from './workflow-settings.ts'
-import { arrivedTabs, tabBadges, workRows, workTitle } from './workflow-view.ts'
+import { arrivedTabs, tabBadges, ticketTileLabels, workRows, workTitle } from './workflow-view.ts'
 import type { TicketView } from '@tring/shared/workflow'
 import { attachTileDrag } from './tile-drag.ts'
 import { attachImagePaste, pasteFromClipboard, type PasteOptions } from './paste.ts'
@@ -417,13 +417,36 @@ function revealTab(id: string): void {
 }
 
 /**
+ * On a phone a ticket's overview and a tile cannot share the screen: open, the
+ * overview fills it (style.css); closed, it is one bar above the tile that
+ * opens it again. A tap on a PR, or a tile picked, closes it.
+ */
+let stackOpen = true
+
+function setStackOpen(open: boolean): void {
+  if (stackOpen === open) return
+  stackOpen = open
+  // The terminal's box changes with it, which refits it (the ResizeObserver below).
+  paintStack()
+}
+
+/**
  * A ticket tab's stack: one row per repo, its PRs bottom up with their
- * status and what holds them. A click on a PR focuses its coder's tile.
+ * status and what holds them. A click on a PR opens its tile: its reviewer's
+ * while it is reviewed, else its coder's; on the integration check, its tile.
  */
 function paintStack(): void {
   const t = tickets.find((x) => x.projectId === viewedId)
   stackEl.hidden = !t || viewMode === 'usage'
+  stackEl.classList.toggle('open', stackOpen)
   if (!t) { stackEl.replaceChildren(); return }
+  const open = (slot: number): void => { focusSlot(slot); setStackOpen(false) }
+  // The phone's way back to the overview, and away from it (hidden on desktop).
+  const toggle = document.createElement('button')
+  toggle.type = 'button'
+  toggle.className = 'stack-toggle'
+  toggle.textContent = stackOpen ? 'Show the tile ▾' : `▸ ${t.localKey} overview · ${t.done}/${t.total}`
+  toggle.onclick = () => setStackOpen(!stackOpen)
   const rows = workRows(t).map((r) => {
     const row = document.createElement('div')
     row.className = `stack-row shape-${r.shape}`
@@ -466,13 +489,18 @@ function paintStack(): void {
       }
       if (c.verified !== null) chip.classList.add(c.verified ? 'verified' : 'unverified')
       chip.disabled = c.slot === null
-      chip.onclick = () => { if (c.slot !== null) focusSlot(c.slot) }
+      chip.onclick = () => { if (c.slot !== null) open(c.slot) }
       into.append(chip)
     }
     if (r.integration) {
-      const i = document.createElement('span')
+      const slot = r.integration.slot
+      const i = document.createElement(slot !== null ? 'button' : 'span')
       i.className = `stack-integration ${r.integration.state}`
       i.textContent = r.integration.label
+      if (slot !== null) {
+        (i as HTMLButtonElement).type = 'button'
+        i.onclick = () => open(slot)
+      }
       row.append(i)
     }
     if (r.combined && r.shape !== 'single') {
@@ -487,7 +515,7 @@ function paintStack(): void {
   const title = document.createElement('span')
   title.className = 'stack-title'
   title.textContent = workTitle(t)
-  stackEl.replaceChildren(title, ...rows)
+  stackEl.replaceChildren(toggle, title, ...rows)
 }
 
 /** Clean up… on a finished ticket's card: the dialog, then only what was ticked. */
@@ -1208,12 +1236,14 @@ function openPicker(): void {
   if (ui.isOpen()) return
   showRing()
   overlayMode = 'picker'
+  const t = tickets.find((x) => x.projectId === viewedId)
   ui.openPicker(viewed(), projects, globalDone(), {
-    onPickSlot: (slot) => { overlayMode = null; focusSlot(slot) },
+    // A tile picked is a tile to see: on a phone, the ticket's overview steps aside.
+    onPickSlot: (slot) => { overlayMode = null; focusSlot(slot); setStackOpen(false) },
     onPickProject: (id) => { overlayMode = null; activateProject(id) },
     onNextDone: () => { overlayMode = null; nextDone() },
     onNewSession: () => { overlayMode = null; newSessionInFirstEmptySlot() },
-  })
+  }, t ? ticketTileLabels(t) : undefined)
 }
 
 function newSessionInFirstEmptySlot(): void {
