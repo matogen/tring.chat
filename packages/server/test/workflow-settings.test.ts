@@ -19,7 +19,7 @@ describe('workflow settings', () => {
     expect(s.get()).toEqual({
       multiPr: false,
       requireFreshReview: true,
-      autoRestack: 'offer',
+      autoRestack: 'auto',
       maxAgents: 4,
       maxPrLines: null,
       testFirst: false,
@@ -63,7 +63,7 @@ describe('workflow settings', () => {
     const next = await s.update({ multiPr: 'yes', autoRestack: 'sometimes', maxAgents: 'many', shell: 'rm -rf /' })
     expect(next).toEqual(s.get())
     expect(next.multiPr).toBe(false)
-    expect(next.autoRestack).toBe('offer')
+    expect(next.autoRestack).toBe('auto')
     expect(next.maxAgents).toBe(4)
     expect('shell' in next).toBe(false)
   })
@@ -72,7 +72,7 @@ describe('workflow settings', () => {
     expect((await store('not json')).s.get().multiPr).toBe(false)
     expect((await store('[1,2]')).s.get().maxAgents).toBe(4)
     const partial = (await store(JSON.stringify({ multiPr: true, maxAgents: 99, autoRestack: 7 }))).s.get()
-    expect(partial).toMatchObject({ multiPr: true, maxAgents: 16, autoRestack: 'offer' })
+    expect(partial).toMatchObject({ multiPr: true, maxAgents: 16, autoRestack: 'auto' })
   })
 })
 

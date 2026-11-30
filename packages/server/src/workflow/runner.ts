@@ -1248,6 +1248,14 @@ export class WorkflowRunner implements WorkflowTools {
     const cards = cardsFor(t)
     const byKind = (kind: string): typeof cards[number] | undefined =>
       cards.find((c) => c.kind === kind && (pr === undefined || c.prIndex === pr))
+    // The ticket's one card for the built work: not any PR's.
+    const built = cards.find((c) => c.kind === 'built')
+    // Pushing is the built card's: every lane, or the lane a PR starts (with one lane, that is every lane).
+    const push = (): [typeof cards[number] | undefined, string] => {
+      const lane = built?.actions.some((a) => a.id === `push-stack:${pr}`)
+      const one = built && !built.actions.some((a) => a.id.startsWith('push-stack:'))
+      return [built && (pr === undefined || lane || one) ? built : undefined, pr !== undefined && lane ? `push-stack:${pr}` : 'push-all']
+    }
     const pick: Record<string, () => [typeof cards[number] | undefined, string]> = {
       approve: () => [byKind('plan') ?? byKind('amendment'), 'approve'],
       revise: () => [byKind('plan'), 'revise'],
@@ -1257,15 +1265,15 @@ export class WorkflowRunner implements WorkflowTools {
       fix: () => [cards.find((c) => c.findingId === args['finding']), 'fix'],
       skip: () => [cards.find((c) => c.findingId === args['finding']), 'skip'],
       'fix-all': () => [byKind('review'), 'fix-all'],
-      push: () => [byKind('push'), 'push'],
-      'push-stack': () => [cards[0], `push-stack:${pr}`],
+      push,
+      'push-stack': push,
       'open-final': () => [cards.find((c) => c.id.includes(':final:') && c.repo === args['repo']), 'open-final'],
-      'push-single': () => [cards.find((c) => c.id.includes(':single:') && c.repo === args['repo']), 'push-single'],
+      'push-single': () => [built, `push-single:${args['repo']}`],
       'merged-final': () => [cards[0], `merged-final:${args['repo']}`],
       merged: () => [cards[0], `merged:${pr}`],
       resume: () => [cards[0], `resume:${pr}`],
       answer: () => [byKind('blocked'), 'answer'],
-      change: () => [byKind('built'), 'change'],
+      change: () => [built, 'change'],
       enough: () => [byKind('ask'), 'enough'],
       nudge: () => [byKind('blocked'), 'nudge'],
       fresh: () => [byKind('blocked'), 'fresh'],

@@ -63,7 +63,7 @@ const DEFAULT_MODELS = (): Record<AgentRole, RoleModel> =>
 export const DEFAULT_WORKFLOW: Readonly<WorkflowSettings> = Object.freeze({
   multiPr: false,
   requireFreshReview: true,
-  autoRestack: 'offer',
+  autoRestack: 'auto',
   maxAgents: MIN_AGENTS,
   maxPrLines: null,
   testFirst: false,

@@ -234,5 +234,8 @@ describe('workflow cards: what a digit key presses', () => {
   it('never what pushes, opens the final PR or cleans up', () => {
     const v = workflowCard(item({ id: 't1:push', actions: ['push', 'push-single', 'open-final', 'cleanup', 'later'].map((id) => ({ id, label: id })) }))
     expect(v.buttons.filter((b) => b.keyed).map((b) => b.id)).toEqual(['later'])
+    // The built card's pushes, by their verb.
+    const built = workflowCard(item({ id: 't1:built:1.a1', actions: ['push-all', 'push-stack:1', 'push-single:api', 'pick:A'].map((id) => ({ id, label: id })) }))
+    expect(built.buttons.filter((b) => b.keyed).map((b) => b.id)).toEqual(['pick:A'])
   })
 })

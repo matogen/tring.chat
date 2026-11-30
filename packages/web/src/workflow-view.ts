@@ -146,7 +146,7 @@ export function pickerValue(p: PickerView, selected: string, optionChecked: bool
 const phrase = (label: string): string => label === 'Single PR' ? 'a single PR' : label.replace(/^\w/, (c) => c.toLowerCase())
 
 /** The actions that take a click or a tap, never a digit key (WorkflowButton.keyed). */
-const UNKEYED = new Set(['approve', 'cancel', 'push', 'push-single', 'open-final', 'cleanup', 'enough'])
+const UNKEYED = new Set(['approve', 'cancel', 'push', 'push-all', 'push-stack', 'push-single', 'open-final', 'cleanup', 'enough'])
 
 export function workflowCard(item: InboxItem): WorkflowCardView {
   const pick = (item.actions ?? []).find((a) => a.choices?.length)
@@ -167,7 +167,8 @@ export function workflowCard(item: InboxItem): WorkflowCardView {
       ? { id: a.id, label: a.label, primary: !!a.primary, input: 'value', keyed: false, min: a.needsValue.min, max: a.needsValue.max, value: a.needsValue.value }
       : {
           id: a.id, label: a.label, primary: !!a.primary, input: a.needsText ? 'text' : 'none',
-          keyed: !a.needsText && a !== pick && !UNKEYED.has(a.id),
+          // By its verb: push-stack:3 and push-single:api are pushes too.
+          keyed: !a.needsText && a !== pick && !UNKEYED.has(a.id.split(':')[0]!),
         }),
   }
 }

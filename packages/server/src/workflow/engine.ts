@@ -753,14 +753,14 @@ function act(t: Ticket, e: Extract<EngineEvent, { type: 'action' }>, env: Engine
       argPr!.paused = false
       argPr!.lastActivity = env.now
       return null
-    case 'push':
-      pr!.pushAllowed = true
-      log(t, env, pr!.index, 'user', 'push and open the PR')
+    case 'push-all':
+    case 'push-stack': {
+      // Every PR of the lane(s) that is not up yet, or was rebased since; schedule pushes them bottom up.
+      const lanes = verb === 'push-all' ? lanesToPush(t) : [prOf(t, Number(arg))!]
+      for (const root of lanes) for (const p of lanePrs(t, root.index)) if (!atLeast(p, 'pushed') || p.flags.repush) p.pushAllowed = true
+      log(t, env, null, 'user', verb === 'push-all' ? 'push every PR' : `push the lane from ${t.localKey}-${arg}`)
       return null
-    case 'push-stack':
-      for (const p of lanePrs(t, Number(arg))) if (!atLeast(p, 'pushed') || p.flags.repush) p.pushAllowed = true
-      log(t, env, null, 'user', `push the stack from PR ${arg}`)
-      return null
+    }
     case 'merged':
       return apply(t, { type: 'merged', pr: Number(arg) }, env, out)
     case 'route': {
@@ -793,10 +793,11 @@ function act(t: Ticket, e: Extract<EngineEvent, { type: 'action' }>, env: Engine
       return null
     }
     case 'push-single': {
-      const c = t.combined[card.repo!]!
+      const repo = arg!
+      const c = t.combined[repo]!
       c.onOrigin = 'pushing'
-      out.push({ do: 'pushCombined', repo: card.repo!, sha: t.integration[card.repo!]!.sha!, expect: c.pushedSha ?? null })
-      log(t, env, null, 'user', `push the ${card.repo} single PR`)
+      out.push({ do: 'pushCombined', repo, sha: t.integration[repo]!.sha!, expect: c.pushedSha ?? null })
+      log(t, env, null, 'user', `push the ${repo} single PR`)
       return null
     }
     case 'rebase': {
@@ -1127,7 +1128,7 @@ export function cardsFor(t: Ticket): CardSpec[] {
     cards.push({
       id: `${t.id}:built:${t.prs.map((p) => `${p.index}.${(p.headSha ?? '').slice(0, 7)}`).join('-')}`, kind: 'built',
       title: `${t.localKey} is built: look it over`, body: builtBody(t),
-      actions: [{ id: 'change', label: 'Change…', needsText: true, primary: true }],
+      actions: [{ id: 'change', label: 'Change…', needsText: true, primary: true }, ...pushActions(t)],
     })
   }
 
@@ -1203,42 +1204,9 @@ export function cardsFor(t: Ticket): CardSpec[] {
         })
       }
     }
-    if (pushable(t, pr) && !pr.pushAllowed && pr.work === 'idle') {
-      // Which branch goes where, said in full: the push is the one step that leaves the machine.
-      const into = pushBase(t, pr)
-      const below = parentOf(t, pr)
-      const where = `\`${pr.branch}\` (${repoOf(t, pr)?.id ?? '?'})`
-      const target = `\`${into}\`${below ? ` (${t.localKey}-${below.index})` : ''}`
-      cards.push(pr.flags.repush
-        ? {
-          id: `${t.id}:push:${pr.index}`, kind: 'push', prIndex: pr.index, title: `${key} ${title}: push the rebased branch`,
-          body: `Restacked${pr.prUrl ? ` (${pr.prUrl})` : ''} and its tests pass. Pushing updates ${where} on origin with --force-with-lease ` +
-            `and points its PR at ${target}.`,
-          actions: [{ id: 'push', label: 'Push', primary: true }],
-        }
-        : {
-          id: `${t.id}:push:${pr.index}`, kind: 'push', prIndex: pr.index, title: `${key} ${title} is ready to push`,
-          body: `Reviewed, and its whole lane passes. Pushing sends ${where} to origin and opens a draft PR into ${target}.`,
-          actions: [{ id: 'push', label: 'Push & open PR', primary: true }],
-        })
-    }
   }
   for (const [repo, c] of Object.entries(t.combined)) {
     const all = t.prs.filter((p) => c.units.includes(p.index))
-    const open = all.filter((p) => p.status !== 'merged')
-    if (t.strategy === 'single' && c.status !== 'merged' && c.onOrigin !== 'pushing' && open.length &&
-      open.every((p) => atLeast(p, 'review-clean') && !p.restack && p.work === 'idle' && !p.reviewing) &&
-      integrationPassing(t, repo) && t.integration[repo]!.sha !== c.pushedSha) {
-      const again = !!c.pushedSha
-      cards.push({
-        id: `${t.id}:single:${repo}:${(t.integration[repo]!.sha ?? '').slice(0, 12)}`, kind: 'push', repo,
-        title: again ? `${repo}: update the single PR` : `${repo}: push the single PR`,
-        body: (again ? `Assembled again on the moved base. Pushing replaces ${c.branch} (only if it is still what tring pushed).`
-          : `${c.commits.length} commit(s) on ${c.branch}, one per unit, tested together. Pushing opens a draft PR into ${c.base}.`) +
-          `\n\n${c.commits.map((x) => `- ${x.sha.slice(0, 8)} ${t.localKey}-${x.unit}${x.verified ? '' : ' (checked by the integration check)'}`).join('\n')}`,
-        actions: [{ id: 'push-single', label: again ? 'Push update' : 'Push & open PR', primary: true }],
-      })
-    }
     if (t.strategy === 'independent' && c.status === 'local' && c.onOrigin === true && all.length && all.every((p) => p.status === 'merged')) {
       cards.push({
         id: `${t.id}:final:${repo}`, kind: 'push', repo, title: `Open the final PR for ${repo}`,
@@ -1285,12 +1253,6 @@ function featureCard(t: Ticket): CardSpec {
   if (t.phase === 'done' || t.phase === 'abandoned') actions.push({ id: 'cleanup', label: 'Clean up…' })
   if (t.phase !== 'done' && t.phase !== 'abandoned') {
     actions.push({ id: 'agents', label: 'Agents', needsValue: { min: 4, max: 16, value: t.maxAgents } })
-    for (const root of t.prs.filter((p) => parentOf(t, p) === null && p.status !== 'merged')) {
-      const lane = lanePrs(t, root.index)
-      if (lane.some((p) => !atLeast(p, 'pushed')) && lane.every((p) => atLeast(p, 'review-clean')) && pushable(t, root)) {
-        actions.push({ id: `push-stack:${root.index}`, label: `Push stack from ${t.localKey}-${root.index}` })
-      }
-    }
     for (const p of t.prs) {
       if (p.status === 'pushed' && t.strategy !== 'single') actions.push({ id: `merged:${p.index}`, label: `Mark ${t.localKey}-${p.index} merged` })
     }
@@ -1529,9 +1491,46 @@ function built(t: Ticket): boolean {
   if (t.phase !== 'integrating' || !t.prs.length) return false
   if (t.prs.some((p) => p.work !== 'idle' || p.reviewing || p.restack || p.changes?.length || p.flags.blocked)) return false
   if (t.integrationCheck && t.repos.some((r) => unitsIn(t, r.id).length && !integrationPassing(t, r.id))) return false
-  return t.strategy === 'single'
-    ? Object.values(t.combined).some((c) => !c.pushedSha)
-    : t.prs.some((p) => !atLeast(p, 'pushed'))
+  // A lane that conflicts with its moved base cannot go up: Update its lanes first (feature card).
+  if (Object.values(t.baseMoved).some((m) => m.conflict)) return false
+  return pushActions(t).length > 0
+}
+
+/** The lanes with something still to push: each one's bottom PR. */
+function lanesToPush(t: Ticket): StackPr[] {
+  return t.prs.filter((p) => parentOf(t, p) === null && p.status !== 'merged' &&
+    lanePrs(t, p.index).some((x) => x.status !== 'merged' && (!atLeast(x, 'pushed') || x.flags.repush)))
+}
+
+/**
+ * The built card's pushes, the only way anything of the ticket leaves the
+ * machine: every lane at once, or one lane, or each repo's single PR.
+ */
+function pushActions(t: Ticket): CardAction[] {
+  if (t.strategy === 'single') {
+    return Object.entries(t.combined)
+      .filter(([repo, c]) => c.status !== 'merged' && c.onOrigin !== 'pushing' && integrationPassing(t, repo) && t.integration[repo]!.sha !== c.pushedSha)
+      .map(([repo, c]) => ({ id: `push-single:${repo}`, label: c.pushedSha ? `Push the ${repo} update` : `Push & open the ${repo} PR` }))
+  }
+  const lanes = lanesToPush(t)
+  if (!lanes.length) return []
+  return [
+    { id: 'push-all', label: lanes.length > 1 ? 'Push all & open PRs' : 'Push & open PRs' },
+    ...(lanes.length > 1 ? lanes.map((p): CardAction => ({ id: `push-stack:${p.index}`, label: `Push the lane from ${t.localKey}-${p.index}` })) : []),
+  ]
+}
+
+/** Where each PR goes when pushed: its branch, its repo, and what its PR targets. */
+function pushLines(t: Ticket): string[] {
+  if (t.strategy === 'single') {
+    return Object.entries(t.combined).filter(([, c]) => c.status !== 'merged').map(([repo, c]) =>
+      `- ${repo}: \`${c.branch}\` into \`${c.base}\`, one commit per unit${c.pushedSha ? ' (replaces what tring pushed before)' : ''}`)
+  }
+  return t.prs.filter((p) => p.status !== 'merged' && (!atLeast(p, 'pushed') || p.flags.repush)).map((p) => {
+    const below = parentOf(t, p)
+    return `- ${t.localKey}-${p.index}: \`${p.branch}\` (${repoOf(t, p)?.id ?? '?'}) into \`${pushBase(t, p)}\`${below ? ` (${t.localKey}-${below.index})` : ''}` +
+      (p.flags.repush ? `, rebased: updates ${p.prUrl ?? 'its PR'} with --force-with-lease` : '')
+  })
 }
 
 /** What the built card shows: what each PR does, and the calls the agents made that the user should check. */
@@ -1539,7 +1538,7 @@ function builtBody(t: Ticket): string {
   const decided = t.decisions.filter((d) => prOf(t, d.pr) && !atLeast(prOf(t, d.pr)!, 'merged'))
   return [
     `Every PR is reviewed${t.integrationCheck ? ' and passes together' : ''}. Nothing is pushed until you say. ` +
-      'Look it over, then say what to change (name the PR, e.g. ' + `${t.localKey}-${t.prs[0]!.index}), or push it from its card.`,
+      'Look it over, then say what to change (name the PR, e.g. ' + `${t.localKey}-${t.prs[0]!.index}), or push it from here.`,
     '',
     ...t.prs.map((p) => {
       const x = plannedOf(t, p)
@@ -1549,6 +1548,7 @@ function builtBody(t: Ticket): string {
       ? ['', '**Decided by the agents while building (check these):**', ...decided.map((d) => `- ${t.localKey}-${d.pr}: ${d.decision} (${d.why})`)]
       : ['', 'The agents made no calls of their own beyond the plan.']),
     ...(t.followUps.length ? ['', 'Follow-ups (already on the base):', ...t.followUps.map((f) => `- ${t.localKey}-${f.pr}: ${f.summary}`)] : []),
+    '', '**Pushing sends each branch to origin and opens a draft PR, lowest first:**', ...pushLines(t),
   ].join('\n')
 }
 

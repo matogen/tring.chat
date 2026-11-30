@@ -676,8 +676,11 @@ describe('WorkflowRunner: independent PRs and a final combined PR', () => {
     const r = await approvedAs('independent', true, fakeGit({ pushBranch: async (...a: unknown[]) => { pushed.push(a); return null } }))
     await r.store.update(r.ticket().id, (t) => {
       Object.assign(t.prs[0]!, { status: 'review-clean', work: 'idle', headSha: 'a1' })
+      t.phase = 'integrating'
       t.integration['api'] = { status: 'passing', base: 'b0', tips: { 1: 'a1' }, sha: 'm1', conflict: null, evidence: 'ok' }
     })
+    // Built: the built card is where it is pushed from, here by the orchestrator.
+    expect(cardsFor(r.ticket()).find((c) => c.kind === 'built')!.actions.map((a) => a.id)).toEqual(['change', 'push-all'])
     await r.runner.ticketAction({ ticket: 'CHV-9', action: 'push', pr: 1 })
     expect(pushed).toEqual([[ROOT, 'origin/develop', 'feature/CHV-9-orders']])
     expect(r.ticket().combined['api']!.onOrigin).toBe(true)

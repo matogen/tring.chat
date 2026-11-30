@@ -57,7 +57,7 @@ describe('/api/workflow', () => {
     const r = await rig()
     const res = await fetch(`${r.base}/api/workflow`, { headers: auth })
     expect(res.status).toBe(200)
-    expect(await res.json()).toMatchObject({ multiPr: false, maxAgents: 4, autoRestack: 'offer' })
+    expect(await res.json()).toMatchObject({ multiPr: false, maxAgents: 4, autoRestack: 'auto' })
   })
 
   it('switches the workflow on and answers with the settings as they now are', async () => {

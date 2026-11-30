@@ -732,7 +732,8 @@ view, and in it:
   onto the base (or, for a single PR, assembles one commit per unit) in a worktree of its
   own, and a read-only **integrator** runs every unit's tests and the full suite there.
   Pushes wait for it; a failure is a card that sends it to the unit that should fix it.
-- *Push* is yours to click. Coders push their units and tring opens each PR itself; a
+- *Push* is yours to click, on the built card once the whole ticket is built (below).
+  Coders push their units and tring opens each PR itself; a
   single PR tring pushes and opens on its own (see
   [Pull requests](#pull-requests-github-and-bitbucket)). You merge; tring follows the
   merge and CI, and keeps a stack's PRs pointed at the right base. When it is done,
@@ -740,8 +741,9 @@ view, and in it:
   and never forcing git.
 
 The rules are enforced, not just asked for: each tile runs `claude --permission-mode
-auto` with its own settings, and tring's hook denies an edit outside the PR's files, any
-push before you click Push, and any merge. Agents report through a `tring-stack` MCP
+auto` with its own settings, and tring's hook denies an edit outside the PR's files,
+leaving its own feature/bugfix/hotfix branch, a push of anything but that branch (or into
+its open PR before you click Push), and any merge. Agents report through a `tring-stack` MCP
 server that only their own token opens, and a "tests pass" counts only for a committed
 HEAD. At most *Agents per ticket* (4–16) work at once, and none start while the usage
 panel shows a limit at 90 % or more. The ticket's feature card (pinned at the top of the
@@ -761,15 +763,19 @@ You are asked things up front and shown the work at the end, not interrupted in 
    reviewers and integration checks decide from the evidence. The end of an agent's turn
    puts no card in the inbox. What still reaches you: a PR that is stuck, or that cannot
    go on without destroying or wasting work (`blocked`, with **Answer…**), held review
-   findings, an interface change, a restack, and a failed or conflicting integration
-   check, plus the permission prompts its agents' `--permission-mode auto` still asks
-   about.
-3. **Looking it over.** Once every PR is reviewed and passes together, and before
-   anything is pushed, a *built* card lists each PR and what it does, and every call the
-   agents made for you to check. **Change…** takes what to change in your words, naming
-   the PR (`CHV-2864-3: …`); the orchestrator's `ticket_action` *change*, or *tell* with
-   a PR, does the same. That PR's coder makes it, then it is tested and reviewed again,
-   and the PRs on it are restacked without asking. Then push from the push cards.
+   findings, an interface change, and a failed or conflicting integration check, plus the
+   permission prompts its agents' `--permission-mode auto` still asks about. A PR whose
+   lower PR moved is restacked without asking (Settings → Workflow → *When a lower PR
+   changes*: auto, the default).
+3. **Looking it over, then pushing.** Once every PR is reviewed and passes together, and
+   before anything is pushed, a *built* card lists each PR and what it does, every call
+   the agents made for you to check, and where each branch goes when pushed.
+   **Change…** takes what to change in your words, naming the PR (`CHV-2864-3: …`); the
+   orchestrator's `ticket_action` *change*, or *tell* with a PR, does the same. That PR's
+   coder makes it, then it is tested and reviewed again, and the PRs on it are restacked
+   without asking. **Push all & open PRs** (or one lane, or for a single PR each repo's)
+   is the only way anything of the ticket leaves your machine; a pushed PR rebased later
+   comes back to this card for its push.
 
 Settings → Workflow also sets the default strategy, the final combined PR for independent
 PRs, the integration check, and a model and effort for each role (planner, coders,
