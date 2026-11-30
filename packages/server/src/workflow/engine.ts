@@ -279,6 +279,13 @@ function housekeep(t: Ticket, env: EngineEnv): void {
       log(t, env, pr.index, 'tring', `restacking ${keyOf(t, pr.index)} onto what it sits on (restacks are automatic)`)
     }
   }
+  // Later means later, not never: a restack put off is done once STALL_MS has passed (one put off before this rule, at once).
+  for (const pr of t.prs) {
+    const r = pr.restack
+    if (!r || r.approved || !r.deferred || pr.status === 'merged' || env.now - (r.at ?? 0) < STALL_MS) continue
+    pr.restack = { from: r.from, approved: true, deferred: false }
+    log(t, env, pr.index, 'tring', `restacking ${keyOf(t, pr.index)}: it was put off with Later`)
+  }
   for (const [repo, m] of Object.entries(t.baseMoved)) if (m.commits > 0) updateLanes(t, repo, env)
   for (const pr of t.prs) {
     if (!pr.paused) continue
@@ -1005,6 +1012,8 @@ function act(t: Ticket, e: Extract<EngineEvent, { type: 'action' }>, env: Engine
       return null
     case 'later':
       pr!.restack!.deferred = true
+      pr!.restack!.at = env.now
+      log(t, env, pr!.index, 'user', `restack later: tring does it in ${Math.round(STALL_MS / 60_000)} minutes`)
       return null
     case 'pick':
     case 'other':

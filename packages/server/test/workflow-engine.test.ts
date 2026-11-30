@@ -552,14 +552,18 @@ describe('stack engine: restacks', () => {
     expect(jobs(r.pass(1, 'a3').commands)).toContainEqual({ pr: 2, job: 'restack' })
   })
 
-  it('hides a restack put off until the PR below moves again', () => {
+  it('puts a restack off for a few minutes with Later, then does it by itself', () => {
     const r = stacked()
+    r.pr(2).work = 'idle' // between jobs
     r.send({ type: 'headMoved', pr: 1, sha: 'a9' })
     r.click('restack', 'later', { pr: 2 })
     expect(r.card('restack', 2)).toBeUndefined()
-    r.send({ type: 'headMoved', pr: 1, sha: 'a10' })
-    expect(r.card('restack', 2)).toBeDefined()
+    expect(jobs(r.send({ type: 'tick' }).commands)).toEqual([])
+    r.advance(STALL_MS + 1)
+    expect(jobs(r.send({ type: 'tick' }).commands)).toEqual([{ pr: 2, job: 'restack' }])
+    expect(r.t.log.map((l) => l.text)).toContain('restacking CHV-1-2: it was put off with Later')
   })
+
 })
 
 describe('stack engine: when things go wrong', () => {
