@@ -37,7 +37,7 @@ import { realGit } from './git-worktrees.ts'
 import { WorkflowSettingsStore } from './workflow/settings.ts'
 import { TicketStore } from './workflow/tickets.ts'
 import { StackGit } from './workflow/git.ts'
-import { Forge, bitbucketCreds } from './workflow/forge.ts'
+import { Forge, bitbucketCreds, bitbucketCredsOrGit } from './workflow/forge.ts'
 import { WorkflowRunner } from './workflow/runner.ts'
 import type { Limit } from './usage.ts'
 
@@ -263,6 +263,8 @@ async function main(): Promise<void> {
   /** Redraws the workflow's cards when a ticket changes; set once the inbox can show them. */
   let onTickets: () => void = () => {}
   const mcpScript = bundledScript(here, 'tring-mcp', existsSync)
+  // Its Bitbucket token is read at each call (env, bitbucket.json, then git's credential helper): never logged.
+  const forge = new Forge({ bitbucket: () => bitbucketCredsOrGit(configDir) })
   const runner = new WorkflowRunner({
     store: tickets,
     settings: workflow,
@@ -283,7 +285,7 @@ async function main(): Promise<void> {
     mcpScript,
     node: process.execPath,
     onChange: () => onTickets(),
-    forge: new Forge({ bitbucket: () => bitbucketCreds(configDir) }),
+    forge,
   })
   await runner.load()
   runner.start()
@@ -375,6 +377,7 @@ async function main(): Promise<void> {
       },
     },
     forges: () => ({ bitbucket: bitbucketCreds(configDir) !== null, file: path.join(configDir, 'bitbucket.json') }),
+    forgeCheck: async () => ({ bitbucket: await forge.bitbucketUser() }),
     stack: runner,
     gate: (id, tool, input) => runner.gate(id, tool, input),
     onHook: (id) => runner.onHook(id),

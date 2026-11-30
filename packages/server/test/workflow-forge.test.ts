@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest'
 import { mkdtemp, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { Forge, bitbucketCreds, parseOrigin, type BitbucketCreds } from '../src/workflow/forge.ts'
+import { Forge, bitbucketCreds, bitbucketCredsOrGit, parseOrigin, type BitbucketCreds } from '../src/workflow/forge.ts'
 
 /** gh, answering with `out` (JSON unless a string), and remembering what it was asked. */
 function gh(out: unknown, fail = false) {
@@ -57,16 +57,16 @@ describe('parseOrigin', () => {
 })
 
 describe('Forge on GitHub, through gh', () => {
-  it('reads a PR\'s state and its checks', async () => {
+  it('reads a PR\'s state, its checks and what it targets', async () => {
     const { forge, asked } = gh({
-      state: 'OPEN',
+      state: 'OPEN', baseRefName: 'feat/CHV-9-1-table',
       statusCheckRollup: [
         { __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'SUCCESS' },
         { __typename: 'StatusContext', state: 'SUCCESS' },
       ],
     })
-    expect(await forge.pr('https://github.com/o/r/pull/12')).toEqual({ state: 'open', ci: 'green' })
-    expect(asked).toEqual([['pr', 'view', 'https://github.com/o/r/pull/12', '--json', 'state,statusCheckRollup']])
+    expect(await forge.pr('https://github.com/o/r/pull/12')).toEqual({ state: 'open', ci: 'green', into: 'feat/CHV-9-1-table' })
+    expect(asked).toEqual([['pr', 'view', 'https://github.com/o/r/pull/12', '--json', 'state,statusCheckRollup,baseRefName']])
   })
 
   it('calls CI red on any failure and pending while anything runs', async () => {
@@ -105,17 +105,55 @@ describe('Forge on GitHub, through gh', () => {
 })
 
 describe('Forge on Bitbucket Cloud, through its REST API', () => {
-  it('opens a draft PR from the branch to the one below, with the token as a bearer', async () => {
-    const { forge, calls } = bitbucket({ [`POST ${API}/pullrequests`]: { status: 201, json: { id: 42, links: { html: { href: PR_URL } } } } })
+  it('opens a PR from the branch to the one below, with the token as a bearer, when the branch has none open', async () => {
+    const { forge, calls } = bitbucket({
+      [`GET ${API}/pullrequests`]: { json: { values: [] } },
+      [`POST ${API}/pullrequests`]: { status: 201, json: { id: 42, links: { html: { href: PR_URL } } } },
+    })
     const r = await forge.open({ origin: 'https://someone@bitbucket.org/matogen/cypherview.git', head: 'feature/CHV-9-2-api', base: 'feature/CHV-9-1-table', title: 'API', body: 'Part 2.' })
     expect(r).toEqual({ url: PR_URL })
-    expect(calls).toEqual([{
+    expect(decodeURIComponent(calls[0]!.url)).toContain('q=source.branch.name="feature/CHV-9-2-api" AND state="OPEN"')
+    expect(calls[1]).toEqual({
       method: 'POST', url: `https://api.bitbucket.org${API}/pullrequests`, auth: 'Bearer tok-123',
       body: {
-        title: 'API', description: 'Part 2.', draft: true, close_source_branch: false,
+        title: 'API', description: 'Part 2.', draft: false, close_source_branch: false,
         source: { branch: { name: 'feature/CHV-9-2-api' } }, destination: { branch: { name: 'feature/CHV-9-1-table' } },
       },
-    }])
+    })
+  })
+
+  it('keeps the PR a branch already has open, pointing it where it should go, rather than opening a second', async () => {
+    const { forge, calls } = bitbucket({
+      [`GET ${API}/pullrequests`]: { json: { values: [{ links: { html: { href: PR_URL } }, destination: { branch: { name: 'develop' } } }] } },
+      [`GET ${API}/pullrequests/42`]: { json: { state: 'OPEN', title: 'API' } },
+      [`PUT ${API}/pullrequests/42`]: { json: { id: 42 } },
+    })
+    const r = await forge.open({ origin: 'git@bitbucket.org:matogen/cypherview.git', head: 'feature/CHV-9-2-api', base: 'feature/CHV-9-1-table', title: 'API', body: 'b' })
+    expect(r).toEqual({ url: PR_URL })
+    expect(calls.map((c) => c.method)).toEqual(['GET', 'GET', 'PUT'])
+    expect(calls[2]!.body).toMatchObject({ destination: { branch: { name: 'feature/CHV-9-1-table' } } })
+  })
+
+  it('merges a PR with a merge commit, keeping its branch, and reads what a PR targets and the repo\'s main branch', async () => {
+    const { forge, calls } = bitbucket({
+      [`POST ${API}/pullrequests/42/merge`]: { json: { state: 'MERGED' } },
+      [`GET ${API}/pullrequests/42`]: { json: { state: 'OPEN', destination: { branch: { name: 'feature/CHV-9-1-table' } } } },
+      [`GET ${API}/pullrequests/42/statuses`]: { json: { values: [] } },
+      [`GET ${API}`]: { json: { mainbranch: { name: 'develop' } } },
+    })
+    expect(await forge.merge(PR_URL, 'Merge CHV-9-2 into feature/CHV-9-1-table')).toBeNull()
+    expect(calls[0]).toMatchObject({ method: 'POST', body: { merge_strategy: 'merge_commit', close_source_branch: false } })
+    expect(await forge.pr(PR_URL)).toEqual({ state: 'open', ci: null, into: 'feature/CHV-9-1-table' })
+    expect(await forge.mainBranch('git@bitbucket.org:matogen/cypherview.git')).toBe('develop')
+  })
+
+  it('says who it is connected as, and where the token came from, never the token', async () => {
+    const { forge, calls } = bitbucket({ 'GET /2.0/user': { json: { display_name: 'Ruan N', username: 'ruan' } } }, { token: 'tok-123', email: 'me@x', from: 'env' })
+    const who = await forge.bitbucketUser()
+    expect(who).toEqual({ user: 'Ruan N', from: 'environment' })
+    expect(calls[0]!.url).toBe('https://api.bitbucket.org/2.0/user')
+    expect(JSON.stringify(who)).not.toContain('tok-123')
+    expect(await bitbucket({}, null).forge.bitbucketUser()).toEqual({ error: expect.stringMatching(/BITBUCKET_EMAIL and BITBUCKET_API_TOKEN/) })
   })
 
   it('uses basic auth when an Atlassian account email is given with the token', async () => {
@@ -170,7 +208,7 @@ describe('Forge on Bitbucket Cloud, through its REST API', () => {
   })
 
   it('says what the token lacks when Bitbucket refuses it, and never echoes the token', async () => {
-    const { forge } = bitbucket({ [`POST ${API}/pullrequests`]: { status: 403, json: { error: { message: 'scope missing' } } } })
+    const { forge } = bitbucket({ [`GET ${API}/pullrequests`]: { status: 403, json: { error: { message: 'scope missing' } } } })
     const r = await forge.open({ origin: 'git@bitbucket.org:matogen/cypherview.git', head: 'feature/x', base: 'develop', title: 't', body: 'b' })
     expect('error' in r && r.error).toMatch(/write:pullrequest:bitbucket/)
     expect(JSON.stringify(r)).not.toContain('tok-123')
@@ -192,13 +230,26 @@ describe('Forge on Bitbucket Cloud, through its REST API', () => {
 })
 
 describe('bitbucketCreds', () => {
-  it('reads the token from bitbucket.json in the config dir, or from the environment', async () => {
+  it('reads BITBUCKET_EMAIL and BITBUCKET_API_TOKEN first, then bitbucket.json, then TRING_BITBUCKET_*', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'tring-bb-'))
     expect(bitbucketCreds(dir, {})).toBeNull()
-    expect(bitbucketCreds(dir, { TRING_BITBUCKET_TOKEN: ' env-tok ', TRING_BITBUCKET_EMAIL: 'e@x' })).toEqual({ token: 'env-tok', email: 'e@x' })
+    expect(bitbucketCreds(dir, { TRING_BITBUCKET_TOKEN: ' env-tok ', TRING_BITBUCKET_EMAIL: 'e@x' })).toEqual({ token: 'env-tok', email: 'e@x', from: 'env' })
     await writeFile(path.join(dir, 'bitbucket.json'), JSON.stringify({ token: 'file-tok' }))
-    expect(bitbucketCreds(dir, { TRING_BITBUCKET_TOKEN: 'env-tok' })).toEqual({ token: 'file-tok' })
+    expect(bitbucketCreds(dir, { TRING_BITBUCKET_TOKEN: 'env-tok' })).toEqual({ token: 'file-tok', from: 'file' })
+    expect(bitbucketCreds(dir, { BITBUCKET_API_TOKEN: 'api-tok', BITBUCKET_EMAIL: 'me@x' })).toEqual({ token: 'api-tok', email: 'me@x', from: 'env' })
     await writeFile(path.join(dir, 'bitbucket.json'), 'not json')
     expect(bitbucketCreds(dir, {})).toBeNull()
   })
+
+  it('falls back to git\'s credential helper for bitbucket.org, and asks it once in a while, not on every call', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'tring-bb-'))
+    let asked = 0
+    const fill = async () => { asked++; return { username: 'me@x', password: 'git-tok' } }
+    expect(await bitbucketCredsOrGit(dir, {}, fill, 1_000)).toEqual({ token: 'git-tok', email: 'me@x', from: 'git' })
+    await bitbucketCredsOrGit(dir, {}, fill, 2_000)
+    expect(asked).toBe(1)
+    // A token of its own wins over git's.
+    expect(await bitbucketCredsOrGit(dir, { BITBUCKET_API_TOKEN: 'api-tok' }, fill, 3_000)).toMatchObject({ token: 'api-tok' })
+  })
+
 })

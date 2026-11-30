@@ -835,6 +835,57 @@ describe('WorkflowRunner: independent PRs and a final combined PR', () => {
     expect(r.tile('CHV-9-1')?.typed.join('\n') ?? '').not.toMatch(/git push/)
   })
 
+  it('never pushes over commits on origin it did not push itself (a merge made on the forge)', async () => {
+    const pushed: unknown[] = []
+    const r = await approvedAs('independent', false, fakeGit({
+      pushBranch: async (...a: unknown[]) => { pushed.push(a); return null },
+      remoteHead: async () => 'someone-elses', contains: async () => false,
+    }), { retarget: async () => null, pr: async () => null })
+    await r.store.update(r.ticket().id, (t) => {
+      Object.assign(t.prs[0]!, { status: 'pushed', work: 'idle', headSha: 'a2', pushedSha: 'a1', prUrl: 'https://bitbucket.org/matogen/api/pull-requests/3', flags: { ...t.prs[0]!.flags, repush: true } })
+      t.phase = 'integrating'
+      t.integration['api'] = { status: 'passing', base: 'b0', tips: { 1: 'a2' }, sha: 'm1', conflict: null, evidence: 'ok' }
+    })
+    await r.runner.run(r.ticket().id, { type: 'tick' })
+    await new Promise((res) => setTimeout(res, 50))
+    expect(pushed).toEqual([])
+    expect(r.ticket().prs[0]!.flags.blocked).toMatch(/has commits tring did not push/)
+  })
+
+  it('merges a stacked PR only into the lane below, never into a main line, and brings that lane up to origin', async () => {
+    const merged: string[] = []
+    const forwarded: unknown[] = []
+    let into = 'feature/CHV-9-1-table'
+    const r = await approved()
+    const git = (r.runner as unknown as { d: { git: StackGit } }).d.git as unknown as Record<string, unknown>
+    git['fastForward'] = async (...a: unknown[]) => { forwarded.push(a); return null }
+    git['resolve'] = async () => 'merged-head'
+    const forge = (r.runner as unknown as { forge: Record<string, unknown> }).forge
+    forge['pr'] = async () => ({ state: 'open', ci: null, into })
+    forge['merge'] = async (url: string) => { merged.push(url); return null }
+    forge['mainBranch'] = async () => 'develop'
+    const pushedPr = (n: number, sha: string) => ({ status: 'pushed', work: 'idle', reviewing: false, headSha: sha, pushedSha: sha, prUrl: `https://bitbucket.org/matogen/api/pull-requests/${n}` })
+    await r.store.update(r.ticket().id, (t) => {
+      Object.assign(t.prs[0]!, pushedPr(1, 'a1'))
+      Object.assign(t.prs[1]!, pushedPr(2, 'b1'))
+      t.phase = 'integrating'
+      t.integration['api'] = { status: 'passing', base: 'b0', tips: { 2: 'b1' }, sha: 'm1', conflict: null, evidence: 'ok' }
+    })
+    await r.runner.run(r.ticket().id, { type: 'tick' })
+    await new Promise((res) => setTimeout(res, 50))
+    expect(merged).toEqual(['https://bitbucket.org/matogen/api/pull-requests/2'])
+    expect(forwarded).toEqual([[r.ticket().prs[0]!.worktree, 'merged-head']])
+    expect(r.ticket().prs[1]).toMatchObject({ status: 'merged', mergedInto: 1 })
+    expect(r.ticket().prs[0]).toMatchObject({ headSha: 'merged-head', pushedSha: 'merged-head', status: 'pushed' })
+    // Whatever the engine asks, a PR whose target is a main line is never merged by tring.
+    into = 'develop'
+    await r.store.update(r.ticket().id, (t) => { Object.assign(t.prs[1]!, pushedPr(2, 'b2'), { mergedInto: null }) })
+    await (r.runner as unknown as { mergeLane: (t: unknown, i: number, into: number | null, target: string) => Promise<void> })
+      .mergeLane.call(r.runner, r.ticket(), 2, 1, 'feature/CHV-9-1-table')
+      .catch(() => {})
+    expect(merged).toHaveLength(1)
+  })
+
   it('pushes a rebased lane over what origin has with a lease, and refuses a branch that is not the ticket\'s', async () => {
     const pushed: unknown[] = []
     const r = await approvedAs('independent', false, fakeGit({

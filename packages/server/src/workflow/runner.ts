@@ -13,7 +13,7 @@ import { coderBrief, integratorBrief, jobText, noteText, plannerBrief, reminderT
 import { built, cancelWarning, cardsFor, checklist, leased, NOT_RUNNING, openQuestion, prOf, pushBase, step, waitingOn, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
 import { HeadWatcher, type StackGit } from './git.ts'
 import { matches } from './plan.ts'
-import { pushRefusal } from './guard.ts'
+import { mergeRefusal, pushRefusal } from './guard.ts'
 import { toolsFor, type Role } from './stack-tools.ts'
 import { localKeyOf, renderTicket, safeName, type TicketStore } from './tickets.ts'
 
@@ -75,7 +75,7 @@ export interface RunnerDeps {
   /** The tickets changed: cards and the stack view are redrawn. */
   onChange?: () => void
   /** Opens and retargets PRs, and reads their merges and CI: gh on GitHub, the REST API on Bitbucket. */
-  forge?: Pick<Forge, 'pr' | 'open' | 'retarget'>
+  forge?: Pick<Forge, 'pr' | 'open' | 'retarget'> & Partial<Pick<Forge, 'merge' | 'mainBranch'>>
   /** How long a repo's lanes must hold still before its integration check runs; INTEGRATION_SETTLE_MS by default. */
   integrationSettleMs?: number
 }
@@ -183,7 +183,7 @@ export class WorkflowRunner implements WorkflowTools {
   private lastForge = 0
   /** Each repo's base head as last told to the engine, by `ticket:repo`: a fetch that finds it unchanged says nothing. */
   private readonly baseHeads = new Map<string, string>()
-  private readonly forge: Pick<Forge, 'pr' | 'open' | 'retarget'>
+  private readonly forge: Pick<Forge, 'pr' | 'open' | 'retarget'> & Partial<Pick<Forge, 'merge' | 'mainBranch'>>
 
   constructor(private readonly d: RunnerDeps) {
     this.forge = d.forge ?? new Forge()
@@ -240,7 +240,7 @@ export class WorkflowRunner implements WorkflowTools {
       now: this.now,
       settings: {
         requireFreshReview: s.requireFreshReview, autoRestack: s.autoRestack, integrationCheck: s.integrationCheck,
-        defaultStrategy: s.defaultStrategy, combinedPr: s.combinedPr,
+        defaultStrategy: s.defaultStrategy, combinedPr: s.combinedPr, autoMerge: s.autoMerge ?? true,
       },
       quotaHigh: this.d.quotaHigh(),
       repoIdForPath: (p) => path.basename(p),
@@ -329,6 +329,7 @@ export class WorkflowRunner implements WorkflowTools {
       }
       case 'integrate': return this.integrate(t, c.repo, c.base, c.tips, c.assemble)
       case 'pushLane': return this.pushLane(t, c.pr, c.sha, c.base)
+      case 'mergeLane': return this.mergeLane(t, c.pr, c.into, c.target)
       case 'pushCombined': {
         const repo = t.repos.find((x) => x.id === c.repo)!
         const combined = t.combined[c.repo]!
@@ -431,6 +432,11 @@ export class WorkflowRunner implements WorkflowTools {
     if (refused) { await done({ error: refused }); return }
     const there = await this.d.git.remoteHead(repo.root, pr.branch)
     if (there === undefined) { await done({ error: 'could not ask origin what it has of the branch' }); return }
+    // Over a rebase of what tring pushed itself, yes; over commits someone else put there (a merge on the forge), never.
+    if (there && pr.pushedSha && there !== pr.pushedSha && !await this.d.git.contains(repo.root, sha, there)) {
+      await done({ error: `origin's ${pr.branch} has commits tring did not push (${there.slice(0, 8)}): fetch them into the lane first` })
+      return
+    }
     if (there !== sha) {
       const err = await this.d.git.pushBranch(repo.root, sha, pr.branch, there)
       if (err) { await done({ error: err }); return }
@@ -449,6 +455,41 @@ export class WorkflowRunner implements WorkflowTools {
       ? await this.forge.open({ origin, head: pr.branch, base, title: `${t.key ?? t.localKey}: ${planned?.title ?? key}`, body: prBody(t, pr) })
       : { error: `${repo.id} has no origin remote` }
     await done('url' in opened ? { url: opened.url } : { url: opened.link ?? null, byHand: true })
+  }
+
+  /**
+   * Merges a lane's PR on the forge, only into a branch the ticket made (guard.ts,
+   * against the PR's own target as the forge says it), then brings the lane below
+   * up to what origin has now, so nothing tring pushes later drops the merge.
+   */
+  private async mergeLane(t: Ticket, index: number, into: number | null, target: string): Promise<void> {
+    const pr = prOf(t, index)!
+    const repo = this.repoOf(t, pr)!
+    const done = (r: { head?: string | null; error?: string }): Promise<string | null> => this.apply(t.id, { type: 'laneMerged', pr: index, into, ...r })
+    if (!pr.prUrl || !isPrUrl(pr.prUrl) || !this.forge.merge) { await done({ error: 'its PR is not one tring can merge (opened by hand, or no forge token)' }); return }
+    const st = await this.forge.pr(pr.prUrl)
+    if (!st) { await done({ error: 'the forge did not say what the PR targets' }); return }
+    const dest = st.into ?? target
+    const origin = await this.d.git.originUrl(repo.root)
+    const main = (origin && this.forge.mainBranch ? await this.forge.mainBranch(origin) : null) ?? await this.d.git.defaultBranch(repo.root)
+    const refused = mergeRefusal(t, repo.id, dest, main) ?? (dest !== target ? `its PR targets ${dest}, not ${target}` : null)
+    if (refused) { await done({ error: refused }); return }
+    if (st.state !== 'merged') {
+      const err = await this.forge.merge(pr.prUrl, `Merge ${localKeyOf(t, index)} into ${target}`)
+      if (err) { await done({ error: err }); return }
+    }
+    let head: string | null = null
+    const below = into !== null ? prOf(t, into) : undefined
+    if (below) {
+      await this.d.git.fetchBase(repo.root, target, `origin/${target}`)
+      const there = await this.d.git.resolve(repo.root, `origin/${target}`)
+      if (there && below.worktree) {
+        const err = await this.d.git.fastForward(below.worktree, there)
+        if (err) await this.d.store.update(t.id, (x) => { x.log.push({ at: this.now, pr: into, who: 'tring', text: `could not bring ${below.branch} up to origin after the merge: ${err}` }) })
+        else head = there
+      }
+    }
+    await done({ head })
   }
 
   /* ---------- tiles ---------- */
@@ -863,7 +904,11 @@ export class WorkflowRunner implements WorkflowTools {
         await this.d.store.update(t.id, (x) => { x.ci = { ...(x.ci ?? {}), [p.index]: ci } })
         this.d.onChange?.()
       }
-      if (st.state === 'merged') await this.run(t.id, { type: 'merged', pr: p.index })
+      if (st.state === 'merged') {
+        // Into another of the ticket's lanes (a stacked PR merged on the forge): what sat on it sits on that one now.
+        const below = st.into ? t.prs.find((x) => x.branch === st.into && x.index !== p.index) : undefined
+        await this.run(t.id, { type: 'merged', pr: p.index, ...(below ? { into: below.index } : {}) })
+      }
     }
     for (const [repoId, c] of Object.entries(this.d.store.get(t.id)?.combined ?? {})) {
       if (c.status !== 'pushed') continue

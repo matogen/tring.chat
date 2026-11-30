@@ -101,6 +101,8 @@ export type EngineEvent =
   | { type: 'merged'; pr: number; into?: number | null }
   /** tring pushed a lane's branch (and opened or pointed its PR: url), or could not (error). */
   | { type: 'lanePushed'; pr: number; sha: string; url?: string | null; byHand?: boolean; error?: string }
+  /** tring merged a lane's PR (into the PR below: its branch is at `head` now), or could not (error). */
+  | { type: 'laneMerged'; pr: number; into: number | null; head?: string | null; error?: string }
   | { type: 'tileClosed'; role: 'coder'; pr: number }
   | { type: 'activity'; pr: number }
   /**
@@ -120,7 +122,7 @@ export type IntegrationResult =
 
 export interface EngineEnv {
   now: number
-  settings: Pick<WorkflowSettings, 'requireFreshReview' | 'autoRestack' | 'integrationCheck' | 'defaultStrategy' | 'combinedPr'>
+  settings: Pick<WorkflowSettings, 'requireFreshReview' | 'autoRestack' | 'integrationCheck' | 'defaultStrategy' | 'combinedPr'> & { autoMerge?: boolean }
   /** Claude usage is past 90 %: no new agent starts. */
   quotaHigh: boolean
   repoIdForPath: (path: string) => string
@@ -193,6 +195,11 @@ export type Command =
    * `base`, or points the one it has there. Guarded in the runner (guard.ts).
    */
   | { do: 'pushLane'; pr: number; sha: string; base: string }
+  /**
+   * Merge a lane's PR into `target`: the branch of the PR below it (`into`), or
+   * the ticket's feature branch (into null). The runner checks guard.ts first.
+   */
+  | { do: 'mergeLane'; pr: number; into: number | null; target: string }
   /** Push the combined PR's feature branch to origin, made from `from` on origin. */
   | { do: 'prepareCombined'; repo: string; from: string }
   /** Open the final PR: the combined PR's branch into its base. */
@@ -539,10 +546,30 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       }
       pr.status = 'pushed'
       pr.pushedSha = e.sha
+      pr.mergeFailed = null
       pr.flags.repush = false
       if (e.url) pr.prUrl = e.url
       log(t, env, pr.index, 'tring', `pushed ${pr.branch} (${e.sha.slice(0, 8)})${e.url ? (e.byHand ? `; open its PR: ${e.url}` : `: ${e.url}`) : ''}`)
       if (pr.coder) out.push({ do: 'closeCoder', pr: pr.index })
+      return null
+    }
+
+    case 'laneMerged': {
+      const pr = prOf(t, e.pr)
+      if (!pr || pr.work !== 'merging') return 'no merge was under way'
+      pr.work = 'idle'
+      if (e.error) {
+        pr.mergeFailed = e.error
+        log(t, env, pr.index, 'tring', `could not merge ${keyOf(t, pr.index)}: ${e.error}`)
+        return null
+      }
+      pr.status = 'merged'
+      pr.mergedInto = e.into
+      const below = e.into != null ? prOf(t, e.into) : undefined
+      if (below && e.head) { below.headSha = e.head; below.pushedSha = e.head }
+      log(t, env, pr.index, 'tring', `merged ${keyOf(t, pr.index)} into ${below ? keyOf(t, below.index) : t.combined[plannedOf(t, pr)?.repo ?? '']?.branch ?? 'its target'}`)
+      if (pr.coder) out.push({ do: 'closeCoder', pr: pr.index })
+      landed(t, out)
       return null
     }
 
@@ -1253,6 +1280,38 @@ function autoPush(t: Ticket, env: EngineEnv, out: Command[]): void {
   }
 }
 
+/**
+ * Merges a repo's stacked PRs into the lane below them, from the top of each
+ * lane down, so nothing above has to be retargeted or restacked; and an
+ * independent PR into the ticket's feature branch. Only once the whole repo is
+ * pushed as it is, quiet, and passing together; one merge at a time per repo.
+ * The bottom PR of each lane (into the base) and a final PR stay the user's.
+ */
+function autoMerge(t: Ticket, env: EngineEnv, out: Command[]): void {
+  if (!env.settings.autoMerge || t.strategy === 'single') return
+  for (const repo of t.repos) {
+    const units = unitsIn(t, repo.id)
+    if (!units.length || units.some((p) => p.work !== 'idle' || p.reviewing || p.restack || p.flags.blocked || p.pushAllowed)) continue
+    if (t.integrationCheck && !integrationPassing(t, repo.id)) continue
+    const up = (p: StackPr): boolean => p.status === 'pushed' && !!p.prUrl && !!p.pushedSha && p.headSha === p.pushedSha && !p.mergeFailed
+    const tops = [...units].sort((a, b) => depth(t, b) - depth(t, a))
+    for (const p of tops) {
+      if (!up(p) || childrenOf(t, p.index).some((c) => c.status !== 'merged')) continue
+      const below = parentOf(t, p)
+      const feature = t.combined[repo.id]
+      let target: string | null = null
+      if (below) target = up(below) ? below.branch : null
+      else if (t.strategy === 'independent' && feature?.onOrigin === true && feature.status === 'local') target = feature.branch
+      if (!target) continue
+      p.work = 'merging'
+      p.lastActivity = env.now
+      out.push({ do: 'mergeLane', pr: p.index, into: below?.index ?? null, target })
+      log(t, env, p.index, 'tring', `merging ${keyOf(t, p.index)} into \`${target}\` (pushed, reviewed and tested together)`)
+      break
+    }
+  }
+}
+
 /** How long a ticket may sit with nothing at work, queued or waiting on the user before the watchdog acts. */
 export const STALL_MS = 3 * 60_000
 
@@ -1470,6 +1529,7 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
   }
 
   autoPush(t, env, out)
+  autoMerge(t, env, out)
 
   // Pushes, bottom up, by tring itself. A final PR's feature branch goes to origin first.
   for (const p of order) {

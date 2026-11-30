@@ -52,6 +52,12 @@ export interface WorkflowSettings {
   combinedPr: boolean
   /** Each agent role's model and effort. */
   models: Record<AgentRole, RoleModel>
+  /**
+   * tring merges a stacked PR into the lane below it (and an independent PR into
+   * the ticket's feature branch) once it is pushed, reviewed and tested together:
+   * only ever into the ticket's own branches, never develop, main or release.
+   */
+  autoMerge: boolean
 }
 
 export const MIN_AGENTS = 4
@@ -71,6 +77,7 @@ export const DEFAULT_WORKFLOW: Readonly<WorkflowSettings> = Object.freeze({
   defaultStrategy: 'auto',
   combinedPr: false,
   models: DEFAULT_MODELS(),
+  autoMerge: true,
 })
 
 /** Whole agents, within the slider's range. */
@@ -85,7 +92,7 @@ export function clampAgents(n: number): number {
  */
 export function mergeWorkflow(base: WorkflowSettings, patch: unknown): WorkflowSettings {
   const p = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch as Record<string, unknown> : {}
-  const bool = (k: 'multiPr' | 'requireFreshReview' | 'testFirst' | 'integrationCheck' | 'combinedPr'): boolean =>
+  const bool = (k: 'multiPr' | 'requireFreshReview' | 'testFirst' | 'integrationCheck' | 'combinedPr' | 'autoMerge'): boolean =>
     typeof p[k] === 'boolean' ? p[k] as boolean : base[k]
   const lines = p['maxPrLines']
   return {
@@ -105,6 +112,7 @@ export function mergeWorkflow(base: WorkflowSettings, patch: unknown): WorkflowS
       : base.defaultStrategy,
     combinedPr: bool('combinedPr'),
     models: mergeModels(base.models ?? DEFAULT_MODELS(), p['models']),
+    autoMerge: typeof p['autoMerge'] === 'boolean' ? p['autoMerge'] : base.autoMerge ?? true,
   }
 }
 
@@ -291,7 +299,7 @@ export interface Review {
 }
 
 /** What a PR's coder is doing for the engine right now; anything but idle and queued is an agent at work. */
-export type PrWork = 'idle' | 'coding' | 'fixing' | 'restacking' | 'pushing'
+export type PrWork = 'idle' | 'coding' | 'fixing' | 'restacking' | 'pushing' | 'merging'
 
 export interface StackPr {
   index: number
@@ -347,6 +355,8 @@ export interface StackPr {
   pushedSha?: string | null
   /** Merged into the branch of the PR below it (a stacked PR), not into the base: the PRs on it sit on that one now. */
   mergedInto?: number | null
+  /** tring could not merge its PR, why: not tried again until it is pushed again. */
+  mergeFailed?: string | null
 }
 
 /**

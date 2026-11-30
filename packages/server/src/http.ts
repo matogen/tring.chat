@@ -79,6 +79,8 @@ export interface HttpOptions {
   workflow?: Pick<WorkflowSettingsStore, 'get' | 'update'> | null
   /** Whether tring has a Bitbucket token, and the file it goes in; never the token. */
   forges?: () => { bitbucket: boolean; file: string }
+  /** Settings' "Bitbucket: connected as …": who the token is (never the token). */
+  forgeCheck?: () => Promise<{ bitbucket: { user: string; from: string } | { error: string } }>
 }
 
 /**
@@ -458,6 +460,11 @@ export function createHandler(opts: HttpOptions) {
       } catch (err) {
         return json(res, 404, { error: (err as Error).message })
       }
+    }
+
+    if (url.pathname === '/api/workflow/forges/check' && req.method === 'GET') {
+      if (!opts.forgeCheck) return json(res, 503, { error: 'not available' })
+      return json(res, 200, await opts.forgeCheck())
     }
 
     if (url.pathname === '/api/workflow/forges' && req.method === 'GET') {

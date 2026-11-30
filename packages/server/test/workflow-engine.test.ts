@@ -46,6 +46,10 @@ interface RigOptions {
   settleMs?: number
   /** tring's pushes are left for the test to answer. */
   holdPushes?: boolean
+  /** tring merges stacked PRs into their lane (off unless asked for here). */
+  autoMerge?: boolean
+  /** tring's merges are left for the test to answer. */
+  holdMerges?: boolean
 }
 
 function rig(o: RigOptions = {}) {
@@ -53,11 +57,12 @@ function rig(o: RigOptions = {}) {
   let t = ticket(o.maxAgents ?? 4)
   let quotaHigh = false
   const pushes: Array<{ pr: number; sha: string; base: string }> = []
+  const merges: Array<{ pr: number; target: string }> = []
   const env = (): EngineEnv => ({
     now, quotaHigh,
     settings: {
       requireFreshReview: o.review ?? true, autoRestack: o.restack ?? 'offer', integrationCheck: o.integration ?? true,
-      defaultStrategy: o.defaultStrategy ?? 'auto', combinedPr: o.combinedPr ?? false,
+      defaultStrategy: o.defaultStrategy ?? 'auto', combinedPr: o.combinedPr ?? false, autoMerge: o.autoMerge ?? false,
     },
     repoIdForPath: (p) => p.split('/').pop()!,
     integrationSettleMs: o.settleMs ?? 0,
@@ -70,6 +75,8 @@ function rig(o: RigOptions = {}) {
     get t() { return t },
     /** What tring pushed, in order. */
     pushes,
+    /** What tring merged, in order. */
+    merges,
     set quota(high: boolean) { quotaHigh = high },
     advance(ms: number) { now += ms },
     send(e: EngineEvent): StepResult {
@@ -85,6 +92,12 @@ function rig(o: RigOptions = {}) {
         if (c.do === 'pushLane' && !o.holdPushes) {
           pushes.push({ pr: c.pr, sha: c.sha, base: c.base })
           const next = step(t, { type: 'lanePushed', pr: c.pr, sha: c.sha, url: `https://bitbucket.org/acme/api/pull-requests/${c.pr}` }, env())
+          t = next.ticket
+          queue.push(...next.commands)
+        }
+        if (c.do === 'mergeLane' && !o.holdMerges) {
+          merges.push({ pr: c.pr, target: c.target })
+          const next = step(t, { type: 'laneMerged', pr: c.pr, into: c.into, head: c.into !== null ? `m-${c.target}` : null }, env())
           t = next.ticket
           queue.push(...next.commands)
         }
@@ -1216,6 +1229,66 @@ describe('stack engine: a single PR of agent commits', () => {
     expect(r.t.phase).toBe('done')
   })
 
+})
+
+describe('stack engine: tring merges stacked PRs into their lane', () => {
+  /** api: 1 <- 2 <- 4, web: 3; all review-clean. */
+  function lane(o: RigOptions = {}) {
+    const plan = ordersPlan()
+    plan.prs.push(planned({ index: 4, below: 2, title: 'Orders export', owns: ['src/export/**'] }))
+    const r = rig({ restack: 'auto', autoMerge: true, plan, ...o })
+    r.approve()
+    r.clean(1, 'a1'); r.clean(2, 'b1'); r.clean(4, 'd1'); r.clean(3, 'c1')
+    return r
+  }
+
+  it('merges a lane from the top down into the PR below, and leaves the bottom PR into the base to the user', () => {
+    const r = lane()
+    r.integrate('api')
+    expect(r.merges).toEqual([{ pr: 4, target: 'feature/CHV-1-2-orders-api' }])
+    expect(r.pr(4)).toMatchObject({ status: 'merged', mergedInto: 2 })
+    // The lane below moved with the merge: tested together again (the same code), then the next one down.
+    expect(r.pr(2)).toMatchObject({ headSha: 'm-feature/CHV-1-2-orders-api', pushedSha: 'm-feature/CHV-1-2-orders-api' })
+    r.integrate('api')
+    expect(r.merges.map((m) => m.pr)).toEqual([4, 2])
+    expect(r.pr(1).status).toBe('pushed')
+    r.integrate('api')
+    expect(r.merges.map((m) => m.pr)).toEqual([4, 2])
+    expect(r.t.log.map((l) => l.text)).toContain('merged CHV-1-4 into CHV-1-2')
+  })
+
+  it('merges nothing with the setting off, and nothing while a repo is not tested together', () => {
+    const off = lane({ autoMerge: false })
+    off.integrate('api')
+    expect(off.merges).toEqual([])
+    const r = lane()
+    r.integrate('api', 'failing')
+    expect(r.merges).toEqual([])
+  })
+
+  it('says why it could not merge, and does not try again until the PR is pushed again', () => {
+    const r = lane({ holdMerges: true })
+    r.integrate('api')
+    expect(r.pr(4).work).toBe('merging')
+    r.send({ type: 'laneMerged', pr: 4, into: 2, error: 'develop is a main line: merging into it is the user\'s' })
+    expect(r.pr(4)).toMatchObject({ status: 'pushed', work: 'idle', mergeFailed: expect.stringMatching(/main line/) })
+    expect(r.send({ type: 'tick' }).commands.some((c) => c.do === 'mergeLane' && c.pr === 4)).toBe(false)
+  })
+
+  it('merges an independent PR into the ticket\'s feature branch, and leaves the final PR to the user', () => {
+    const plan: Plan = {
+      ...ordersPlan(), advice: advice('independent'), interfaces: [],
+      prs: [planned({ index: 1, title: 'Orders table', owns: ['db/**'] }), planned({ index: 2, title: 'Audit', owns: ['audit/**'] })],
+    }
+    const r = rig({ autoMerge: true, plan })
+    r.approve(plan, 'independent:combined')
+    r.clean(1, 'a1'); r.clean(2, 'b1')
+    r.integrate('api')
+    expect(r.merges).toEqual([{ pr: 1, target: 'feature/CHV-1-orders' }])
+    r.integrate('api')
+    expect(r.merges).toEqual([{ pr: 1, target: 'feature/CHV-1-orders' }, { pr: 2, target: 'feature/CHV-1-orders' }])
+    expect(r.card('push')!.title).toMatch(/final PR for api/)
+  })
 })
 
 describe('stack engine: never idle without saying why', () => {

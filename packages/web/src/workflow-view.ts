@@ -65,6 +65,11 @@ export function workflowControls(s: WorkflowSettings): WorkflowControl[] {
       key: 'integrationCheck', kind: 'toggle', value: s.integrationCheck, label: 'Integration check',
       hint: 'Each repo\'s units merged onto its base and tested together before anything is pushed.',
     }),
+    now({
+      key: 'autoMerge', kind: 'toggle', value: s.autoMerge, label: 'Merge stacked PRs into their lane',
+      hint: 'Once a repo is pushed and tested together, tring merges each stacked PR into the one below it (or a lane into the ticket\'s feature branch). ' +
+        'Never into develop, main or release: those PRs stay yours.',
+    }),
     ...AGENT_ROLES.map((role) => now({
       key: 'models', kind: 'model', role, value: s.models[role], label: ROLE_LABEL[role],
       hint: ROLE_HINT[role], options: MODEL_OPTIONS, efforts: EFFORT_OPTIONS,

@@ -1,24 +1,33 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { promisify } from 'node:util'
 
 /**
- * tring's side of a forge: it opens the draft PR a coder's pushed branch
- * needs, retargets it when the PR below merges, and reads back whether it is
- * merged and its CI. The agents never hold a forge token; tring never merges.
+ * tring's side of a forge: it opens the PR a lane's pushed branch needs (or
+ * finds the one already open for it), retargets it when the PR below merges,
+ * reads back whether it is merged, into what, and its CI, and merges a stacked
+ * PR into the lane below it (only ever into the ticket's own branches: the
+ * runner checks guard.ts first). The agents never hold a forge token: only
+ * tring's daemon makes these calls, and the token is never logged or shown.
  *
  * GitHub goes through the user's own `gh`. Bitbucket Cloud goes through its
- * REST API with a scoped API token the user puts in bitbucket.json (or
- * TRING_BITBUCKET_TOKEN): read:pullrequest:bitbucket and
- * write:pullrequest:bitbucket. Without a token tring opens nothing on
- * Bitbucket and hands back the link to open the PR by hand.
+ * REST API (https://api.bitbucket.org/2.0) with basic auth: an Atlassian API
+ * token with Bitbucket scopes, from (first found) BITBUCKET_EMAIL +
+ * BITBUCKET_API_TOKEN in the daemon's environment, bitbucket.json in tring's
+ * config folder, TRING_BITBUCKET_EMAIL + TRING_BITBUCKET_TOKEN, and last
+ * `git credential fill` for bitbucket.org. Scopes: read:user:bitbucket,
+ * read:repository:bitbucket, read:pullrequest:bitbucket and
+ * write:pullrequest:bitbucket. Without one tring opens nothing on Bitbucket
+ * and hands back the link to open the PR by hand.
  */
 
 export interface PrState {
   state: 'open' | 'merged' | 'closed'
   /** null while the PR has no checks. */
   ci: 'green' | 'red' | 'pending' | null
+  /** The branch it targets (merged into, once merged), when the forge says. */
+  into?: string
 }
 
 export interface OpenPr {
@@ -37,6 +46,8 @@ export interface BitbucketCreds {
   token: string
   /** With an email the token goes as basic auth (an Atlassian API token); without, as a bearer. */
   email?: string
+  /** Where it came from, for Settings (never the token itself). */
+  from?: 'env' | 'file' | 'git'
 }
 
 export interface Origin { host: 'github' | 'bitbucket'; owner: string; repo: string }
@@ -48,15 +59,16 @@ export interface ForgeDeps {
   gh?: Gh
   fetch?: Fetch
   /** Read at each call, so a token added later needs no restart. */
-  bitbucket?: () => BitbucketCreds | null
+  bitbucket?: () => BitbucketCreds | null | Promise<BitbucketCreds | null>
 }
 
 const run = promisify(execFile)
 const realGh: Gh = async (args) => (await run('gh', args, { encoding: 'utf8', timeout: 30_000, env: { ...process.env, GH_PROMPT_DISABLED: '1' } })).stdout
 
-const BB_API = 'https://api.bitbucket.org/2.0/repositories'
-const BB_SCOPES = 'read:pullrequest:bitbucket and write:pullrequest:bitbucket'
-const NO_TOKEN = 'no Bitbucket token: tring opens and follows Bitbucket PRs with a scoped API token in bitbucket.json in its config folder'
+const BB_ROOT = 'https://api.bitbucket.org/2.0'
+const BB_API = `${BB_ROOT}/repositories`
+const BB_SCOPES = 'read:user:bitbucket, read:repository:bitbucket, read:pullrequest:bitbucket and write:pullrequest:bitbucket'
+const NO_TOKEN = 'no Bitbucket token: set BITBUCKET_EMAIL and BITBUCKET_API_TOKEN (an Atlassian API token with Bitbucket scopes) for tring\'s daemon'
 
 /** A GitHub or Bitbucket Cloud remote, over HTTPS or SSH. */
 export function parseOrigin(url: string): Origin | null {
@@ -71,12 +83,19 @@ const BB_PR = /^https:\/\/bitbucket\.org\/([^/]+)\/([^/]+)\/pull-requests\/(\d+)
 /** A PR tring can follow, not a link to open one by hand. */
 export const isPrUrl = (url: string): boolean => GH_PR.test(url) || BB_PR.test(url)
 
-/** The Bitbucket token: bitbucket.json in tring's config folder, else the environment. */
+/**
+ * The Bitbucket token: BITBUCKET_EMAIL + BITBUCKET_API_TOKEN in the environment,
+ * else bitbucket.json in tring's config folder, else TRING_BITBUCKET_TOKEN (and
+ * TRING_BITBUCKET_EMAIL). See bitbucketCredsOrGit for the git fallback.
+ */
 export function bitbucketCreds(configDir: string, env: NodeJS.ProcessEnv = process.env): BitbucketCreds | null {
+  const apiToken = env['BITBUCKET_API_TOKEN']?.trim()
+  const apiEmail = env['BITBUCKET_EMAIL']?.trim()
+  if (apiToken) return { token: apiToken, ...(apiEmail ? { email: apiEmail } : {}), from: 'env' }
   try {
     const raw = JSON.parse(readFileSync(path.join(configDir, 'bitbucket.json'), 'utf8')) as Partial<BitbucketCreds>
     if (typeof raw.token === 'string' && raw.token.trim()) {
-      return { token: raw.token.trim(), ...(typeof raw.email === 'string' && raw.email.trim() ? { email: raw.email.trim() } : {}) }
+      return { token: raw.token.trim(), ...(typeof raw.email === 'string' && raw.email.trim() ? { email: raw.email.trim() } : {}), from: 'file' }
     }
     return null
   } catch (err) {
@@ -85,7 +104,37 @@ export function bitbucketCreds(configDir: string, env: NodeJS.ProcessEnv = proce
   const token = env['TRING_BITBUCKET_TOKEN']?.trim()
   if (!token) return null
   const email = env['TRING_BITBUCKET_EMAIL']?.trim()
-  return { token, ...(email ? { email } : {}) }
+  return { token, ...(email ? { email } : {}), from: 'env' }
+}
+
+/** What git's credential helper has for bitbucket.org, asked once in a while and never interactively. */
+type Fill = () => Promise<{ username: string; password: string } | null>
+const realFill: Fill = () => new Promise((resolve) => {
+  const p = spawn('git', ['credential', 'fill'], {
+    stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_ASKPASS: '', SSH_ASKPASS: '' },
+  })
+  let out = ''
+  const timer = setTimeout(() => { p.kill(); resolve(null) }, 10_000)
+  p.stdout.on('data', (d: Buffer) => { out += d.toString() })
+  p.on('error', () => { clearTimeout(timer); resolve(null) })
+  p.on('close', (code) => {
+    clearTimeout(timer)
+    const kv = Object.fromEntries(out.split(/\r?\n/).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]))
+    resolve(code === 0 && kv['username'] && kv['password'] ? { username: kv['username'], password: kv['password'] } : null)
+  })
+  p.stdin.end('protocol=https\nhost=bitbucket.org\n\n')
+})
+let filled: { at: number; creds: BitbucketCreds | null } | null = null
+
+/** bitbucketCreds, falling back to `git credential fill` for bitbucket.org (cached ten minutes). */
+export async function bitbucketCredsOrGit(configDir: string, env: NodeJS.ProcessEnv = process.env, fill: Fill = realFill, now = Date.now()): Promise<BitbucketCreds | null> {
+  const own = bitbucketCreds(configDir, env)
+  if (own) return own
+  if (filled && now - filled.at < 10 * 60_000) return filled.creds
+  const got = await fill().catch(() => null)
+  filled = { at: now, creds: got ? { token: got.password, email: got.username, from: 'git' } : null }
+  return filled.creds
 }
 
 interface Check { status?: string; conclusion?: string; state?: string }
@@ -94,7 +143,7 @@ interface BbStatus { key?: string; state?: string; updated_on?: string }
 export class Forge {
   private readonly gh: Gh
   private readonly fetch: Fetch
-  private readonly creds: () => BitbucketCreds | null
+  private readonly creds: () => BitbucketCreds | null | Promise<BitbucketCreds | null>
 
   constructor(d: ForgeDeps = {}) {
     this.gh = d.gh ?? realGh
@@ -125,8 +174,21 @@ export class Forge {
       }
     }
     const link = `https://bitbucket.org/${origin.owner}/${origin.repo}/pull-requests/new?source=${head}&dest=${base}`
+    // The branch's PR, if one is open already: kept (and pointed at base), never a second one.
+    const q = encodeURIComponent(`source.branch.name="${o.head.replace(/"/g, '')}" AND state="OPEN"`)
+    const found = await this.bb('GET', `${origin.owner}/${origin.repo}/pullrequests?q=${q}&pagelen=5`)
+    if ('error' in found) return { error: found.error, link }
+    const open = ((found.json as { values?: Array<{ links?: { html?: { href?: string } }; destination?: { branch?: { name?: string } } }> }).values ?? [])[0]
+    const there = open?.links?.html?.href
+    if (there) {
+      if (open?.destination?.branch?.name !== o.base) {
+        const err = await this.retarget(there, o.base)
+        if (err) return { error: err, link: there }
+      }
+      return { url: there }
+    }
     const r = await this.bb('POST', `${origin.owner}/${origin.repo}/pullrequests`, {
-      title: o.title, description: o.body, draft: true, close_source_branch: false,
+      title: o.title, description: o.body, draft: false, close_source_branch: false,
       source: { branch: { name: o.head } }, destination: { branch: { name: o.base } },
     })
     if ('error' in r) return { error: r.error, link }
@@ -155,35 +217,79 @@ export class Forge {
     return 'error' in r ? r.error : null
   }
 
+  /** Merges a PR with a merge commit, keeping its branch. Only after guard.ts said its target may be merged into. The error, or null. */
+  async merge(url: string, message: string): Promise<string | null> {
+    if (GH_PR.test(url)) {
+      try {
+        await this.gh(['pr', 'merge', url, '--merge', '--subject', message])
+        return null
+      } catch (err) {
+        return `gh could not merge the PR: ${firstLine(err)}`
+      }
+    }
+    const bb = BB_PR.exec(url)
+    if (!bb) return `tring cannot merge ${url}`
+    const r = await this.bb('POST', `${bb[1]}/${bb[2]}/pullrequests/${bb[3]}/merge`, { type: 'pullrequest', message, close_source_branch: false, merge_strategy: 'merge_commit' })
+    return 'error' in r ? r.error : null
+  }
+
+  /** The repo's main branch as the forge has it, or null. */
+  async mainBranch(originUrl: string): Promise<string | null> {
+    const origin = parseOrigin(originUrl)
+    if (!origin) return null
+    if (origin.host === 'github') {
+      try {
+        const raw = JSON.parse(await this.gh(['repo', 'view', `${origin.owner}/${origin.repo}`, '--json', 'defaultBranchRef'])) as { defaultBranchRef?: { name?: string } }
+        return raw.defaultBranchRef?.name ?? null
+      } catch {
+        return null
+      }
+    }
+    const r = await this.bb('GET', `${origin.owner}/${origin.repo}`)
+    return 'error' in r ? null : (r.json as { mainbranch?: { name?: string } }).mainbranch?.name ?? null
+  }
+
+  /** Who tring is on Bitbucket (GET /2.0/user), for Settings: never the token. */
+  async bitbucketUser(): Promise<{ user: string; from: string } | { error: string }> {
+    const creds = await this.creds()
+    if (!creds) return { error: NO_TOKEN }
+    const r = await this.bb('GET', '', undefined, `${BB_ROOT}/user`)
+    if ('error' in r) return { error: r.error }
+    const u = r.json as { display_name?: string; username?: string; nickname?: string }
+    const from = creds.from === 'git' ? 'git credential' : creds.from === 'file' ? 'bitbucket.json' : 'environment'
+    return { user: u.display_name ?? u.nickname ?? u.username ?? 'someone', from }
+  }
+
   private async ghPr(url: string): Promise<PrState | null> {
-    let raw: { state?: string; statusCheckRollup?: Check[] }
+    let raw: { state?: string; statusCheckRollup?: Check[]; baseRefName?: string }
     try {
-      raw = JSON.parse(await this.gh(['pr', 'view', url, '--json', 'state,statusCheckRollup'])) as typeof raw
+      raw = JSON.parse(await this.gh(['pr', 'view', url, '--json', 'state,statusCheckRollup,baseRefName'])) as typeof raw
     } catch {
       return null
     }
     const state = raw.state === 'MERGED' ? 'merged' : raw.state === 'CLOSED' ? 'closed' : 'open'
-    return { state, ci: rollup(raw.statusCheckRollup ?? []) }
+    return { state, ci: rollup(raw.statusCheckRollup ?? []), ...(raw.baseRefName ? { into: raw.baseRefName } : {}) }
   }
 
   private async bbPr(ws: string, repo: string, id: string): Promise<PrState | null> {
     const pr = await this.bb('GET', `${ws}/${repo}/pullrequests/${id}`)
     if ('error' in pr) return null
     const st = (pr.json as { state?: string }).state
+    const into = (pr.json as { destination?: { branch?: { name?: string } } }).destination?.branch?.name
     const state = st === 'MERGED' ? 'merged' : st === 'DECLINED' || st === 'SUPERSEDED' ? 'closed' : 'open'
     const statuses = await this.bb('GET', `${ws}/${repo}/pullrequests/${id}/statuses?pagelen=100`)
-    return { state, ci: 'error' in statuses ? null : bbRollup((statuses.json as { values?: BbStatus[] }).values ?? []) }
+    return { state, ci: 'error' in statuses ? null : bbRollup((statuses.json as { values?: BbStatus[] }).values ?? []), ...(into ? { into } : {}) }
   }
 
-  private async bb(method: string, at: string, body?: unknown): Promise<{ json: unknown } | { error: string }> {
-    const creds = this.creds()
+  private async bb(method: string, at: string, body?: unknown, full?: string): Promise<{ json: unknown } | { error: string }> {
+    const creds = await this.creds()
     if (!creds) return { error: NO_TOKEN }
     const auth = creds.email
       ? `Basic ${Buffer.from(`${creds.email}:${creds.token}`).toString('base64')}`
       : `Bearer ${creds.token}`
     let res: Response
     try {
-      res = await this.fetch(`${BB_API}/${at}`, {
+      res = await this.fetch(full ?? `${BB_API}/${at}`, {
         method,
         headers: { authorization: auth, accept: 'application/json', ...(body ? { 'content-type': 'application/json' } : {}) },
         ...(body ? { body: JSON.stringify(body) } : {}),

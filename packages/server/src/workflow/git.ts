@@ -155,6 +155,13 @@ export class StackGit {
     return (await git(repo, ['merge-base', '--is-ancestor', ancestor, ref])).ok
   }
 
+  /** Brings a worktree's branch up to `sha` when that only moves it forward (git merge --ff-only). Git's words, or null. */
+  async fastForward(worktree: string, sha: string): Promise<string | null> {
+    if (sha.startsWith('-')) return 'not a commit'
+    const r = await git(worktree, ['merge', '--ff-only', '--quiet', sha], { plain: true, timeout: 60_000 })
+    return r.ok ? null : lastLines(r.err) || 'git merge --ff-only failed'
+  }
+
   /** The commit `ref` names now, or null. */
   async resolve(dir: string, ref: string): Promise<string | null> {
     if (ref.startsWith('-')) return null
