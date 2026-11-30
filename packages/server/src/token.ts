@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
+import { configDir } from './config-dir.ts'
 
 /**
  * The daemon's bearer token, and where it lives when we make one ourselves.
@@ -24,10 +24,9 @@ import path from 'node:path'
 /** Long enough that guessing is not a strategy; `openssl rand -hex 32` is 64. */
 export const MIN_TOKEN_LENGTH = 16
 
-/** Sits beside projects.json, under the same XDG-or-~/.config base. */
+/** Sits beside projects.json, in the daemon's config dir (config-dir.ts). */
 export function defaultTokenPath(): string {
-  const base = process.env['XDG_CONFIG_HOME'] ?? path.join(os.homedir(), '.config')
-  return path.join(base, 'tring', 'token')
+  return path.join(configDir(), 'token')
 }
 
 /** 32 bytes of CSPRNG output, hex — the same shape the README's openssl line gives. */

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { createServer, type RequestListener } from 'node:http'
 import { createServer as createSecureServer } from 'node:https'
 import os from 'node:os'
@@ -22,7 +22,8 @@ import { CardStore, restoreCards } from './card-store.ts'
 import { KeepAwake, wantsKeepAwake } from './keep-awake.ts'
 import { AutoAnswerer } from './auto-answer.ts'
 import { hooksStatus, installHooks, uninstallHooks } from './hooks-install.ts'
-import { prependPath, writeHookShim } from './hook-shim.ts'
+import { bundledScript, prependPath, writeHookShim } from './hook-shim.ts'
+import { configDir as configHome, resolveConfigDir, useConfigDir } from './config-dir.ts'
 import { autostartOff, autostartOn, autostartStatus, ForeignAutostart, type AutostartEnv } from './autostart.ts'
 import { OrchestratorAgent } from './orchestrator-agent.ts'
 import { OrchestratorTools } from './orchestrator-tools.ts'
@@ -125,7 +126,17 @@ async function autostartCommand(argv: string[]): Promise<boolean> {
   return true
 }
 
+/** True when `built` is older than `source`; false when either cannot be read. */
+function staleBuild(built: string, source: string): boolean {
+  try { return statSync(built).mtimeMs < statSync(source).mtimeMs } catch { return false }
+}
+
+/** Running src/index.ts (npm start, npm run dev) rather than a build. */
+const fromSource = fileURLToPath(import.meta.url).endsWith('.ts')
+
 async function main(): Promise<void> {
+  // Before anything reads or writes a path under it.
+  useConfigDir(resolveConfigDir(process.env, fromSource))
   if (await hooksCommand(process.argv.slice(2))) return
   if (await autostartCommand(process.argv.slice(2))) return
   const args = parseArgs(process.argv.slice(2))
@@ -178,12 +189,18 @@ async function main(): Promise<void> {
   for (const file of fixSpawnHelper()) console.log(`made ${file} executable`)
 
   // Before the first session spawns: each copies this PATH, and the installed
-  // Claude Code hooks find `tring-hook` through it (see hook-shim.ts). Built
-  // installs run the bundled script; a source checkout runs the .ts directly.
-  const hookScript = [path.resolve(here, 'tring-hook.js'), path.resolve(here, 'hook-cli.ts')]
-    .find((p) => existsSync(p))
-  if (hookScript) {
-    const binDir = path.join(path.dirname(defaultTokenPath()), 'bin')
+  // Claude Code hooks find `tring-hook` through it (see hook-shim.ts). Always
+  // the bundled script, which a source checkout has in dist/ once built, and
+  // in this daemon's own config dir: a source run's is tring-dev's, so it
+  // never repoints the installed tring's hooks (config-dir.ts).
+  const hookScript = bundledScript(here, 'tring-hook', existsSync)
+  const binDir = path.join(configHome(), 'bin')
+  if (!hookScript) {
+    console.warn('warning: no built tring-hook.js — run `npm run build` first; until then Claude Code hooks will not reach this daemon')
+  } else {
+    if (fromSource && staleBuild(hookScript, path.join(here, 'hook-cli.ts'))) {
+      console.warn(`warning: ${hookScript} is older than src/hook-cli.ts — run \`npm run build\` to hook in the current code`)
+    }
     try {
       await writeHookShim(binDir, process.execPath, hookScript)
       process.env['PATH'] = prependPath(process.env['PATH'], binDir)
@@ -238,7 +255,7 @@ async function main(): Promise<void> {
   let limits: Limit[] = []
   /** Redraws the workflow's cards when a ticket changes; set once the inbox can show them. */
   let onTickets: () => void = () => {}
-  const mcpScript = [path.resolve(here, 'tring-mcp.js'), path.resolve(here, 'mcp-cli.ts')].find((p) => existsSync(p)) ?? null
+  const mcpScript = bundledScript(here, 'tring-mcp', existsSync)
   const runner = new WorkflowRunner({
     store: tickets,
     settings: workflow,
@@ -395,6 +412,8 @@ async function main(): Promise<void> {
 
   server.listen(args.port, args.host, () => {
     console.log(`tring listening on ${url}`)
+    // A checkout keeps out of the installed tring's files; say where it is instead.
+    if (fromSource) console.log(`  dev build: config and data in ${configHome()} (set TRING_CONFIG_DIR to change)`)
     if (auth.persisted) console.log(`  token: ${defaultTokenPath()}`)
     // Only reachable via --insecure-no-token now; every other path has a token.
     if (!token) {

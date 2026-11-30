@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 import type { ProjectInfo } from '@tring/shared/protocol'
 import type { ClaudeConversation, Session } from './session.ts'
 import { SessionManager, type SessionSpec } from './session-manager.ts'
+import { configDir } from './config-dir.ts'
 
 export interface PersistedSession {
   slot: number
@@ -53,8 +53,7 @@ interface ProjectEntry {
 }
 
 export function defaultStatePath(): string {
-  const base = process.env['XDG_CONFIG_HOME'] ?? path.join(os.homedir(), '.config')
-  return path.join(base, 'tring', 'projects.json')
+  return path.join(configDir(), 'projects.json')
 }
 
 /**

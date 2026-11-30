@@ -48,7 +48,8 @@ const waitFor = async (fn: () => boolean, ms = 4000) => {
 
 /** Runs the real hook command the way Claude Code would. */
 function runHook(env: Record<string, string | undefined>, event: string, payload: object) {
-  const child = spawn(process.execPath, [HOOK_CLI, event], {
+  // Through tsx: plain Node before 22.18 will not run a .ts file at all.
+  const child = spawn(process.execPath, ['--import', 'tsx', HOOK_CLI, event], {
     env: { PATH: process.env['PATH'], ...env } as NodeJS.ProcessEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
   })

@@ -112,6 +112,15 @@ npm test                            # vitest
 npm i -g ./packages/server          # install this checkout as `tring`
 ```
 
+A daemon run from source (`npm start`, `npm run dev`) keeps its config and data
+in `~/.config/tring-dev`, not `~/.config/tring`, so it can run beside an
+installed tring without either rewriting the other's projects, cards, tickets,
+orchestrator workspace or hook shim. Give it its own port too
+(`TRING_PORT=7332`). Its Claude Code hooks run the built
+`packages/server/dist/tring-hook.js`, never the TypeScript source, so build
+once first. `TRING_CONFIG_DIR=<dir>` picks the directory for either kind of
+daemon.
+
 Flags: `--port` (7331), `--host` (127.0.0.1), `--token`, `--tls-cert`, `--tls-key`,
 `--scrollback` (5000), `--idle-ms` (3000), `--shell`, `--fs-root`, `--allow-origin`,
 `--insecure-no-token`, `--no-open`, `--no-update-check`, `--allow-sleep`, `--version`.
