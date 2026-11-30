@@ -256,3 +256,52 @@ describe('handBackDelay', () => {
     expect(waitingOnItself('The dev server is up at http://localhost:5173.')).toBe(false)
   })
 })
+
+/**
+ * CYPHERVIEW/7 (CHV-3060), 30 Nov 07:17–07:19, from its transcript: a rerun started with run_in_background
+ * (task bsv2gy5qf), the turn ended on "Waiting for the rerun.", and 47 s later the task's notification woke
+ * the agent, which ran two more checks and reported. The tring that carded it was 0.1.26, from before the
+ * Stop payload's background_tasks were read; this is that turn as Claude Code 2.1 sends it.
+ */
+describe('CYPHERVIEW/7: "Waiting for the rerun." with its rerun in the background', () => {
+  const RERUN = shell(
+    'PY="…/genvenv/Scripts/python.exe"; "$PY" -m evals.run --suite digest-screens --runs 10 > "$S/rerun.log"',
+    'Rerun the digest-screen evals',
+  )
+  const SAID = 'The `Date.UTC` form still slips past (nested brackets), but for the new run the clear signal is whether the screen calls `lastPeriod(`. Waiting for the rerun.'
+
+  it('no card while the rerun runs; one when the agent has read it and reports', async () => {
+    await fire('Stop', stop(SAID, { background_tasks: [{ ...RERUN, id: 'bsv2gy5qf' }] }))
+    vi.advanceTimersByTime(47_000)
+    expect(replies()).toEqual([])
+    // <task-notification> bsv2gy5qf completed: the agent wakes and runs its checks.
+    await fire('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'python screen_period.py' } })
+    await fire('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'python screen_period.py --schedule' } })
+    await fire('Stop', stop('That works: 10/10 screens call `lastPeriod`, and none does last-24-hours maths.'))
+    vi.advanceTimersByTime(SETTLE_MS)
+    expect(replies()).toEqual(['That works: 10/10 screens call `lastPeriod`, and none does last-24-hours maths.'])
+    expect(added).toHaveLength(1)
+  })
+
+  it('the same turn with nothing said about waiting: the running task alone keeps the card back until it wakes the agent', async () => {
+    await fire('Stop', stop('For the new run the clear signal is whether the screen calls `lastPeriod(`.', { background_tasks: [RERUN] }))
+    vi.advanceTimersByTime(47_000)
+    await fire('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'python screen_period.py' } })
+    vi.advanceTimersByTime(SHELL_GRACE_MS * 2)
+    expect(replies()).toEqual([])
+  })
+
+  it('a real question while the rerun runs is still a card', async () => {
+    for (const asked of ['Waiting for the rerun. Meanwhile: should the scorer count `Date.UTC` too?', 'Waiting for your answer: A or B?']) {
+      await fire('Stop', stop(asked, { background_tasks: [RERUN] }))
+      vi.advanceTimersByTime(SETTLE_MS)
+      expect(replies()).toEqual([asked])
+    }
+  })
+
+  it('"waiting" with nothing in flight is a hand-back: nothing will wake the agent, so it is yours', async () => {
+    await fire('Stop', stop('I pushed it. Waiting for the CI rerun on Bitbucket.'))
+    vi.advanceTimersByTime(SETTLE_MS)
+    expect(replies()).toEqual(['I pushed it. Waiting for the CI rerun on Bitbucket.'])
+  })
+})
