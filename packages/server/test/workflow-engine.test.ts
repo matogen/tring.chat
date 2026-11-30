@@ -649,7 +649,8 @@ describe('stack engine: lanes, pushes and merges', () => {
   it('offers a push bottom up once the lane passes, and lets exactly that push through', () => {
     const r = allClean()
     r.integrate('api')
-    expect(r.card('push', 1)).toBeDefined()
+    // It says which branch goes up, and what its PR goes into.
+    expect(r.card('push', 1)!.body).toBe('Reviewed, and its whole lane passes. Pushing sends `feature/CHV-1-1-orders-table` (api) to origin and opens a draft PR into `develop`.')
     expect(r.card('push', 2)).toBeUndefined()
     const push = r.click('push', 'push', { pr: 1 })
     expect(push.commands).toContainEqual({ do: 'work', pr: 1, newTile: true, job: { kind: 'push', base: 'develop' } })
@@ -657,7 +658,7 @@ describe('stack engine: lanes, pushes and merges', () => {
     const pushed = r.send({ type: 'report', pr: 1, kind: 'pushed', url: 'https://github.com/o/r/pull/1' })
     expect(pushed.commands).toContainEqual({ do: 'closeCoder', pr: 1 })
     expect(r.pr(1)).toMatchObject({ status: 'pushed', pushAllowed: false, prUrl: 'https://github.com/o/r/pull/1' })
-    expect(r.card('push', 2)).toBeDefined()
+    expect(r.card('push', 2)!.body).toContain('sends `feature/CHV-1-2-orders-api` (api) to origin and opens a draft PR into `feature/CHV-1-1-orders-table` (CHV-1-1).')
   })
 
   it('pushes a whole lane in order from the feature card', () => {

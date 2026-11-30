@@ -1204,15 +1204,21 @@ export function cardsFor(t: Ticket): CardSpec[] {
       }
     }
     if (pushable(t, pr) && !pr.pushAllowed && pr.work === 'idle') {
+      // Which branch goes where, said in full: the push is the one step that leaves the machine.
+      const into = pushBase(t, pr)
+      const below = parentOf(t, pr)
+      const where = `\`${pr.branch}\` (${repoOf(t, pr)?.id ?? '?'})`
+      const target = `\`${into}\`${below ? ` (${t.localKey}-${below.index})` : ''}`
       cards.push(pr.flags.repush
         ? {
           id: `${t.id}:push:${pr.index}`, kind: 'push', prIndex: pr.index, title: `${key} ${title}: push the rebased branch`,
-          body: `Restacked${pr.prUrl ? ` (${pr.prUrl})` : ''} and its tests pass. Pushing updates its PR with --force-with-lease and points it at the branch below.`,
+          body: `Restacked${pr.prUrl ? ` (${pr.prUrl})` : ''} and its tests pass. Pushing updates ${where} on origin with --force-with-lease ` +
+            `and points its PR at ${target}.`,
           actions: [{ id: 'push', label: 'Push', primary: true }],
         }
         : {
           id: `${t.id}:push:${pr.index}`, kind: 'push', prIndex: pr.index, title: `${key} ${title} is ready to push`,
-          body: 'Reviewed, and its whole lane passes. Pushing opens a draft PR against the branch below.',
+          body: `Reviewed, and its whole lane passes. Pushing sends ${where} to origin and opens a draft PR into ${target}.`,
           actions: [{ id: 'push', label: 'Push & open PR', primary: true }],
         })
     }
