@@ -122,6 +122,12 @@ describe('workflow cards', () => {
     expect(workflowCard(item({ kind: 'feature', title: 'CHV-9 Orders' })).pinned).toBe(true)
   })
 
+  it('asks for Cancel ticket to be typed under its warning, never on a click or a digit key', () => {
+    const confirm = { word: 'cancel', warning: 'Cancelling CHV-9 stops its agents.' }
+    const v = workflowCard(item({ kind: 'feature', actions: [{ id: 'cancel', label: 'Cancel ticket', confirm }] }))
+    expect(v.buttons).toEqual([{ id: 'cancel', label: 'Cancel ticket', primary: false, input: 'confirm', confirm, keyed: false, manual: false }])
+  })
+
   it('changes its signature when what the card shows changes, and only then', () => {
     const a = item({ title: 't', message: 'building · 10 %', actions: [] })
     expect(cardSignature(a)).toBe(cardSignature({ ...a, createdAt: 99 }))

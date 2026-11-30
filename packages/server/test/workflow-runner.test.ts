@@ -571,7 +571,12 @@ describe('WorkflowRunner: after the push', () => {
   it('ticks nothing for a cancelled ticket', async () => {
     const r = await started()
     await r.as('CHV-9 planner')('submit_plan', { plan })
-    await r.runner.ticketAction({ ticket: 'CHV-9', action: 'cancel' })
+    // Not without the user's own "cancel": refused, saying what it would do.
+    await expect(r.runner.ticketAction({ ticket: 'CHV-9', action: 'cancel' })).rejects.toThrow(/Cancelling is not undone[\s\S]*Cancelling CHV-9 stops its agents/)
+    await expect(r.runner.ticketAction({ ticket: 'CHV-9', action: 'cancel', confirm: 'yes' })).rejects.toThrow(ToolError)
+    expect(r.ticket().phase).toBe('awaiting-approval')
+    await r.runner.ticketAction({ ticket: 'CHV-9', action: 'cancel', confirm: 'cancel' })
+    expect(r.ticket().phase).toBe('abandoned')
     const items = await r.runner.cleanupPlan(r.ticket().id)
     expect(items.length).toBeGreaterThan(0)
     expect(items.every((i) => !i.safe)).toBe(true)

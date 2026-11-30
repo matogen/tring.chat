@@ -821,6 +821,8 @@ function act(t: Ticket, e: Extract<EngineEvent, { type: 'action' }>, env: Engine
       out.push({ do: 'notePlanner', note: { kind: 'revise', text } })
       return null
     case 'cancel':
+      // Typed, not clicked: a ticket's agents and their work in progress go with it.
+      if (text.toLowerCase() !== CANCEL_WORD) return `type "${CANCEL_WORD}" to cancel the ticket`
       t.phase = 'abandoned'
       log(t, env, null, 'user', 'cancelled the ticket')
       out.push({ do: 'closeAll' })
@@ -1242,6 +1244,8 @@ export interface CardAction {
   needsValue?: { min: number; max: number; value: number }
   /** An override of what tring does by itself (update lanes, mark merged, resume): kept out of sight in the card's Manual menu. */
   manual?: boolean
+  /** Not undone by a click: `warning` says what happens, and only typing `word` (sent as its text) confirms. */
+  confirm?: { word: string; warning: string }
   /** The plan card's strategy picker: the choice goes with Approve as its value. */
   choices?: Array<{ value: Strategy; label: string; recommended?: boolean; note: string; misfit: string | null }>
   selected?: Strategy
@@ -1312,7 +1316,7 @@ export function cardsFor(t: Ticket): CardSpec[] {
           option: { id: 'combined', label: 'Final combined PR', for: 'independent', checked: t.combinedPr },
         },
         { id: 'revise', label: 'Change…', needsText: true },
-        { id: 'cancel', label: 'Cancel ticket' },
+        cancelAction(t),
         agents(),
       ],
     })
@@ -1419,6 +1423,28 @@ export function cardsFor(t: Ticket): CardSpec[] {
   return cards
 }
 
+const CANCEL_WORD = 'cancel'
+
+/** Cancel ticket, with what it does, confirmed by typing "cancel". */
+function cancelAction(t: Ticket): CardAction {
+  return { id: 'cancel', label: 'Cancel ticket', confirm: { word: CANCEL_WORD, warning: cancelWarning(t) } }
+}
+
+/** What cancelling the ticket does now, for its confirmation. */
+export function cancelWarning(t: Ticket): string {
+  const pushed = t.prs.filter((p) => p.status === 'pushed' || p.status === 'merged').map((p) => keyOf(t, p.index))
+  const finals = Object.entries(t.combined).filter(([, c]) => c.status !== 'local').map(([repo]) => `${repo}'s ${t.strategy === 'single' ? 'PR' : 'final PR'}`)
+  const kept = t.prs.filter((p) => p.worktree).length
+  return [
+    `Cancelling ${t.localKey} stops its agents and closes their tiles; work they have not committed stays in their worktrees.`,
+    kept ? `Its ${kept} worktree(s) and branches stay on this machine: Clean up… offers to remove them afterwards, only where nothing would be lost.` : 'No worktrees or branches were made yet.',
+    pushed.length || finals.length
+      ? `What was pushed stays on the remote, PRs open: ${[...pushed, ...finals].join(', ')}.`
+      : 'Nothing of it was pushed.',
+    `It cannot be undone. Type "${CANCEL_WORD}" and press Enter to cancel it; anything else, or Escape, keeps it.`,
+  ].join('\n')
+}
+
 function featureCard(t: Ticket): CardSpec {
   const actions: CardAction[] = []
   // Finished or cancelled: what is left is tidying up, chosen in a dialog (never automatic).
@@ -1443,7 +1469,7 @@ function featureCard(t: Ticket): CardSpec {
       const roots = t.prs.filter((p) => plannedOf(t, p)?.repo === repo && parentOf(t, p) === null && p.status !== 'merged' && p.worktree && p.baseSha)
       if (m.commits > 0 && roots.some((p) => !p.restack?.approved)) actions.push({ id: `update:${repo}`, label: `Update ${repo} lanes now (${m.commits} new on base)`, ...manual })
     }
-    actions.push({ id: 'cancel', label: 'Cancel ticket' })
+    actions.push(cancelAction(t))
   }
   const c = checklist(t)
   const asking = t.phase === 'planning' ? openQuestion(t) : undefined

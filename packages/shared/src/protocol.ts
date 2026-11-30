@@ -197,6 +197,8 @@ export interface InboxAction {
   needsValue?: { min: number; max: number; value: number }
   /** An override of what tring does by itself: drawn in the card's Manual menu, not on its face. */
   manual?: boolean
+  /** Not undone by a click: `warning` says what happens, and only typing `word` confirms (sent as the text). */
+  confirm?: { word: string; warning: string }
   /**
    * A choice shown above the buttons and sent with this one as its value:
    * the plan card's strategy picker. `misfit`: why the plan does not fit it as

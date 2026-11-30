@@ -312,6 +312,7 @@ export const TICKET_TOOLS: ToolDef[] = [
         text: { type: 'string', description: 'revise, skip, accept: the reason; answer: the user\'s answer; change: what to change, naming the PR; tell: the message.' },
         value: { type: 'integer', description: 'agents: how many, 4 to 16.' },
         file: { type: 'string', description: 'lease: the file, relative to its repo root (e.g. app.ts).' },
+        confirm: { type: 'string', description: 'cancel: "cancel", only after the user has confirmed it in their own words; without it the call is refused and says what cancelling does.' },
       },
       required: ['ticket', 'action'], additionalProperties: false,
     },

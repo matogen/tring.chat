@@ -780,7 +780,9 @@ You are asked things up front and shown the work at the end, not interrupted in 
    at work or under review (a pushed lane stays as it is, since rebasing it would need a
    force-push), it notices a pushed PR merged, and it resumes a paused PR that is handed
    work. The overrides (*Update lanes now*, *Mark merged*, *Resume*, *Agents*) sit in the
-   card's **Manual** menu.
+   card's **Manual** menu. **Cancel ticket** says what it does (agents stopped, worktrees and
+   branches kept for *Clean up…*, anything pushed left on the remote) and goes ahead only
+   when you type `cancel` and press Enter; the orchestrator needs your `cancel` too.
 3. **Looking it over, then pushing.** Once every PR is reviewed and passes together, and
    before anything is pushed, a *built* card lists each PR and what it does, every call
    the agents made for you to check, and where each branch goes when pushed.

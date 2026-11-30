@@ -10,7 +10,7 @@ import { secretEquals } from '../security.ts'
 import { TAB_NAME_MAX, ToolError, type ToolDef, type WorkflowTools } from '../orchestrator-tools.ts'
 import { cleanPrompt, typePrompt } from '../type-prompt.ts'
 import { coderBrief, integratorBrief, jobText, noteText, plannerBrief, reminderText, repoTests, reviewerBrief } from './briefs.ts'
-import { cardsFor, checklist, leased, NOT_RUNNING, openQuestion, prOf, pushBase, step, waitingOn, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
+import { cancelWarning, cardsFor, checklist, leased, NOT_RUNNING, openQuestion, prOf, pushBase, step, waitingOn, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
 import { HeadWatcher, type StackGit } from './git.ts'
 import { matches } from './plan.ts'
 import { toolsFor, type Role } from './stack-tools.ts'
@@ -1369,7 +1369,11 @@ export class WorkflowRunner implements WorkflowTools {
     const t = this.find(String(args['ticket'] ?? ''))
     const action = String(args['action'] ?? '')
     const pr = typeof args['pr'] === 'number' ? args['pr'] : undefined
-    const text = typeof args['text'] === 'string' ? args['text'] : undefined
+    // Cancel is typed, not just said: the orchestrator must have the user's own "cancel".
+    if (action === 'cancel' && String(args['confirm'] ?? '').trim().toLowerCase() !== 'cancel') {
+      throw new ToolError(`Cancelling is not undone. Tell the user what it does, and call again with confirm "cancel" only once they have said so:\n${cancelWarning(t)}`)
+    }
+    const text = action === 'cancel' ? 'cancel' : typeof args['text'] === 'string' ? args['text'] : undefined
     // approve: the strategy the user chose (and a final PR, for independent), as the plan card's picker sends it.
     const value = typeof args['value'] === 'number' ? args['value']
       : action === 'approve' && typeof args['strategy'] === 'string' ? `${args['strategy']}${args['combined'] === true ? ':combined' : ''}`

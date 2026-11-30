@@ -856,12 +856,28 @@ describe('stack engine: lanes, pushes and merges', () => {
     })
   })
 
-  it('stops everything on cancel, and takes no events after', () => {
+  it('stops everything on cancel, typed not clicked, and takes no events after', () => {
     const r = rig()
     r.approve()
-    expect(r.click('feature', 'cancel').commands).toEqual([{ do: 'closeAll' }])
+    const cancel = r.card('feature')!.actions.find((a) => a.id === 'cancel')!
+    expect(cancel.confirm!.word).toBe('cancel')
+    expect(cancel.confirm!.warning).toMatch(/^Cancelling CHV-1 stops its agents and closes their tiles[\s\S]*stay on this machine: Clean up… offers[\s\S]*Nothing of it was pushed\.[\s\S]*Type "cancel" and press Enter/)
+    // A click, or any other word, cancels nothing.
+    expect(r.click('feature', 'cancel').notice).toBe('type "cancel" to cancel the ticket')
+    expect(r.click('feature', 'cancel', { text: 'yes' }).notice).toMatch(/type "cancel"/)
+    expect(r.t.phase).toBe('building')
+    expect(r.click('feature', 'cancel', { text: 'Cancel' }).commands).toEqual([{ do: 'closeAll' }])
     expect(r.t.phase).toBe('abandoned')
     expect(r.send({ type: 'report', pr: 1, kind: 'interface_ready' }).notice).toMatch(/abandoned/)
+  })
+
+  it('says on the cancel warning what was pushed, and stays on the remote', () => {
+    const r = allClean()
+    r.integrate('api')
+    r.integrate('web')
+    r.click('built', 'push-stack:3')
+    r.send({ type: 'report', pr: 3, kind: 'pushed', url: 'u3' })
+    expect(r.card('feature')!.actions.find((a) => a.id === 'cancel')!.confirm!.warning).toContain('What was pushed stays on the remote, PRs open: CHV-1-3.')
   })
 })
 

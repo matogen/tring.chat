@@ -98,8 +98,10 @@ export interface WorkflowButton {
   id: string
   label: string
   primary: boolean
-  /** What it asks for before it is sent: nothing, words, or a number. */
-  input: 'none' | 'text' | 'value'
+  /** What it asks for before it is sent: nothing, words, a number, or the confirming word typed under a warning. */
+  input: 'none' | 'text' | 'value' | 'confirm'
+  /** For input 'confirm': what happens, and the word that confirms it. */
+  confirm?: { word: string; warning: string }
   /**
    * Whether a digit key presses it (1-9, in order, on a focused card). Not for
    * what starts, ends or publishes something (UNKEYED): approving the plan,
@@ -168,9 +170,10 @@ export function workflowCard(item: InboxItem): WorkflowCardView {
     buttons: (item.actions ?? []).map((a): WorkflowButton => a.needsValue
       ? { id: a.id, label: a.label, primary: !!a.primary, input: 'value', keyed: false, manual: !!a.manual, min: a.needsValue.min, max: a.needsValue.max, value: a.needsValue.value }
       : {
-          id: a.id, label: a.label, primary: !!a.primary, input: a.needsText ? 'text' : 'none',
+          id: a.id, label: a.label, primary: !!a.primary, input: a.confirm ? 'confirm' : a.needsText ? 'text' : 'none',
+          ...(a.confirm ? { confirm: a.confirm } : {}),
           // By its verb: push-stack:3 and push-single:api are pushes too.
-          keyed: !a.needsText && !a.manual && a !== pick && !UNKEYED.has(a.id.split(':')[0]!),
+          keyed: !a.needsText && !a.confirm && !a.manual && a !== pick && !UNKEYED.has(a.id.split(':')[0]!),
           manual: !!a.manual,
         }),
   }

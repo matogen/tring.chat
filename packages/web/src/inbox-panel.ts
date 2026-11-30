@@ -582,6 +582,23 @@ export class InboxPanel {
         if (picker && b.id === picker.action) return send(b.id, undefined, pickerValue(picker, picked, ticked))
         if (b.input === 'none') return send(b.id)
         ask.hidden = false
+        if (b.input === 'confirm' && b.confirm) {
+          // Typed, not clicked: the warning says what happens; only the word, then Enter, does it.
+          const { word, warning } = b.confirm
+          const box = el('input', 'card-reason')
+          box.placeholder = `Type "${word}" and press Enter`
+          const abort = (): void => { ask.hidden = true; ask.replaceChildren(); root.focus() }
+          box.onkeydown = (e) => {
+            if (e.key === 'Escape') { e.preventDefault(); abort() }
+            if (e.key !== 'Enter') return
+            e.preventDefault()
+            if (box.value.trim().toLowerCase() === word) send(b.id, word)
+            else abort()
+          }
+          ask.replaceChildren(el('p', 'card-warning', warning), box)
+          box.focus()
+          return
+        }
         if (b.input === 'text') {
           const box = el('input', 'card-reason')
           box.placeholder = `${b.label.replace(/…$/, '')}: why? (Enter sends)`

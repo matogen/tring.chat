@@ -964,6 +964,7 @@ pre.card-body {
 .card-manual > summary { cursor: pointer; color: var(--dim); font-size: 12px; width: max-content; }
 .card-manual[open] { display: flex; flex-wrap: wrap; gap: 8px; }
 .card-manual[open] > summary { flex-basis: 100%; }
+.card-warning { white-space: pre-line; margin: 0 0 8px; color: var(--red); font-size: 13px; }
 .card-reason, .card-other, .card-reply {
   width: 100%;
   box-sizing: border-box;
