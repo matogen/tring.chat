@@ -1290,7 +1290,10 @@ function featureCard(t: Ticket): CardSpec {
       if (p.paused) actions.push({ id: `resume:${p.index}`, label: `Resume ${t.localKey}-${p.index}` })
     }
     for (const [repo, m] of Object.entries(t.baseMoved)) {
-      if (m.commits > 0) actions.push({ id: `update:${repo}`, label: `Update ${repo} lanes (${m.commits} new on base)` })
+      // Not while the update already asked for waits on its PRs: the base still
+      // reads as moved until they are rebased, and a second press does nothing more.
+      const roots = t.prs.filter((p) => plannedOf(t, p)?.repo === repo && parentOf(t, p) === null && p.status !== 'merged' && p.worktree && p.baseSha)
+      if (m.commits > 0 && roots.some((p) => !p.restack?.approved)) actions.push({ id: `update:${repo}`, label: `Update ${repo} lanes (${m.commits} new on base)` })
     }
     actions.push({ id: 'cancel', label: 'Cancel ticket' })
   }

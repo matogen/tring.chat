@@ -797,6 +797,22 @@ describe('stack engine: independent PRs', () => {
     expect(r.pr(1).restack).toBeNull()
   })
 
+  it('offers no second update while the one asked for waits on a busy coder', () => {
+    const r = rig({ plan: independentPlan() })
+    r.approve(undefined, 'independent')
+    r.send({ type: 'baseMoved', repo: 'api', commits: 2, conflict: false })
+    const update = () => r.card('feature')!.actions.find((a) => a.id === 'update:api')
+    expect(update()).toBeDefined()
+    // Both coders are still coding: the restacks wait for them.
+    expect(jobs(r.click('feature', 'update:api').commands)).toEqual([])
+    // The next base fetch still counts the commits, since nothing is rebased yet.
+    r.send({ type: 'baseMoved', repo: 'api', commits: 2, conflict: false })
+    expect(update()).toBeUndefined()
+    // Once PR 1 is free (tested, then reviewed) its restack goes.
+    r.pass(1, 'a1')
+    expect(jobs(r.review(1).commands)).toContainEqual({ pr: 1, job: 'restack' })
+  })
+
   it('updates only the unit that conflicts with a moved base', () => {
     const r = allClean()
     r.send({ type: 'baseMoved', repo: 'api', commits: 2, conflict: true, units: [2] })
