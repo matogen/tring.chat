@@ -14,7 +14,8 @@ import { advice } from './workflow-advice.ts'
 
 const ROOT = path.resolve('/src/api')
 
-interface FakeSession extends RunnerSession { typed: string[]; name: string; command: string; cwd: string }
+/** `up`: Claude Code runs in it; `prompt`: it is at its shell's prompt; `wrote`: keystrokes (relaunches), not prompts. */
+interface FakeSession extends RunnerSession { typed: string[]; wrote: string[]; name: string; command: string; cwd: string; up: boolean; prompt: boolean }
 
 /** Tiles that do nothing: what was typed into them is all a test reads. */
 function fakePm() {
@@ -39,10 +40,12 @@ function fakePm() {
       let slot = 1
       while (p.sessions.some((s) => s.slot === slot)) slot++
       const s: FakeSession = {
-        id: `s${++n}`, projectId, slot, name: spec.name, command: spec.command, cwd: spec.cwd, typed: [],
+        id: `s${++n}`, projectId, slot, name: spec.name, command: spec.command, cwd: spec.cwd, typed: [], wrote: [],
         claude: { id: `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`, cwd: spec.cwd },
         tracker: { status: 'idle' as SessionStatus },
-        write() {}, prompted() {},
+        up: true, prompt: false,
+        write(d: string) { this.wrote.push(d) }, prompted() {},
+        agentUp() { return this.up }, atShellPrompt() { return this.prompt },
       }
       p.sessions.push(s)
       return s
@@ -891,28 +894,127 @@ describe('WorkflowRunner: an agent that owes a report', () => {
     expect(r.tile('CHV-9-1')).toBeDefined()
   })
 
-  it('after a restart, runs a tile\'s command again when its conversation could not be reopened', async () => {
-    const r = await approved()
-    await r.flush()
-    const coder = r.tile('CHV-9-1')!
-    coder.claude = null
-    const written: string[] = []
-    coder.write = (d: string) => { written.push(d) }
-    let now = 5_000_000
+  /** tring again over the same tickets and tiles, as after a restart. */
+  async function restart(r: Awaited<ReturnType<typeof approved>>) {
+    const clock = { now: 5_000_000 }
     const again = new WorkflowRunner({
       store: r.store, settings: { get: () => r.settings }, git: fakeGit(), pm: r.pm,
       inbox: { list: () => [] }, quotaHigh: () => false, tileDir: path.join(r.dir, 'tiles'), url: 'http://127.0.0.1:7331',
-      mcpScript: '/opt/tring/tring-mcp.js', node: '/usr/bin/node', now: () => now,
+      mcpScript: '/opt/tring/tring-mcp.js', node: '/usr/bin/node', now: () => clock.now,
+      type: (s, text) => { (s as FakeSession).typed.push(text) },
     })
     await again.load()
     again.start()
     again.stop()
     await new Promise((res) => setTimeout(res, 20))
-    await again.pump()
-    expect(written).toEqual([])
-    now += 31_000
-    await again.pump(); await again.pump()
-    expect(written).toEqual([`${coder.command}\r`])
+    return {
+      again,
+      /** A pump, `ms` later. */
+      async at(ms: number) { clock.now += ms; await again.pump(); await new Promise((res) => setTimeout(res, 20)) },
+    }
+  }
+
+  it('after a restart, runs Claude Code again in its conversation when the tile is left at a shell prompt, and types nothing into the shell', async () => {
+    const r = await approved()
+    await r.flush()
+    const coder = r.tile('CHV-9-1')!
+    const conversation = coder.claude!.id
+    // The tile came back as a bare PowerShell: its Claude Code did not (CHV-2864-4).
+    coder.up = false; coder.prompt = true
+    const before = coder.typed.length
+    const { at } = await restart(r)
+    await at(0); await at(2000)
+    // The shell may still be starting Claude: nothing yet.
+    expect(coder.wrote).toEqual([])
+    await at(4000); await at(2000); await at(2000)
+    expect(coder.wrote).toEqual([`${coder.command} --resume ${conversation}\r`])
+    // Neither the resume message nor a reminder went into PowerShell.
+    expect(coder.typed.slice(before)).toEqual([])
+    // Claude Code is back: now it is told where it was.
+    coder.up = true; coder.prompt = false
+    await at(0); await at(6000); await at(2000)
+    expect(coder.typed.slice(before)).toEqual([expect.stringMatching(/^tring restarted, and reopened this conversation\. You were coding CHV-9-1\./)])
+    expect(coder.wrote).toHaveLength(1)
+  })
+
+  it('says the agent is not running, and offers a fresh one instead of a nudge, when Claude Code will not come back', async () => {
+    const r = await approved()
+    await r.flush()
+    const coder = r.tile('CHV-9-1')!
+    coder.up = false; coder.prompt = true
+    const before = coder.typed.length
+    const { again, at } = await restart(r)
+    await at(0); await at(6000)
+    expect(coder.wrote).toHaveLength(1)
+    // Each relaunch is given 30 s to come up.
+    await at(20_000)
+    expect(coder.wrote).toHaveLength(1)
+    await at(11_000)
+    expect(coder.wrote).toHaveLength(2)
+    expect(prOf(r.ticket(), 1)!.flags.blocked).toBeNull()
+    await at(31_000)
+    expect(coder.wrote).toHaveLength(2)
+    const pr = prOf(r.ticket(), 1)!
+    expect(pr.flags.blocked).toBe(`agent not running: Claude Code did not come back in its tile (slot ${coder.slot}) after 2 relaunches. Start a fresh agent on it.`)
+    const card = cardsFor(r.ticket()).find((c) => c.kind === 'blocked' && c.prIndex === 1)!
+    expect(card.title).toBe('CHV-9-1 Table: agent not running')
+    expect(card.actions.map((a) => a.id)).toEqual(['fresh', 'pause'])
+    // A nudge could only be typed into the shell.
+    await expect(again.ticketAction({ ticket: 'CHV-9', action: 'nudge', pr: 1 })).rejects.toThrow(ToolError)
+    await at(120_000)
+    expect(coder.wrote).toHaveLength(2)
+    expect(coder.typed.slice(before)).toEqual([])
+    // Fresh: a new tile and agent, briefed, and watched again.
+    expect(await again.ticketAction({ ticket: 'CHV-9', action: 'fresh', pr: 1 })).toMatch(/^Done: fresh CHV-9-1/)
+    const fresh = r.tile('CHV-9-1')!
+    expect(fresh.id).not.toBe(coder.id)
+    expect(fresh.command).not.toMatch(/--resume/)
+    expect(prOf(r.ticket(), 1)).toMatchObject({ work: 'coding', flags: expect.objectContaining({ blocked: null }) })
+    await at(0); await at(2000)
+    expect(fresh.typed).toEqual([expect.stringMatching(/You are taking over from an agent that got stuck/)])
+  })
+
+  it('runs Claude Code again before a tell reaches a tile that fell back to its shell', async () => {
+    const r = await approved()
+    await r.flush()
+    const coder = r.tile('CHV-9-1')!
+    // Claude crashed back to the prompt: it never said its conversation ended.
+    coder.up = false; coder.prompt = true
+    expect(await r.runner.ticketAction({ ticket: 'CHV-9', action: 'tell', pr: 1, text: 'use snake_case' })).toMatch(/Passed to CHV-9-1/)
+    const before = coder.typed.length
+    await r.flush(); r.advance(6000); await r.flush()
+    expect(coder.typed.slice(before)).toEqual([])
+    expect(coder.wrote).toEqual([`${coder.command} --resume ${coder.claude!.id}\r`])
+    coder.up = true; coder.prompt = false
+    await r.flush()
+    expect(coder.typed.slice(before)).toEqual([expect.stringContaining('use snake_case')])
+  })
+
+  it('says the agent is not running when its tile has closed', async () => {
+    const r = await approved()
+    await r.flush()
+    const coder = r.tile('CHV-9-1')!
+    coder.up = false; coder.tracker.status = 'exited'
+    await r.runner.pump()
+    await new Promise((res) => setTimeout(res, 20))
+    expect(coder.wrote).toEqual([])
+    expect(prOf(r.ticket(), 1)!.flags.blocked).toBe('agent not running: its tile has closed. Start a fresh agent on it.')
+  })
+
+  it('leaves a tile it cannot type a command into to the card', async () => {
+    const r = await approved()
+    await r.flush()
+    const coder = r.tile('CHV-9-1')!
+    // Not Claude, and not a prompt tring knows: it waits, and then says so.
+    coder.up = false
+    await r.runner.pump()
+    r.advance(119_000); await r.runner.pump()
+    await new Promise((res) => setTimeout(res, 20))
+    expect(prOf(r.ticket(), 1)!.flags.blocked).toBeNull()
+    r.advance(2000); await r.runner.pump()
+    await new Promise((res) => setTimeout(res, 20))
+    expect(coder.wrote).toEqual([])
+    expect(prOf(r.ticket(), 1)!.flags.blocked).toMatch(/^agent not running: Claude Code is not running in its tile \(slot \d+\), and tring could not start it there/)
   })
 })
 

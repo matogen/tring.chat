@@ -90,7 +90,7 @@ async function rig(strategy: Strategy) {
       const s: Tile = {
         id: `s${++n}`, projectId, slot, name: spec.name, cwd: spec.cwd, command: spec.command,
         claude: { id: `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`, cwd: spec.cwd },
-        tracker: { status: 'idle' as SessionStatus }, write() {}, prompted() {},
+        tracker: { status: 'idle' as SessionStatus }, write() {}, prompted() {}, agentUp: () => true, atShellPrompt: () => false,
       }
       const mcp = JSON.parse(readFileSync(/--mcp-config "([^"]+)"/.exec(spec.claudeArgs)![1]!, 'utf8'))
       const args = mcp.mcpServers['tring-stack'].args as string[]

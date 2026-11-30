@@ -53,6 +53,22 @@ export function shQuote(p: string): string {
   return `'${p.replace(/'/g, `'\\''`)}'`
 }
 
+/**
+ * A screen line that is a shell's prompt with nothing typed after it, so no
+ * program is running in the terminal: PowerShell's `PS C:\dir>`, cmd's
+ * `C:\dir>`, a POSIX `user@host:~/dir$` (a venv's `(env) ` before it), or a
+ * bare `$`. Claude Code's screen never ends on one: its last line is its
+ * input box or the hints under it. A prompt this does not know reads as
+ * "not a prompt", which only makes tring wait rather than type.
+ */
+export function isShellPrompt(line: string): boolean {
+  const l = line.trim()
+  return /^PS [^>]*>$/.test(l) ||
+    /^[A-Za-z]:\\[^>]*>$/.test(l) ||
+    /^(\([^)]*\) )?[\w.-]+@[\w.-]+[: ][^$#%]*[$#%]$/.test(l) ||
+    /^[$#%]$/.test(l)
+}
+
 /** Args for a plain interactive shell, with no command to run. */
 export function interactiveArgs(shell: string): string[] {
   switch (base(shell)) {

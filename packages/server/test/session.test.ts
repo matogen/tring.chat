@@ -137,6 +137,25 @@ describe('Session', () => {
     expect(s.takeSnapshot()).toBeNull()
   })
 
+  it('knows Claude Code runs in it only after a hook, and never while it is back at its shell\'s prompt', async () => {
+    const s = make()
+    await waitFor(() => s.atShellPrompt())
+    expect(s.agentUp()).toBe(false)
+    // A restored tile remembers its conversation before Claude Code is back, or when it never comes back.
+    s.setClaude({ id: '0b9f3c1e-6a2d-4f3b-9c8e-1d2e3f4a5b6c', cwd: process.cwd() })
+    expect(s.agentUp()).toBe(false)
+    // A hook came once, but the tile is at its prompt again: Claude crashed back to the shell.
+    s.agentAt(process.cwd())
+    expect(s.agentUp()).toBe(false)
+    // A program holds the terminal now, and has said it is Claude.
+    s.write(process.platform === 'win32' ? 'Start-Sleep -Seconds 30\r' : 'sleep 30\n')
+    await waitFor(() => !s.atShellPrompt())
+    expect(s.agentUp()).toBe(true)
+    // Its conversation ended (SessionEnd).
+    s.agentAt(null)
+    expect(s.agentUp()).toBe(false)
+  })
+
   describe('reopening a Claude conversation', () => {
     const id = '0b9f3c1e-6a2d-4f3b-9c8e-1d2e3f4a5b6c'
 

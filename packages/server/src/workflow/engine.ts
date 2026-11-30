@@ -172,9 +172,20 @@ export const STUCK_REASON = `no activity for ${Math.round(STUCK_MS / 60_000)} mi
 export const MAX_HELD_ROUNDS = 3
 const HELD_REASON = `${MAX_HELD_ROUNDS} review rounds in a row brought new held findings`
 
+/**
+ * How the blocked flag starts when the PR's agent is not running and tring
+ * could not bring it back (runner revive): a nudge would be typed into a bare
+ * shell, so its card offers a fresh agent instead.
+ */
+export const NOT_RUNNING = 'agent not running'
+
+export function notRunning(reason: string): boolean {
+  return reason.startsWith(NOT_RUNNING)
+}
+
 /** A blocked flag tring set itself (a stall), as opposed to the agent's own `blocked` (a question for the user). */
 export function stalled(reason: string): boolean {
-  return reason === STUCK_REASON || reason === HELD_REASON || reason.startsWith('tring could not ')
+  return reason === STUCK_REASON || reason === HELD_REASON || reason.startsWith('tring could not ') || notRunning(reason)
 }
 
 const RANK: Record<PrStatus, number> = {
@@ -743,6 +754,8 @@ function act(t: Ticket, e: Extract<EngineEvent, { type: 'action' }>, env: Engine
       pr!.flags.blocked = null
       pr!.heldRounds = 0
       pr!.lastActivity = env.now
+      // As with an answer: back at its coding, so tring watches the new agent.
+      if (pr!.status === 'coding' && pr!.work === 'idle') pr!.work = 'coding'
       out.push({ do: 'freshCoder', pr: pr!.index })
       return null
     case 'pause':
@@ -1168,14 +1181,18 @@ export function cardsFor(t: Ticket): CardSpec[] {
       // The agent's own `blocked` is a question for the user, answered into its
       // conversation; tring's (no activity, review rounds, a failed step) is a stall.
       const asked = !stalled(pr.flags.blocked)
+      // No agent to answer or nudge: only a fresh one can carry on.
+      const down = notRunning(pr.flags.blocked)
       cards.push({
         id: `${t.id}:blocked:${pr.index}`, kind: 'blocked', prIndex: pr.index,
-        title: asked ? `${key} ${title} needs you` : `${key} ${title} is stuck`,
+        title: asked ? `${key} ${title} needs you` : down ? `${key} ${title}: agent not running` : `${key} ${title} is stuck`,
         body: pr.flags.blocked,
-        actions: [
-          { id: 'answer', label: 'Answer…', needsText: true, ...(asked ? { primary: true } : {}) },
-          { id: 'nudge', label: 'Nudge', ...(asked ? {} : { primary: true }) }, { id: 'fresh', label: 'Fresh context' }, { id: 'pause', label: 'Pause PR' },
-        ],
+        actions: down
+          ? [{ id: 'fresh', label: 'Fresh context', primary: true }, { id: 'pause', label: 'Pause PR' }]
+          : [
+            { id: 'answer', label: 'Answer…', needsText: true, ...(asked ? { primary: true } : {}) },
+            { id: 'nudge', label: 'Nudge', ...(asked ? {} : { primary: true }) }, { id: 'fresh', label: 'Fresh context' }, { id: 'pause', label: 'Pause PR' },
+          ],
       })
     }
     if (pr.restack && !pr.restack.approved && !pr.restack.deferred) {

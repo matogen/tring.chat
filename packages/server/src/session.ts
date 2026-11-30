@@ -9,7 +9,7 @@ import { ActivityTracker, DEFAULT_IDLE_MS } from '@tring/shared/status'
 import { DEFAULT_SCROLLBACK, type ScreenSnapshot, type SessionInfo } from '@tring/shared/protocol'
 import { snapshot } from './snapshot.ts'
 import { useModernWidths } from './widths.ts'
-import { commandArgs, defaultShell, interactiveArgs, shQuote, usesPosixCd } from './shell.ts'
+import { commandArgs, defaultShell, interactiveArgs, isShellPrompt, shQuote, usesPosixCd } from './shell.ts'
 
 // Both xterm packages are CJS bundles that assign their exports in a way
 // Node's ESM lexer cannot detect, so `import { Terminal }` resolves to
@@ -343,6 +343,32 @@ export class Session {
     const out: string[] = []
     for (let y = Math.max(0, end - Math.max(1, lines)); y < end; y++) out.push(line(y))
     return out.join('\n')
+  }
+
+  /**
+   * The terminal is back at its shell's prompt: nothing runs in it. Read off
+   * the last line with anything on it, joined across the rows it wrapped onto
+   * (a worktree's path makes a long prompt).
+   */
+  atShellPrompt(): boolean {
+    const buf = this.term.buffer.active
+    let y = buf.length - 1
+    while (y >= 0 && !buf.getLine(y)?.translateToString(true).trim()) y--
+    if (y < 0) return false
+    let line = buf.getLine(y)!.translateToString(true)
+    while (y > 0 && buf.getLine(y)?.isWrapped) line = buf.getLine(--y)!.translateToString(true) + line
+    return isShellPrompt(line)
+  }
+
+  /**
+   * Claude Code is running here now. Not `claude`, which a restored tile has
+   * from before the restart, before its conversation is back (or when it never
+   * comes back): Claude has sent a hook since the tile started, its
+   * conversation has not ended, and the tile is not back at its shell's prompt
+   * (a crash ends it without a hook).
+   */
+  agentUp(): boolean {
+    return this.tracker.status !== 'exited' && this.agentCwd !== null && !this.atShellPrompt()
   }
 
   /** The agent stopped and said this; see `lastMessage`. */

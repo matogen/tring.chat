@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { commandArgs, defaultShell, interactiveArgs } from '../src/shell.ts'
+import { commandArgs, defaultShell, interactiveArgs, isShellPrompt } from '../src/shell.ts'
 
 describe('shell resolution', () => {
   it('passes commands the way each shell expects', () => {
@@ -37,5 +37,33 @@ describe('shell resolution', () => {
 
   it('falls back to $SHELL on this platform rather than a hardcoded path', () => {
     expect(defaultShell()).toBe(process.env['SHELL'] ?? '/bin/bash')
+  })
+})
+
+describe('isShellPrompt', () => {
+  it('knows a bare prompt: PowerShell, cmd, a POSIX shell', () => {
+    for (const line of [
+      'PS C:\\Matogen\\Internal Matogen\\bampro.worktrees\\CHV-2864-4>',
+      'PS C:\\Users\\User> ',
+      'C:\\Windows\\System32>',
+      'ruan@box:~/src/api$',
+      'root@box:/srv# ',
+      '(.venv) ruan@box:~/src/api$',
+      '$',
+    ]) expect(isShellPrompt(line), line).toBe(true)
+  })
+
+  it("is not a prompt with a command typed after it, or Claude Code's own screen", () => {
+    for (const line of [
+      'PS C:\\Users\\User> claude --resume 0b9f3c1e-6a2d-4f3b-9c8e-1d2e3f4a5b6c',
+      'ruan@box:~/src/api$ claude',
+      '  ? for shortcuts',
+      '  ⏵⏵ auto mode on (shift+tab to cycle)',
+      '│ >                                                       │',
+      '╰──────────────────────────────────────────────────────────╯',
+      '> ',
+      'tring restarted, and reopened this conversation. You were coding CHV-2864-4.',
+      '',
+    ]) expect(isShellPrompt(line), line).toBe(false)
   })
 })

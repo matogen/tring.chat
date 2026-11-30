@@ -10,7 +10,7 @@ import { secretEquals } from '../security.ts'
 import { TAB_NAME_MAX, ToolError, type ToolDef, type WorkflowTools } from '../orchestrator-tools.ts'
 import { cleanPrompt, typePrompt } from '../type-prompt.ts'
 import { coderBrief, integratorBrief, jobText, noteText, plannerBrief, reminderText, repoTests, reviewerBrief } from './briefs.ts'
-import { cardsFor, checklist, openQuestion, prOf, pushBase, step, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
+import { cardsFor, checklist, NOT_RUNNING, openQuestion, prOf, pushBase, step, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
 import { HeadWatcher, type StackGit } from './git.ts'
 import { matches } from './plan.ts'
 import { toolsFor, type Role } from './stack-tools.ts'
@@ -37,6 +37,10 @@ export interface RunnerSession {
   tracker: { status: SessionStatus }
   write(data: string): void
   prompted(): void
+  /** Claude Code is running in the tile now (Session.agentUp): only then is anything typed into it. */
+  agentUp(): boolean
+  /** The tile is at its shell's prompt (Session.atShellPrompt): a command typed now runs. */
+  atShellPrompt(): boolean
 }
 
 export interface RunnerDeps {
@@ -127,8 +131,14 @@ const BASE_FETCH_MS = 10 * 60_000
 export const UNREPORTED_MS = 90_000
 /** After a restart, how long a reopened agent is given to settle before it is told where it was. */
 const RESUMED_SETTLE_MS = 5000
-/** After a restart, how long a tile may stay without a Claude before its command is run again. */
+/** How long a tile at its shell's prompt is left before Claude Code is run in it again: a reopened one may still be starting. */
+const PROMPT_SETTLE_MS = 5000
+/** How long a relaunched Claude Code is given to come up (its first hook) before tring tries again. */
 const RELAUNCH_MS = 30_000
+/** Relaunches of one tile's Claude Code before its PR's card says the agent is not running. */
+const MAX_RELAUNCHES = 2
+/** How long an agent may stay down, with tring unable to relaunch it, before its PR's card says so. */
+const DOWN_MS = 2 * 60_000
 /** Reminders per piece of work; after that the stuck check (engine, STUCK_MS) puts a card up. */
 const MAX_REMINDERS = 2
 /** The phases in which a ticket's agents are at work. */
@@ -144,11 +154,11 @@ export class WorkflowRunner implements WorkflowTools {
   private readonly lastActivity = new Map<string, number>()
   /** Tiles read back from tiles.json at startup: reopened by a restart, and not yet told so. */
   private restarted = new Set<string>()
-  private startedAt = 0
   /** Per tile: since when it has been idle owing a report, and the reminders sent for what it owes. */
   private readonly quietSince = new Map<string, number>()
   private readonly reminders = new Map<string, { owes: string; sent: number; spell: number }>()
-  private readonly relaunched = new Set<string>()
+  /** Per tile whose agent is down while it has work: since when, and its relaunches (revive). */
+  private readonly down = new Map<string, { since: number; tries: number; at: number; told: boolean }>()
   /** Tickets whose lost tab is being made again (recover). */
   private readonly recovering = new Set<string>()
   /** The restart's resume, which the first pump waits for. */
@@ -184,7 +194,6 @@ export class WorkflowRunner implements WorkflowTools {
 
   start(): void {
     this.stop()
-    this.startedAt = this.now
     this.resuming = this.resume().catch((err) => { console.warn('tring: resuming tickets after the restart:', err) })
     this.timer = setInterval(() => { void this.pump() }, 2000)
     this.timer.unref?.()
@@ -432,6 +441,7 @@ export class WorkflowRunner implements WorkflowTools {
     // One tile per role and PR (and repo, for an integrator): a respawn replaces the record.
     this.tiles = this.tiles.filter((r) => !(r.ticketId === t.id && r.role === role && r.pr === pr && (r.repo ?? null) === (repo ?? null)))
     this.tiles.push({ token, ticketId: t.id, role, pr, ...(repo ? { repo } : {}), projectId: s.projectId, slot: s.slot, ...(range ? { range } : {}) })
+    this.down.delete(this.key(t.id, role, pr, repo))
     await this.saveTiles()
     if (role === 'coder' && pr !== null) {
       await this.d.store.update(t.id, (x) => { const p = prOf(x, pr); if (p) p.coder = { projectId: s.projectId, slot: s.slot, claudeId: null } })
@@ -532,7 +542,7 @@ export class WorkflowRunner implements WorkflowTools {
           }
         }
       } catch (err) {
-        if (r.pr !== null) await this.apply(t.id, { type: 'blocked', pr: r.pr, reason: `tring could not bring its agent back: ${(err as Error).message}` })
+        if (r.pr !== null) await this.apply(t.id, { type: 'blocked', pr: r.pr, reason: `${NOT_RUNNING}: tring could not bring it back (${(err as Error).message})` })
       }
     }
   }
@@ -565,28 +575,24 @@ export class WorkflowRunner implements WorkflowTools {
    * never called the tool), and after a restart every agent is idle in a
    * reopened conversation that nobody typed into. Each is told once per quiet
    * spell, at most MAX_REMINDERS times for one piece of work; past that the
-   * stuck check puts a card up. A restored tile whose conversation could not
-   * be reopened runs its command again.
+   * stuck check puts a card up. A tile whose Claude Code is not running is
+   * brought back first (revive).
    */
   remind(): void {
     const waiting = new Set(this.d.inbox.list().filter((i) => i.kind !== 'reply').map((i) => i.sessionId))
     for (const r of this.tiles) {
       const k = this.key(r.ticketId, r.role, r.pr, r.repo)
       const t = this.d.store.get(r.ticketId)
-      const owes = t ? this.owed(t, r) : null
-      const s = owes ? this.sessionOf(r) : undefined
+      if (!t) continue
+      const owes = this.owed(t, r)
+      const queued = !!this.queues.get(k)?.length
+      const s = owes || queued ? this.sessionOf(r) : undefined
       // Not just a closed tile: the whole tab is gone, and the agent with it.
-      if (owes && !s && !this.tabOf(t!)) { void this.recover(t!); continue }
-      if (!owes || !s || s.tracker.status === 'exited') { this.quietSince.delete(k); continue }
-      if (!s.claude) {
-        if (this.restarted.has(k) && !this.relaunched.has(k) && this.now - this.startedAt >= RELAUNCH_MS &&
-          s.tracker.status !== 'busy' && s.command?.startsWith('claude ')) {
-          this.relaunched.add(k)
-          s.write(`${s.command}\r`)
-        }
-        continue
-      }
-      if (this.queues.get(k)?.length || s.tracker.status === 'busy' || waiting.has(s.id)) { this.quietSince.delete(k); continue }
+      if (owes && !s && !this.tabOf(t)) { void this.recover(t); continue }
+      if (!s) { this.quietSince.delete(k); this.down.delete(k); continue }
+      if (!s.agentUp()) { this.quietSince.delete(k); this.revive(t, r, s, k); continue }
+      this.down.delete(k)
+      if (!owes || queued || s.tracker.status === 'busy' || waiting.has(s.id)) { this.quietSince.delete(k); continue }
       const since = this.quietSince.get(k) ?? this.now
       this.quietSince.set(k, since)
       const restarted = this.restarted.has(k)
@@ -600,7 +606,49 @@ export class WorkflowRunner implements WorkflowTools {
     }
   }
 
-  /** Types queued messages into tiles whose agents are idle and not holding a prompt. */
+  /**
+   * A tile with something for its agent, where Claude Code is not running: a
+   * restart reopened the tile but not its conversation, or Claude crashed back
+   * to the shell. Nothing is typed into it meanwhile (deliver): at the shell's
+   * prompt, Claude Code is run again in its conversation, up to
+   * MAX_RELAUNCHES times. When that fails, the tile has closed, or it never
+   * shows a prompt to type at, the PR's card says the agent is not running
+   * and offers a fresh one, not a nudge.
+   */
+  private revive(t: Ticket, r: TileRecord, s: RunnerSession, k: string): void {
+    const d = this.down.get(k) ?? { since: this.now, tries: 0, at: 0, told: false }
+    this.down.set(k, d)
+    if (d.told) return
+    const exited = s.tracker.status === 'exited'
+    const command = exited ? null : this.relaunchCommand(t, r, s)
+    const settle = d.tries ? RELAUNCH_MS : PROMPT_SETTLE_MS
+    if (command && d.tries < MAX_RELAUNCHES && s.tracker.status !== 'busy' && s.atShellPrompt() &&
+      this.now - Math.max(d.since, d.at) >= settle) {
+      d.tries++
+      d.at = this.now
+      s.write(`${command}\r`)
+      return
+    }
+    const failed = d.tries >= MAX_RELAUNCHES && this.now - d.at >= RELAUNCH_MS
+    if (!exited && !failed && this.now - d.since < DOWN_MS) return
+    d.told = true
+    const why = exited ? 'its tile has closed'
+      : d.tries ? `Claude Code did not come back in its tile (slot ${r.slot}) after ${d.tries} relaunch${d.tries > 1 ? 'es' : ''}`
+        : `Claude Code is not running in its tile (slot ${r.slot}), and tring could not start it there`
+    if (r.pr !== null) void this.run(t.id, { type: 'blocked', pr: r.pr, reason: `${NOT_RUNNING}: ${why}. Start a fresh agent on it.` })
+    else console.warn(`tring: ${t.localKey} ${r.role}${r.repo ? ` (${r.repo})` : ''}: ${NOT_RUNNING}: ${why}`)
+  }
+
+  /** What runs the tile's Claude Code again in its conversation; null when tring does not know the conversation. */
+  private relaunchCommand(t: Ticket, r: TileRecord, s: RunnerSession): string | null {
+    const base = (s.command ?? '').replace(/\s+--resume\s+\S+/g, '').trim()
+    if (!base.startsWith('claude ')) return null
+    const p = r.role === 'coder' && r.pr !== null ? prOf(t, r.pr) : undefined
+    const conversation = s.claude?.id ?? p?.coderConversation ?? null
+    return conversation ? `${base} --resume ${conversation}` : null
+  }
+
+  /** Types queued messages into tiles whose agents are running, idle and not holding a prompt. */
   async deliver(): Promise<void> {
     const waiting = new Set(this.d.inbox.list().filter((i) => i.kind !== 'reply').map((i) => i.sessionId))
     for (const r of this.tiles) {
@@ -617,7 +665,8 @@ export class WorkflowRunner implements WorkflowTools {
         }
       }
       if (!q?.length) continue
-      const idle = !!s.claude && s.tracker.status !== 'busy' && !waiting.has(s.id)
+      // Never into a bare shell: a tile whose Claude is not running is revived first (remind).
+      const idle = s.agentUp() && s.tracker.status !== 'busy' && !waiting.has(s.id)
       if (!idle) { this.idleSince.delete(s.id); continue }
       const since = this.idleSince.get(s.id) ?? this.now
       this.idleSince.set(s.id, since)
