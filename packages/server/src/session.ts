@@ -282,8 +282,16 @@ export class Session {
   }
 
   resize(cols: number, rows: number): void {
-    if (this.disposed || cols < 1 || rows < 1) return
-    this.pty.resize(cols, rows)
+    // An exited PTY cannot be resized (node-pty throws, and a viewer's resize
+    // turned that into a toast); its screen stays as it ended.
+    if (this.disposed || cols < 1 || rows < 1 || this.tracker.status === 'exited') return
+    try {
+      this.pty.resize(cols, rows)
+    } catch (err) {
+      // Exited a moment before the tracker heard.
+      if (/exited/i.test((err as Error).message)) return
+      throw err
+    }
     this.term.resize(cols, rows)
   }
 

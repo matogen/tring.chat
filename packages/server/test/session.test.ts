@@ -102,6 +102,14 @@ describe('Session', () => {
     expect(s.tracker.exitCode).toBe(3)
   })
 
+  it('ignores a resize once its shell has exited, keeping the screen it ended with', async () => {
+    const s = make('exit 3')
+    await waitFor(() => s.tracker.status === 'exited')
+    const { cols, rows } = s
+    expect(() => s.resize(cols + 10, rows + 5)).not.toThrow()
+    expect([s.cols, s.rows]).toEqual([cols, rows])
+  })
+
   /**
    * A stand-in for a full-screen app on a scroll: it waits for exactly one
    * three-byte sequence and then redraws far more than SUSTAINED_BYTES, all
