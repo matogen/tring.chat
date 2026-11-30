@@ -711,6 +711,10 @@ export class WorkflowRunner implements WorkflowTools {
   /** The runner's clock: deliveries every pump, the engine's tick every 30 s, base fetches every 10 min. */
   async pump(): Promise<void> {
     await this.resuming
+    for (const r of this.tiles) {
+      const s = this.sessionOf(r)
+      if (s?.tracker.status === 'busy' && s.agentUp()) this.alive(r)
+    }
     this.remind()
     await this.deliver()
     const active = this.d.store.list().filter((t) => t.phase === 'building' || t.phase === 'integrating')
@@ -907,7 +911,12 @@ export class WorkflowRunner implements WorkflowTools {
   /** Any hook from a workflow tile: its agent is alive. */
   onHook(sessionId: string): void {
     const r = this.recordOfSession(sessionId)
-    if (!r || r.pr === null) return
+    if (r) this.alive(r)
+  }
+
+  /** Its agent is at work: hooks, or a tile still printing (a long test run sends no hooks). Recorded at most once a minute. */
+  private alive(r: TileRecord): void {
+    if (r.pr === null) return
     const k = this.key(r.ticketId, r.role, r.pr)
     if (this.now - (this.lastActivity.get(k) ?? 0) < ACTIVITY_EVERY_MS) return
     this.lastActivity.set(k, this.now)
@@ -1372,7 +1381,6 @@ export class WorkflowRunner implements WorkflowTools {
       answer: () => [byKind('blocked'), 'answer'],
       change: () => [built, 'change'],
       enough: () => [byKind('ask'), 'enough'],
-      nudge: () => [byKind('blocked'), 'nudge'],
       fresh: () => [byKind('blocked'), 'fresh'],
       pause: () => [byKind('blocked'), 'pause'],
       route: () => [cards.find((c) => c.kind === 'integration' && c.actions.some((a) => a.id === `route:${pr}`)), `route:${pr}`],

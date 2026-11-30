@@ -751,7 +751,10 @@ too (a lease), and its lane reads *waiting on CHV-1-3* meanwhile. If the owner i
 work (paused, its tile closed or down) or does not answer within 10 minutes, tring gives
 the lease itself. Only a decline reaches you, and its card can *Let CHV-1-4 edit app.ts*.
 An answer of yours that names the file gives the lease too, as does telling the
-orchestrator. At most *Agents per ticket* (4–16) work at once, and none start while the usage
+orchestrator. A quiet agent is tring's to deal with, not yours: one that stops without
+reporting is reminded, one silent for 10 minutes (no hooks, and its tile not printing)
+is nudged twice, then a coder is given a fresh agent with its brief, and only if that
+is quiet too does a card ask you. A paused PR is left alone. At most *Agents per ticket* (4–16) work at once, and none start while the usage
 panel shows a limit at 90 % or more. The ticket's feature card (pinned at the top of the
 inbox, on the phone too) shows its progress and checklist; the tab shows a work view: a
 stack joined bottom up, independent units side by side, or a single PR's commits, each

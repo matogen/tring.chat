@@ -295,14 +295,14 @@ export const TICKET_TOOLS: ToolDef[] = [
   },
   {
     name: 'ticket_action',
-    description: 'Do what a ticket\'s card buttons do, when the user says it to you: approve the plan, ask for changes, restack, fix or skip a finding, push, mark merged, nudge, pause, set agents, cancel; answer the planner\'s question (answer with text: a choice\'s letter or the user\'s own words; enough: no more questions) or a PR\'s blocked agent (answer with pr and text); after the build, a change the user wants (change with text naming the PR, e.g. CHV-1-2, or tell with pr); for a failed integration check, send it to a PR to fix (route, with pr), run it again (retry, with repo) or accept it (accept, with repo and the reason). Or "tell" to pass the user\'s words to one PR\'s agent: the only way to message a ticket\'s agents. Or "lease" (pr and file) when the user lets a PR edit a file another PR owns: tring stops refusing its edits there. To a PR still building it is a note; to one that is built (reviewed, not pushed) it is a change: coded, tested, reviewed and restacked again.',
+    description: 'Do what a ticket\'s card buttons do, when the user says it to you: approve the plan, ask for changes, restack, fix or skip a finding, push, mark merged, start a fresh agent, pause, set agents, cancel; answer the planner\'s question (answer with text: a choice\'s letter or the user\'s own words; enough: no more questions) or a PR\'s blocked agent (answer with pr and text); after the build, a change the user wants (change with text naming the PR, e.g. CHV-1-2, or tell with pr); for a failed integration check, send it to a PR to fix (route, with pr), run it again (retry, with repo) or accept it (accept, with repo and the reason). Or "tell" to pass the user\'s words to one PR\'s agent: the only way to message a ticket\'s agents. Or "lease" (pr and file) when the user lets a PR edit a file another PR owns: tring stops refusing its edits there. To a PR still building it is a note; to one that is built (reviewed, not pushed) it is a change: coded, tested, reviewed and restacked again.',
     inputSchema: {
       type: 'object',
       properties: {
         ticket: { type: 'string', description: 'Its key or title.' },
         action: {
           type: 'string',
-          enum: ['approve', 'revise', 'cancel', 'agents', 'restack', 'fix', 'skip', 'fix-all', 'push', 'push-stack', 'merged', 'open-final', 'push-single', 'merged-final', 'answer', 'enough', 'change', 'nudge', 'fresh', 'pause', 'resume', 'route', 'retry', 'accept', 'tell', 'lease'],
+          enum: ['approve', 'revise', 'cancel', 'agents', 'restack', 'fix', 'skip', 'fix-all', 'push', 'push-stack', 'merged', 'open-final', 'push-single', 'merged-final', 'answer', 'enough', 'change', 'fresh', 'pause', 'resume', 'route', 'retry', 'accept', 'tell', 'lease'],
         },
         strategy: { type: 'string', enum: ['independent', 'stacked', 'single'], description: 'approve: how the units land, as the user chose; without it, the plan card\'s pre-selected one.' },
         combined: { type: 'boolean', description: 'approve with independent: through a feature branch and one final PR.' },

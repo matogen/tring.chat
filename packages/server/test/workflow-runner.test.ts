@@ -798,6 +798,23 @@ describe('WorkflowRunner: an agent that owes a report', () => {
     expect(reminders(coder.typed)).toHaveLength(2)
   })
 
+  it('nudges a quiet agent itself, but never one whose tile is still printing (a long test run sends no hooks)', async () => {
+    const r = await approved()
+    await r.flush()
+    const coder = r.tile('CHV-9-1')!
+    coder.tracker.status = 'busy'
+    for (let i = 0; i < 25; i++) { r.advance(30_000); await r.runner.pump() }
+    await new Promise((res) => setTimeout(res, 20))
+    expect(r.ticket().log.map((l) => l.text)).not.toContain('no activity for 10 minutes: nudged it')
+    // Quiet now: tring nudges it, and the nudge is typed in; no card for the user.
+    coder.tracker.status = 'idle'
+    const before = coder.typed.length
+    for (let i = 0; i < 25; i++) { r.advance(30_000); await r.flush() }
+    expect(r.ticket().log.map((l) => l.text)).toContain('no activity for 10 minutes: nudged it')
+    expect(coder.typed.slice(before)).toContainEqual(expect.stringMatching(/^tring has not heard from you in a while/))
+    expect(cardsFor(r.ticket()).filter((c) => c.kind === 'blocked')).toEqual([])
+  })
+
   it('does not remind an agent that is working, waiting on a card, or has reported', async () => {
     const r = await approved()
     await r.flush()

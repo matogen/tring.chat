@@ -331,6 +331,8 @@ export interface StackPr {
   changes?: string[]
   /** Making such a change: a head it moves restacks what sits on it without asking, until it is review-clean again. */
   changing?: boolean
+  /** What tring did by itself about its quiet agent, for one piece of work (`for`): nudges, then a fresh agent (engine tick). */
+  selfHelp?: { for: string; n: number }
   /** Files another PR owns that its edits were refused, latest first: its card offers to let it edit them. */
   denied?: Array<{ path: string; owner: number }>
 }

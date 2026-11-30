@@ -443,8 +443,7 @@ describe('stack engine: restacks', () => {
     const r = stacked()
     const old = r.pr(2).baseSha!
     r.send({ type: 'headMoved', pr: 1, sha: 'a9' })
-    r.send({ type: 'blocked', pr: 2, reason: 'x' })
-    r.click('blocked', 'nudge', { pr: 2 })
+    r.pr(2).work = 'idle' // between jobs
     const res = r.click('restack', 'restack', { pr: 2 })
     expect(res.commands).toContainEqual({ do: 'work', pr: 2, newTile: true, job: { kind: 'restack', onto: 'feature/CHV-1-1-orders-table', from: old, retarget: null } })
     r.send({ type: 'report', pr: 2, kind: 'restacked', sha: 'b9', evidence: 'ok', git: { head: 'b9', clean: true, diffChanged: false } })
@@ -457,7 +456,7 @@ describe('stack engine: restacks', () => {
     const r = stacked({ plan })
     r.send({ type: 'report', pr: 2, kind: 'interface_ready' })
     r.send({ type: 'headMoved', pr: 1, sha: 'a9' })
-    r.send({ type: 'blocked', pr: 2, reason: 'x' }); r.click('blocked', 'nudge', { pr: 2 })
+    r.pr(2).work = 'idle' // between jobs
     r.click('restack', 'restack', { pr: 2 })
     const up = r.send({ type: 'report', pr: 2, kind: 'restacked', sha: 'b9', evidence: 'ok', git: { head: 'b9', clean: true } })
     expect(r.pr(4).restack).toMatchObject({ approved: true })
@@ -467,7 +466,7 @@ describe('stack engine: restacks', () => {
 
   it('restacks without asking when the setting says so', () => {
     const r = stacked({ restack: 'auto' })
-    r.send({ type: 'blocked', pr: 2, reason: 'x' }); r.click('blocked', 'nudge', { pr: 2 })
+    r.pr(2).work = 'idle' // between jobs
     const res = r.send({ type: 'headMoved', pr: 1, sha: 'a9' })
     expect(jobs(res.commands)).toEqual([{ pr: 2, job: 'restack' }])
     expect(r.card('restack', 2)).toBeUndefined()
@@ -507,13 +506,13 @@ describe('stack engine: when things go wrong', () => {
     expect(res.commands.filter((c) => c.do === 'review').map((c) => (c as { pr: number }).pr)).toEqual([1, 2])
   })
 
-  it('puts a blocked PR on a card: nudge it, give it a fresh context, or pause it', () => {
+  it('puts a blocked PR on a card: answer it, give it a fresh context, or pause it; never a nudge', () => {
     const r = rig()
     r.approve()
     r.send({ type: 'blocked', pr: 1, reason: 'conflict in src/app.ts, which PR 2 owns' })
     expect(r.card('blocked', 1)!.body).toMatch(/conflict/)
-    expect(r.click('blocked', 'nudge', { pr: 1 }).commands).toContainEqual({ do: 'note', pr: 1, note: { kind: 'nudge' } })
-    r.send({ type: 'blocked', pr: 1, reason: 'again' })
+    expect(r.card('blocked', 1)!.actions.map((a) => a.id)).toEqual(['answer', 'fresh', 'pause'])
+    expect(r.click('blocked', 'nudge', { pr: 1 }).notice).toMatch(/no longer current/)
     expect(r.click('blocked', 'fresh', { pr: 1 }).commands).toContainEqual({ do: 'freshCoder', pr: 1 })
   })
 
@@ -528,12 +527,14 @@ describe('stack engine: when things go wrong', () => {
     const res = r.click('blocked', 'answer', { pr: 1, text: 'soft' })
     expect(res.commands).toContainEqual({ do: 'note', pr: 1, note: { kind: 'tell', text: 'soft' } })
     expect(r.pr(1)).toMatchObject({ work: 'coding', flags: expect.objectContaining({ blocked: null }) })
-    // Back at work, so the stuck check watches it again.
+    // Back at work, so the stuck check watches it again: tring nudges, then a fresh agent, then the card.
+    for (let i = 0; i < 3; i++) { r.advance(STUCK_MS + 1000); r.send({ type: 'tick' }) }
+    expect(r.card('blocked', 1)).toBeUndefined()
     r.advance(STUCK_MS + 1000)
     r.send({ type: 'tick' })
     const stuck = r.card('blocked', 1)!
     expect(stuck.title).toMatch(/is stuck$/)
-    expect(stuck.actions.find((a) => a.primary)!.id).toBe('nudge')
+    expect(stuck.actions.find((a) => a.primary)!.id).toBe('fresh')
   })
 
   it('leaves a paused PR alone: no stuck card, no reopening on a restart, and a stale stall goes (CHV-2864-3)', () => {
@@ -564,16 +565,46 @@ describe('stack engine: when things go wrong', () => {
     expect(r.pr(1).work).toBe('idle')
   })
 
-  it('calls a working agent stuck after ten quiet minutes, and not before', () => {
+  it('nudges a quiet coder itself, twice, then gives it a fresh agent, and only then asks the user', () => {
     const r = rig()
     r.approve()
     r.advance(STUCK_MS - 1000)
-    r.send({ type: 'tick' })
-    expect(r.card('blocked', 1)).toBeUndefined()
+    expect(r.send({ type: 'tick' }).commands).toEqual([])
     r.send({ type: 'activity', pr: 1 })
-    r.advance(STUCK_MS + 1000)
-    r.send({ type: 'tick' })
-    expect(r.card('blocked', 1)!.body).toMatch(/no activity/)
+    const quiet = () => { r.advance(STUCK_MS + 1000); return r.send({ type: 'tick' }).commands.filter((c) => 'pr' in c && c.pr === 1) }
+    expect(quiet()).toEqual([{ do: 'note', pr: 1, note: { kind: 'nudge' } }])
+    expect(r.card('blocked', 1)).toBeUndefined()
+    // Not before another ten quiet minutes.
+    r.advance(60_000)
+    expect(r.send({ type: 'tick' }).commands).toEqual([])
+    expect(quiet()).toEqual([{ do: 'note', pr: 1, note: { kind: 'nudge' } }])
+    expect(quiet()).toEqual([{ do: 'freshCoder', pr: 1 }])
+    expect(r.card('blocked', 1)).toBeUndefined()
+    expect(quiet()).toEqual([])
+    expect(r.card('blocked', 1)!.body).toBe('no activity for 10 minutes, after tring nudged it 2 times and started a fresh agent')
+    expect(r.t.log.filter((l) => l.text.startsWith('no activity')).map((l) => l.text)).toEqual([
+      'no activity for 10 minutes: nudged it', 'no activity for 10 minutes: nudged it',
+      'no activity for 10 minutes after 2 nudges: started a fresh agent',
+      'no activity for 10 minutes, after tring nudged it 2 times and started a fresh agent',
+    ])
+  })
+
+  it('starts the nudges afresh for each piece of work, and sends a fresh agent its fix again', () => {
+    const r = rig()
+    r.approve()
+    const quiet = () => { r.advance(STUCK_MS + 1000); return r.send({ type: 'tick' }).commands }
+    quiet(); quiet()
+    // Its work moved on (a fix): two more nudges before a fresh agent.
+    r.t.prs[0]!.status = 'in-review'
+    r.t.prs[0]!.work = 'fixing'
+    r.t.prs[0]!.review = { round: 1, reviewer: null, range: { base: 'a', head: 'b' }, findings: [
+      { id: '1.1.1', severity: 'high', file: 'db/x.sql', line: 1, summary: 's', proof: 'p', holds: true, resolution: 'fix-requested', preExisting: false } as never,
+    ] }
+    expect(quiet().filter((c) => c.do === 'note')).toHaveLength(1)
+    quiet()
+    const fresh = quiet()
+    expect(fresh[0]).toEqual({ do: 'freshCoder', pr: 1 })
+    expect(fresh).toContainEqual(expect.objectContaining({ do: 'work', pr: 1, job: expect.objectContaining({ kind: 'fix' }) }))
   })
 })
 

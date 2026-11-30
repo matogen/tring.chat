@@ -183,6 +183,9 @@ export interface StepResult {
 export const STUCK_MS = 10 * 60_000
 /** What the stuck check sets a PR's blocked flag to: tring's own, not an agent's `blocked`. */
 export const STUCK_REASON = `no activity for ${Math.round(STUCK_MS / 60_000)} minutes`
+/** Nudges tring sends a quiet agent itself, one per STUCK_MS, before it gives a coder a fresh agent. */
+export const AUTO_NUDGES = 2
+const isStuck = (reason: string | null): boolean => !!reason?.startsWith(STUCK_REASON)
 /** Review rounds in a row that each bring new held findings before the PR counts as stuck. */
 export const MAX_HELD_ROUNDS = 3
 const HELD_REASON = `${MAX_HELD_ROUNDS} review rounds in a row brought new held findings`
@@ -198,16 +201,43 @@ export function notRunning(reason: string): boolean {
   return reason.startsWith(NOT_RUNNING)
 }
 
+/**
+ * A PR whose agent has been quiet for STUCK_MS: tring deals with it, not the
+ * user. Its coder is nudged, AUTO_NUDGES times for one piece of work, then
+ * given a fresh agent with its brief; only if that is quiet too does a card
+ * go up. A quiet reviewer is reminded by the runner, then carded.
+ */
+function selfHelp(t: Ticket, pr: StackPr, env: EngineEnv, out: Command[]): void {
+  const at = `${pr.status}:${pr.work}:${pr.reviewing ? 'review' : 'code'}`
+  const n = pr.selfHelp?.for === at ? pr.selfHelp.n : 0
+  pr.selfHelp = { for: at, n: n + 1 }
+  pr.lastActivity = env.now
+  if (!pr.reviewing && n < AUTO_NUDGES) {
+    log(t, env, pr.index, 'tring', `${STUCK_REASON}: nudged it`)
+    out.push({ do: 'note', pr: pr.index, note: { kind: 'nudge' } })
+    return
+  }
+  if (!pr.reviewing && n === AUTO_NUDGES && pr.worktree) {
+    log(t, env, pr.index, 'tring', `${STUCK_REASON} after ${AUTO_NUDGES} nudges: started a fresh agent`)
+    // A fix, restack or push is sent to the new agent again (schedule); coding is its brief.
+    if (pr.work !== 'coding') pr.work = 'idle'
+    out.push({ do: 'freshCoder', pr: pr.index })
+    return
+  }
+  pr.flags.blocked = pr.reviewing ? STUCK_REASON : `${STUCK_REASON}, after tring nudged it ${AUTO_NUDGES} times and started a fresh agent`
+  log(t, env, pr.index, 'tring', pr.flags.blocked)
+}
+
 /** A paused PR is not stuck: a stall tring flagged on it goes (its card with it). */
 function unstall(t: Ticket, pr: StackPr, env: EngineEnv): void {
-  if (pr.flags.blocked !== STUCK_REASON) return
+  if (!isStuck(pr.flags.blocked)) return
   pr.flags.blocked = null
   log(t, env, pr.index, 'tring', 'paused: no longer watched for activity')
 }
 
 /** A blocked flag tring set itself (a stall), as opposed to the agent's own `blocked` (a question for the user). */
 export function stalled(reason: string): boolean {
-  return reason === STUCK_REASON || reason === HELD_REASON || reason.startsWith('tring could not ') || notRunning(reason)
+  return isStuck(reason) || reason === HELD_REASON || reason.startsWith('tring could not ') || notRunning(reason)
 }
 
 const RANK: Record<PrStatus, number> = {
@@ -487,7 +517,7 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
         if (pr.work === 'idle' && !pr.reviewing) continue
         if (e.prs && !e.prs.includes(pr.index)) continue
         pr.lastActivity = env.now
-        if (pr.flags.blocked === STUCK_REASON) {
+        if (isStuck(pr.flags.blocked)) {
           pr.flags.blocked = null
           log(t, env, pr.index, 'tring', 'restarted: reopened its agent')
         }
@@ -499,10 +529,7 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
         if (pr.paused) { unstall(t, pr, env); continue }
         const busy = pr.work !== 'idle' || pr.reviewing
         // Waiting on a peer is not stuck: an unanswered request is dealt with below.
-        if (busy && !pr.flags.blocked && waitingOn(t, pr.index) === null && env.now - pr.lastActivity > STUCK_MS) {
-          pr.flags.blocked = STUCK_REASON
-          log(t, env, pr.index, 'tring', pr.flags.blocked)
-        }
+        if (busy && !pr.flags.blocked && waitingOn(t, pr.index) === null && env.now - pr.lastActivity > STUCK_MS) selfHelp(t, pr, env, out)
       }
       // A request its owner has left unanswered as long: the owner is as good
       // as away, so tring lets the asker edit the files; with none named, it is stuck.
@@ -812,12 +839,6 @@ function act(t: Ticket, e: Extract<EngineEvent, { type: 'action' }>, env: Engine
       out.push({ do: 'note', pr: pr!.index, note: { kind: 'leased', files: [file] } })
       return null
     }
-    case 'nudge':
-      pr!.flags.blocked = null
-      pr!.heldRounds = 0
-      pr!.lastActivity = env.now
-      out.push({ do: 'note', pr: pr!.index, note: { kind: 'nudge' } })
-      return null
     case 'fresh':
       pr!.flags.blocked = null
       pr!.heldRounds = 0
@@ -1263,7 +1284,8 @@ export function cardsFor(t: Ticket): CardSpec[] {
             { id: 'answer', label: 'Answer…', needsText: true, ...(asked ? { primary: true } : {}) },
             // A file another PR owns that it needs: the user lets it edit it.
             ...leaseable(t, pr).map((f) => ({ id: `lease:${f}`, label: `Let ${key} edit ${f}` })),
-            { id: 'nudge', label: 'Nudge', ...(asked ? {} : { primary: true }) }, { id: 'fresh', label: 'Fresh context' }, { id: 'pause', label: 'Pause PR' },
+            // No Nudge: tring nudges a quiet agent itself (selfHelp).
+            { id: 'fresh', label: 'Fresh context', ...(asked ? {} : { primary: true }) }, { id: 'pause', label: 'Pause PR' },
           ],
       })
     }
