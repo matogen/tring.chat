@@ -11,12 +11,14 @@ import { interviewLines, localKeyOf } from './tickets.ts'
 
 /** A coder's rules. Its own branch it may push, except a single PR's unit, whose branch tring keeps local. */
 const rules = (t: Ticket): string => `Rules of this ticket (tring enforces them; a refused tool call says why):
-- You work in your own worktree only. One agent per worktree.
+- You work in your own worktree only, on your own branch. Never develop, main or another branch, and no new branches.
+  One agent per worktree.
 - You may edit only the files your PR owns. For anything else, call \`request_change\` to ask the PR that owns it.
 - Never create, edit or comment on tickets in any tracker (Goby, Jira, GitHub issues). tring keeps local tickets.
 ${t.strategy === 'single' ? `- Commit as you go, on your own branch. Never push: tring pushes the single PR.
 - Never open a PR, merge or rebase unless tring tells you to.` : `- Commit as you go. You may push your own branch whenever you like (\`git push -u origin HEAD\`; after a rebase,
-  with --force-with-lease) until its PR is open; never another branch, and never --force. Once tring has opened
+  \`git push --force-with-lease origin HEAD\`) until its PR is open; always name what you push (a bare \`git push\`
+  may go to the base branch), never another branch, and never --force. Once tring has opened
   your PR, pushes into it wait until it is reviewed and the user says push.
 - Never open a PR, merge or rebase unless tring tells you to: tring opens your PR, once it is reviewed and the user says push.`}
 - Test as much as the project allows: unit tests always, integration and end-to-end tests where the project has them.
@@ -204,7 +206,7 @@ Resolve conflicts in files you own; if one is in a file you do not own, run \`gi
 the evidence.${pr.prUrl ? ` Your PR (${pr.prUrl}) is already open: do not push the rebased branch until tring tells you to${job.retarget ? `; tring then points it at ${job.retarget}` : ''}.` : ''}`
     case 'push':
       return pr.prUrl
-        ? `The user says push. Push your rebased branch with \`git push --force-with-lease\`, then call \`open_pr\`
+        ? `The user says push. Push your rebased branch with \`git push --force-with-lease origin HEAD\`, then call \`open_pr\`
 (any title and body; your PR ${pr.prUrl} keeps its own): tring points it at \`${job.base}\`.`
         : `The user says push. Push your branch (\`git push -u origin HEAD\`), then call \`open_pr\` with a title and body:
 tring opens the draft PR against \`${job.base}\`. Write the body with the pr skill if it is installed, and say it is

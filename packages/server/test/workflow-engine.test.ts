@@ -797,6 +797,14 @@ describe('stack engine: independent PRs', () => {
     expect(r.pr(1).restack).toBeNull()
   })
 
+  it('turns down a test report made off the PR\'s own branch', () => {
+    const r = rig()
+    r.approve()
+    const res = r.send({ type: 'report', pr: 1, kind: 'tests_passing', sha: 'a1', evidence: 'ok', git: { head: 'a1', clean: true, branch: 'develop' } })
+    expect(res.commands).toContainEqual({ do: 'note', pr: 1, note: { kind: 'rejected', why: expect.stringMatching(/on develop, not your branch feature\/CHV-1-1-orders-table/) } })
+    expect(r.pr(1).status).toBe('coding')
+  })
+
   it('offers no second update while the one asked for waits on a busy coder', () => {
     const r = rig({ plan: independentPlan() })
     r.approve(undefined, 'independent')
@@ -899,8 +907,8 @@ describe('stack engine: a single PR of agent commits', () => {
     const r = rig()
     const res = r.approve(ordersPlan(), 'single')
     expect(r.t.strategy).toBe('single')
-    expect(r.pr(1).branch).toBe('tring/CHV-1-1-orders-table')
-    expect(res.commands).toContainEqual(expect.objectContaining({ do: 'createWorktree', pr: 1, branch: 'tring/CHV-1-1-orders-table', from: 'origin/develop' }))
+    expect(r.pr(1).branch).toBe('feature/CHV-1-1-orders-table')
+    expect(res.commands).toContainEqual(expect.objectContaining({ do: 'createWorktree', pr: 1, branch: 'feature/CHV-1-1-orders-table', from: 'origin/develop' }))
     expect(r.t.combined['api']).toMatchObject({ branch: 'feature/CHV-1-orders', base: 'develop', units: [1, 2], status: 'local' })
     expect(r.t.combined['web']).toMatchObject({ units: [3] })
     r.send({ type: 'report', pr: 1, kind: 'interface_ready' })
@@ -916,7 +924,7 @@ describe('stack engine: a single PR of agent commits', () => {
     const res = r.review(2)
     expect(res.commands).toContainEqual({
       do: 'integrate', repo: 'api', base: 'develop',
-      tips: [{ unit: 1, branch: 'tring/CHV-1-1-orders-table', sha: 'a1' }, { unit: 2, branch: 'tring/CHV-1-2-orders-api', sha: 'b1' }],
+      tips: [{ unit: 1, branch: 'feature/CHV-1-1-orders-table', sha: 'a1' }, { unit: 2, branch: 'feature/CHV-1-2-orders-api', sha: 'b1' }],
       assemble: [
         { unit: 1, from: r.pr(1).baseSha, head: 'a1', message: 'Orders table\n\nsmall\n\nCHV-1-1' },
         { unit: 2, from: r.pr(2).baseSha, head: 'b1', message: 'Orders API\n\nsmall\n\nCHV-1-2' },

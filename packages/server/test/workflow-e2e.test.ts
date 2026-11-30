@@ -209,7 +209,7 @@ describe('the multi-PR workflow end to end, with scripted agents and real git', 
     expect(r.opened).toEqual([{ head: combined.branch, base: 'develop' }])
     // On origin: the PR's branch is develop plus one commit per unit, titled with it; the units' own branches stay local.
     expect(git(r.origin, 'log', '--format=%s', `develop..${combined.branch}`).split('\n')).toEqual(['Orders API', 'Orders table'])
-    expect(git(r.origin, 'branch', '--list', 'tring/*')).toBe('')
+    for (const p of r.ticket().prs) expect(git(r.origin, 'branch', '--list', p.branch)).toBe('')
     await r.runner.ticketAction({ ticket: 'CHV-11', action: 'merged-final', repo: id })
     expect(r.ticket().phase).toBe('done')
     expect(r.errors).toEqual([])

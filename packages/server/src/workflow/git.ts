@@ -58,18 +58,6 @@ export class StackGit {
     return current.ok && current.out.trim() ? current.out.trim() : 'main'
   }
 
-  /** The prefix most of the repo's branches have (`feat/`, `feature/`…); `feature/` when none do. */
-  async branchPrefix(repo: string): Promise<string> {
-    const r = await git(repo, ['for-each-ref', '--format=%(refname:short)', 'refs/heads'])
-    const counts = new Map<string, number>()
-    for (const b of r.out.split(/\r?\n/)) {
-      const at = b.indexOf('/')
-      if (at > 0) counts.set(b.slice(0, at), (counts.get(b.slice(0, at)) ?? 0) + 1)
-    }
-    const best = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]
-    return best ? `${best[0]}/` : 'feature/'
-  }
-
   /** A new worktree with `branch` made from `from`, beside the repo's other worktrees. */
   async createWorktree(repo: string, spec: { branch: string; from: string }): Promise<WorktreeMade> {
     const bad = await this.ops.checkBranch(repo, spec.branch)
@@ -89,11 +77,12 @@ export class StackGit {
     return { path: path.resolve(dir), baseSha: base.out.trim() }
   }
 
-  /** HEAD, and whether there is anything uncommitted (untracked files included). */
-  async check(worktree: string): Promise<{ head: string; clean: boolean }> {
+  /** HEAD, the branch checked out ('' when detached), and whether there is anything uncommitted (untracked files included). */
+  async check(worktree: string): Promise<{ head: string; branch: string; clean: boolean }> {
     const head = await git(worktree, ['rev-parse', 'HEAD'])
+    const branch = await git(worktree, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
     const status = await git(worktree, ['status', '--porcelain', '--untracked-files=normal'])
-    return { head: head.out.trim(), clean: status.ok && status.out.trim() === '' }
+    return { head: head.out.trim(), branch: branch.ok ? branch.out.trim() : '', clean: status.ok && status.out.trim() === '' }
   }
 
   /** Each branch's head, in one call; null for a branch that does not exist. */

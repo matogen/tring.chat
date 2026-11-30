@@ -54,11 +54,6 @@ describe('StackGit', { timeout: 30_000 }, () => {
     expect(await sg.baseBranch(plain)).toBe('main')
   })
 
-  it('names branches with the prefix the repo already uses most', async () => {
-    expect(await sg.branchPrefix(repo)).toBe('feat/')
-    expect(await sg.branchPrefix(other)).toBe('feature/')
-  })
-
   it('says where origin is, so tring knows the forge, and null without one', async () => {
     expect(await sg.originUrl(repo)).toBe(origin)
     const lone = path.join(tmp, 'lone')
@@ -78,14 +73,18 @@ describe('StackGit', { timeout: 30_000 }, () => {
     expect(path.dirname(wt.path)).toBe(path.join(tmp, 'app.worktrees'))
     const second = await sg.createWorktree(repo, { branch: 'feat/CHV-1-2-api', from: 'feat/CHV-1-1-table' })
     expect(second.baseSha).toBe(wt.baseSha)
+    // Tracking nothing: a bare `git push` from a branch made off origin/develop would otherwise go to develop.
+    expect(() => git(wt.path, 'rev-parse', '--abbrev-ref', '@{upstream}')).toThrow()
   })
 
-  it('reports a worktree\'s HEAD and whether it is clean', async () => {
+  it('reports a worktree\'s HEAD, its branch, and whether it is clean', async () => {
     const wt = await sg.createWorktree(repo, { branch: 'feat/check', from: 'origin/develop' })
     const sha = commit(wt.path, 'one.ts', '1\n')
-    expect(await sg.check(wt.path)).toEqual({ head: sha, clean: true })
+    expect(await sg.check(wt.path)).toEqual({ head: sha, branch: 'feat/check', clean: true })
     writeFileSync(path.join(wt.path, 'scratch.ts'), 'wip')
-    expect(await sg.check(wt.path)).toEqual({ head: sha, clean: false })
+    expect(await sg.check(wt.path)).toEqual({ head: sha, branch: 'feat/check', clean: false })
+    git(wt.path, 'checkout', '-q', '--detach')
+    expect((await sg.check(wt.path)).branch).toBe('')
   })
 
   it('reads branch heads in one call, null for a branch that is gone', async () => {

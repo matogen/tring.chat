@@ -270,6 +270,10 @@ export const TICKET_TOOLS: ToolDef[] = [
             required: ['path'], additionalProperties: false,
           },
         },
+        branch_kind: {
+          type: 'string', enum: ['feature', 'bugfix', 'hotfix'],
+          description: 'What its branches are named under: feature/<KEY>-<n>-… (the default), bugfix/… for a bug, hotfix/… for an urgent fix to production. Agents never work on the base branch.',
+        },
       },
       required: ['title', 'text', 'source', 'repos'],
       additionalProperties: false,

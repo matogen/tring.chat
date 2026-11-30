@@ -28,6 +28,8 @@ import { fits, matches, validatePlan } from './plan.ts'
 export interface GitCheck {
   head: string
   clean: boolean
+  /** The branch checked out in the worktree ('' when detached); absent when the caller did not look. */
+  branch?: string
   /** restacked only: whether the unit's own change differs (git patch-id). */
   diffChanged?: boolean
 }
@@ -460,6 +462,9 @@ function report(t: Ticket, e: Extract<EngineEvent, { type: 'report' }>, env: Eng
   pr.lastActivity = env.now
 
   const verified = (r: { sha: string; git: GitCheck }): string | null => {
+    if (r.git.branch !== undefined && r.git.branch !== pr.branch) {
+      return `your worktree is on ${r.git.branch || 'a detached HEAD'}, not your branch ${pr.branch}: work only there (git switch ${pr.branch}, bringing your commits), then report again`
+    }
     if (!r.git.clean) return 'the worktree has uncommitted changes: commit them, run the tests again and report on that commit'
     if (r.git.head !== r.sha) return `you reported on ${r.sha.slice(0, 8)}, but HEAD is ${r.git.head.slice(0, 8)}: run the tests on HEAD and report that`
     return null
@@ -863,15 +868,15 @@ function approvePlan(t: Ticket, env: EngineEnv, out: Command[]): string | null {
       const units = assemblyOrder(plan.prs.filter((p) => p.repo === repo.id), plan.interfaces).map((p) => p.index)
       if (!units.length) continue
       t.combined[repo.id] = {
-        branch: env.combinedBranchFor?.(t, repo.id) ?? `feature/${t.localKey}-${slug(t.title)}`, base: repo.baseBranch, units,
+        branch: env.combinedBranchFor?.(t, repo.id) ?? `${t.branchKind ?? 'feature'}/${t.localKey}-${slug(t.title)}`, base: repo.baseBranch, units,
         commits: [], status: 'local', prUrl: null, onOrigin: false,
       }
     }
   }
   t.prs = plan.prs.map((p) => ({
     index: p.index,
-    // A single PR's units never leave the machine: tring makes the PR's branch from them.
-    branch: t.strategy === 'single' ? `tring/${defaultBranch(t, p).replace(/^feature\//, '')}` : env.branchFor?.(t, p) ?? defaultBranch(t, p),
+    // A single PR's units never leave the machine (tring makes the PR's branch from them), but are named alike.
+    branch: env.branchFor?.(t, p) ?? defaultBranch(t, p),
     worktree: null,
     status: 'planned',
     work: 'idle',
@@ -1639,7 +1644,7 @@ function findFinding(t: Ticket, id: string): { f: Finding; pr: StackPr } | undef
 
 function defaultBranch(t: Ticket, p: PlannedPr): string {
   const slug = p.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'pr'
-  return `feature/${t.localKey}-${p.index}-${slug}`
+  return `${t.branchKind ?? 'feature'}/${t.localKey}-${p.index}-${slug}`
 }
 
 function log(t: Ticket, env: EngineEnv, pr: number | null, who: Ticket['log'][number]['who'], text: string): void {

@@ -58,7 +58,6 @@ function fakeGit(over: Partial<Record<keyof StackGit, unknown>> = {}): StackGit 
   return {
     isRepo: async () => true,
     baseBranch: async () => 'develop',
-    branchPrefix: async () => 'feat/',
     createWorktree: async () => ({ path: path.resolve(`/wt/${++wt}`), baseSha: 'base0' }),
     check: async () => ({ head: 'a1', clean: true }),
     heads: async (_repo: string, branches: string[]) => new Map(branches.map((b) => [b, null])),
@@ -248,7 +247,7 @@ describe('WorkflowRunner: the tiles\' tools', () => {
     expect(r.tile('CHV-9 planner')).toBeUndefined()
     const coder = r.tile('CHV-9-1')!
     expect(coder.cwd).toBe(path.resolve('/wt/1'))
-    expect(r.ticket().prs[0]).toMatchObject({ branch: 'feat/CHV-9-1-table', status: 'coding', coder: { slot: coder.slot } })
+    expect(r.ticket().prs[0]).toMatchObject({ branch: 'feature/CHV-9-1-table', status: 'coding', coder: { slot: coder.slot } })
     await r.flush()
     expect(coder.typed[0]).toMatch(/You are the coder for CHV-9-1/)
     expect(coder.typed[0]).toContain('db/**')
@@ -286,14 +285,16 @@ describe('WorkflowRunner: the gates', () => {
     const coder = r.tile('CHV-9-1')!
     const push = (command: string) => r.runner.gate(coder.id, 'Bash', { command })
     const branch = r.ticket().prs[0]!.branch
-    for (const ok of ['git push -u origin HEAD', 'git push', `git push origin ${branch}`, `git push origin HEAD:${branch}`,
+    for (const ok of ['git push -u origin HEAD', `git push origin ${branch}`, `git push origin HEAD:${branch}`,
       'git push --force-with-lease origin HEAD', `git add -A && git commit -m "x" && git push -u origin HEAD`]) {
       expect([ok, push(ok)]).toEqual([ok, null])
     }
     for (const [bad, why] of [
+      // A bare push goes where the branch tracks: for one made off origin/develop, develop.
+      ['git push', /Name what you push/], ['git push origin', /Name what you push/], ['git push --force-with-lease', /Name what you push/],
       ['git push origin develop', /develop is not your branch/], ['git push --force origin HEAD', /--force is not allowed/],
       ['git push -f', /-f is not allowed/], ['git push --all', /--all is not allowed/], ['git push upstream HEAD', /to origin, not upstream/],
-      ['git push origin --delete feat/CHV-9-2-api', /--delete is not allowed/], ['git -C ../other push', /without -C/],
+      ['git push origin --delete feature/CHV-9-2-api', /--delete is not allowed/], ['git -C ../other push', /without -C/],
       [`git push origin HEAD:${branch} HEAD:main`, /HEAD:main is not your branch/],
     ] as const) {
       expect(push(bad)).toMatchObject({ decision: 'deny', reason: expect.stringMatching(why) })
@@ -304,7 +305,44 @@ describe('WorkflowRunner: the gates', () => {
     await r.store.update(r.ticket().id, (t) => { t.prs[0]!.prUrl = 'https://github.com/o/r/pull/1' })
     expect(push('git push -u origin HEAD')).toMatchObject({ decision: 'deny', reason: expect.stringMatching(/Your PR is open/) })
     await r.store.update(r.ticket().id, (t) => { t.prs[0]!.pushAllowed = true })
-    expect(push('git push --force-with-lease')).toBeNull()
+    expect(push('git push --force-with-lease origin HEAD')).toBeNull()
+    // The user's Push lets its own branch through, and nothing else.
+    expect(push('git push origin HEAD:develop')).toMatchObject({ decision: 'deny', reason: expect.stringMatching(/HEAD:develop is not your branch/) })
+  })
+
+  it('keeps a coder on its own branch: never the base or main lines, no new branches', async () => {
+    const r = await approved()
+    const coder = r.tile('CHV-9-1')!
+    const run = (command: string) => r.runner.gate(coder.id, 'Bash', { command })
+    const branch = r.ticket().prs[0]!.branch
+    expect(branch).toBe('feature/CHV-9-1-table')
+    for (const bad of ['git checkout develop', 'git switch main', 'git checkout origin/develop', 'git switch feature/CHV-9-2-api',
+      'git checkout -b scratch', 'git switch -c scratch', 'git checkout master && git pull']) {
+      expect([bad, run(bad)]).toEqual([bad, { decision: 'deny', reason: expect.stringMatching(/Stay on your branch, feature\/CHV-9-1-table/) }])
+    }
+    for (const ok of [`git checkout ${branch}`, `git switch ${branch}`, 'git checkout -- db/x.sql', 'git checkout HEAD~1 -- db/x.sql',
+      'git checkout db/x.sql', 'git log develop..HEAD', 'git rebase --onto origin/develop abc123']) {
+      expect([ok, run(ok)]).toEqual([ok, null])
+    }
+  })
+
+  it('refuses a test report made on any branch but the PR\'s own', async () => {
+    const r = await rig(fakeGit({ check: async () => ({ head: 'a1', branch: 'develop', clean: true }) }))
+    await r.runner.startTicket({ key: 'CHV-9', title: 'Orders', text: 'show orders', source: 'goby', repos: [{ path: ROOT }] })
+    await new Promise((res) => setTimeout(res, 50))
+    await r.as('CHV-9 planner')('submit_plan', { plan })
+    await r.runner.act(r.ticket().id, cardsFor(r.ticket()).find((c) => c.kind === 'plan')!.id, 'approve')
+    await new Promise((res) => setTimeout(res, 50))
+    await expect(r.as('CHV-9-1')('report', { kind: 'tests_passing', sha: 'a1', evidence: 'ok' }))
+      .rejects.toThrow(/your worktree is on develop, not your branch feature\/CHV-9-1-table/)
+  })
+
+  it('names a ticket\'s branches feature/, or bugfix/ or hotfix/ when the ticket says so, never anything else', async () => {
+    const r = await rig()
+    await r.runner.startTicket({ key: 'CHV-7', title: 'Fix totals', text: 't', source: 'goby', repos: [{ path: ROOT }], branch_kind: 'bugfix' })
+    expect(r.ticket().branchKind).toBe('bugfix')
+    await expect(r.runner.startTicket({ key: 'CHV-8', title: 'x', text: 't', source: 'goby', repos: [{ path: ROOT }], branch_kind: 'develop' }))
+      .rejects.toThrow(/branch_kind is one of feature, bugfix, hotfix/)
   })
 
   it('pre-allows a coder\'s git add, commit and push, so auto mode does not refuse them; tring\'s hook still decides the push', async () => {
@@ -339,13 +377,16 @@ describe('WorkflowRunner: the gates', () => {
   it('keeps reviewers read-only, and has no say over tiles that are not the workflow\'s', async () => {
     const r = await approved()
     await r.as('CHV-9-1')('report', { kind: 'tests_passing', sha: 'a1', evidence: 'ok' })
+    // The reviewer's tile opens once its files are written.
+    const end = Date.now() + 5000
+    while (!r.tile('CHV-9-1 review') && Date.now() < end) await new Promise((res) => setTimeout(res, 10))
     const reviewer = r.tile('CHV-9-1 review')!
     expect(r.runner.gate(reviewer.id, 'Write', { file_path: path.resolve('/wt/1/db/x.sql') })).toMatchObject({ decision: 'deny', reason: expect.stringMatching(/read-only/) })
     expect(r.runner.gate(reviewer.id, 'Bash', { command: 'git push' })).toMatchObject({ decision: 'deny' })
     const coder = r.tile('CHV-9-1')!
     expect(r.runner.gate(coder.id, 'Edit', { file_path: path.resolve('/wt/1/db/x.sql') })).toMatchObject({ decision: 'deny', reason: expect.stringMatching(/being reviewed/) })
     expect(r.runner.gate('someone-else', 'Edit', { file_path: '/x' })).toBeNull()
-  })
+  }, 20_000)
 
   it('says which ticket a tile belongs to, for the orchestrator\'s send_prompt refusal', async () => {
     const r = await approved()
@@ -627,7 +668,7 @@ describe('WorkflowRunner: independent PRs and a final combined PR', () => {
   it('approves as the strategy the orchestrator was told, with a final PR named like the repo\'s branches', async () => {
     const r = await approvedAs('independent', true)
     expect(r.ticket()).toMatchObject({ strategy: 'independent', combinedPr: true })
-    expect(r.ticket().combined['api']).toMatchObject({ branch: 'feat/CHV-9-orders', base: 'develop', status: 'local', onOrigin: false })
+    expect(r.ticket().combined['api']).toMatchObject({ branch: 'feature/CHV-9-orders', base: 'develop', status: 'local', onOrigin: false })
   })
 
   it('pushes the feature branch first, then lets the unit push against it', async () => {
@@ -638,10 +679,10 @@ describe('WorkflowRunner: independent PRs and a final combined PR', () => {
       t.integration['api'] = { status: 'passing', base: 'b0', tips: { 1: 'a1' }, sha: 'm1', conflict: null, evidence: 'ok' }
     })
     await r.runner.ticketAction({ ticket: 'CHV-9', action: 'push', pr: 1 })
-    expect(pushed).toEqual([[ROOT, 'origin/develop', 'feat/CHV-9-orders']])
+    expect(pushed).toEqual([[ROOT, 'origin/develop', 'feature/CHV-9-orders']])
     expect(r.ticket().combined['api']!.onOrigin).toBe(true)
     await r.flush()
-    expect(r.tile('CHV-9-1')!.typed.join('\n')).toContain('`feat/CHV-9-orders`')
+    expect(r.tile('CHV-9-1')!.typed.join('\n')).toContain('`feature/CHV-9-orders`')
   })
 
   it('opens the final PR once every unit is merged into the feature branch, and follows it to done', async () => {
@@ -656,7 +697,7 @@ describe('WorkflowRunner: independent PRs and a final combined PR', () => {
       t.combined['api']!.onOrigin = true
     })
     expect(await r.runner.ticketAction({ ticket: 'CHV-9', action: 'open-final', repo: 'api' })).toMatch(/Done/)
-    expect(opened).toEqual([expect.objectContaining({ head: 'feat/CHV-9-orders', base: 'develop', title: 'CHV-9 Orders' })])
+    expect(opened).toEqual([expect.objectContaining({ head: 'feature/CHV-9-orders', base: 'develop', title: 'CHV-9 Orders' })])
     expect(r.ticket().combined['api']).toMatchObject({ status: 'pushed', prUrl: BB_FINAL })
     await r.runner.readForge(r.ticket())
     expect(r.ticket().phase).not.toBe('done')
@@ -706,8 +747,8 @@ describe('WorkflowRunner: a single PR of agent commits', () => {
     })
     await r.as('CHV-9 api integration')('report_integration', { sha: 's1', passed: true, evidence: 'all pass' })
     expect(await r.runner.ticketAction({ ticket: 'CHV-9', action: 'push-single', repo: 'api' })).toMatch(/Done/)
-    expect(pushed).toEqual([[ROOT, 's1', 'feat/CHV-9-orders', null]])
-    expect(opened).toEqual([expect.objectContaining({ head: 'feat/CHV-9-orders', base: 'develop', title: 'CHV-9 Orders' })])
+    expect(pushed).toEqual([[ROOT, 's1', 'feature/CHV-9-orders', null]])
+    expect(opened).toEqual([expect.objectContaining({ head: 'feature/CHV-9-orders', base: 'develop', title: 'CHV-9 Orders' })])
     expect(r.ticket().combined['api']).toMatchObject({ status: 'pushed', pushedSha: 's1', prUrl: 'https://bitbucket.org/matogen/api/pull-requests/7' })
     expect(r.ticket().prs[0]).toMatchObject({ status: 'pushed', prUrl: 'https://bitbucket.org/matogen/api/pull-requests/7' })
   })

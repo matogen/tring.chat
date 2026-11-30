@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { InboxItem, ProjectInfo, SessionStatus } from '@tring/shared/protocol'
-import { EFFORTS, MODEL_NAME, type RoleModel, type StackPr, type Ticket, type TicketRepo, type TicketView, type WorkflowSettings } from '@tring/shared/workflow'
+import { BRANCH_KINDS, EFFORTS, MODEL_NAME, type BranchKind, type RoleModel, type StackPr, type Ticket, type TicketRepo, type TicketView, type WorkflowSettings } from '@tring/shared/workflow'
 import { Forge, isPrUrl } from './forge.ts'
 import { writeAtomic } from '../card-store.ts'
 import type { GateDecision } from '../hook-route.ts'
@@ -142,7 +142,6 @@ export class WorkflowRunner implements WorkflowTools {
   private readonly queues = new Map<string, string[]>()
   private readonly idleSince = new Map<string, number>()
   private readonly lastActivity = new Map<string, number>()
-  private readonly prefixes = new Map<string, string>()
   /** Tiles read back from tiles.json at startup: reopened by a restart, and not yet told so. */
   private restarted = new Set<string>()
   private startedAt = 0
@@ -221,14 +220,7 @@ export class WorkflowRunner implements WorkflowTools {
       },
       quotaHigh: this.d.quotaHigh(),
       repoIdForPath: (p) => path.basename(p),
-      branchFor: (t, p) => {
-        const slug = p.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'pr'
-        return `${this.prefixes.get(p.repo) ?? 'feature/'}${t.localKey}-${p.index}-${slug}`
-      },
-      combinedBranchFor: (t, repo) => {
-        const slug = t.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'ticket'
-        return `${this.prefixes.get(repo) ?? 'feature/'}${t.localKey}-${slug}`
-      },
+      // Branches are the engine's own names: <kind>/<KEY>-<n>-<slug>, never a repo's base.
     }
   }
 
@@ -866,20 +858,26 @@ export class WorkflowRunner implements WorkflowTools {
       const cmd = String(input['command'] ?? '')
       if (MERGE.test(cmd) && /\bgh\s+pr\s+merge\b/.test(cmd)) return { decision: 'deny', reason: 'tring never merges: the user merges on the forge.' }
       if (PR_EDIT.test(cmd)) return { decision: 'deny', reason: 'tring opens and retargets PRs itself: once your push is through, call open_pr.' }
-      if (!PUSH.test(cmd)) return null
       const pr = r.pr !== null ? prOf(t, r.pr) : undefined
+      if (r.role === 'coder' && pr) {
+        const away = leavesBranch(cmd, pr.branch, this.repoOf(t, pr)?.baseBranch ?? 'develop')
+        if (away) return { decision: 'deny', reason: away }
+      }
+      if (!PUSH.test(cmd)) return null
       if (r.role !== 'coder' || !pr) return { decision: 'deny', reason: `A ${r.role} never pushes.` }
-      if (pr.pushAllowed) return null
-      if (t.strategy === 'single') return { decision: 'deny', reason: 'Your unit\'s branch stays on this machine: tring pushes the single PR it is part of. Carry on.' }
-      // An open PR is what reviewers see: what goes into it waits for the review and the user's Push.
-      if (pr.prUrl) {
-        return {
-          decision: 'deny',
-          reason: `Your PR is open (${pr.prUrl}): tring lets a push into it through only once it is review-clean, its repo passes the integration check, and the user clicks Push. Carry on with your work.`,
+      if (!pr.pushAllowed) {
+        if (t.strategy === 'single') return { decision: 'deny', reason: 'Your unit\'s branch stays on this machine: tring pushes the single PR it is part of. Carry on.' }
+        // An open PR is what reviewers see: what goes into it waits for the review and the user's Push.
+        if (pr.prUrl) {
+          return {
+            decision: 'deny',
+            reason: `Your PR is open (${pr.prUrl}): tring lets a push into it through only once it is review-clean, its repo passes the integration check, and the user clicks Push. Carry on with your work.`,
+          }
         }
       }
+      // Even with the user's Push: only ever its own branch.
       const wrong = ownBranchPush(cmd, pr.branch)
-      return wrong ? { decision: 'deny', reason: `${wrong} You may push only your own branch, ${pr.branch}: \`git push -u origin HEAD\` (after a rebase, with --force-with-lease).` } : null
+      return wrong ? { decision: 'deny', reason: `${wrong} You may push only your own branch, ${pr.branch}: \`git push -u origin HEAD\` (after a rebase, \`git push --force-with-lease origin HEAD\`).` } : null
     }
     return null
   }
@@ -966,7 +964,6 @@ export class WorkflowRunner implements WorkflowTools {
           if (!p) continue
           if (!await this.d.git.isRepo(p)) throw new ToolError(`${p} is not a git repository; fix addRepos and submit again`)
           const id = path.basename(p)
-          this.prefixes.set(id, await this.d.git.branchPrefix(p))
           added.push({ id, root: p, baseBranch: typeof a.base === 'string' && a.base.trim() ? a.base.trim() : await this.d.git.baseBranch(p) })
         }
         const notice = await this.run(t.id, { type: 'planSubmitted', plan, addedRepos: added })
@@ -1040,6 +1037,9 @@ export class WorkflowRunner implements WorkflowTools {
         if (!evidence.trim()) throw new ToolError('give the test commands and their summary lines as evidence')
         const git = await this.d.git.check(pr.worktree!)
         // Said to the agent at once; the engine checks the same again.
+        if (typeof git.branch === 'string' && git.branch !== pr.branch) {
+          throw new ToolError(`your worktree is on ${git.branch || 'a detached HEAD'}, not your branch ${pr.branch}: work only there (git switch ${pr.branch}, bringing your commits), then report again`)
+        }
         if (!git.clean) throw new ToolError('the worktree has uncommitted changes: commit them, run the tests again and report on that commit')
         if (git.head !== sha) throw new ToolError(`you reported on ${sha.slice(0, 8)}, but HEAD is ${git.head.slice(0, 8)}: run the tests on HEAD and report that`)
         let diffChanged: boolean | undefined
@@ -1157,17 +1157,18 @@ export class WorkflowRunner implements WorkflowTools {
       if (!root || !await this.d.git.isRepo(root)) throw new ToolError(`${r['path']} is not a git repository; ask the user for the path`)
       const id = path.basename(root)
       if (repos.some((x) => x.id === id)) continue
-      this.prefixes.set(id, await this.d.git.branchPrefix(root))
       repos.push({ id, root, baseBranch: typeof r['base'] === 'string' && r['base'].trim() ? r['base'].trim() : await this.d.git.baseBranch(root) })
     }
     const key = s('key') || null
     if (key && this.d.store.list().some((x) => x.key === key && x.phase !== 'done' && x.phase !== 'abandoned')) {
       throw new ToolError(`${key} already has a ticket tab; see ticket_status`)
     }
+    const kind = s('branch_kind') || 'feature'
+    if (!(BRANCH_KINDS as readonly string[]).includes(kind)) throw new ToolError(`branch_kind is one of ${BRANCH_KINDS.join(', ')}`)
     const t = await this.d.store.create({ key, title, text, source: s('source') || 'pasted', repos, maxAgents: this.d.settings.get().maxAgents })
     const name = ticketTabName(t.localKey, title, this.d.pm.list().map((p) => p.name))
     const projectId = this.d.pm.createProject(name, repos[0]!.root, false)
-    await this.d.store.update(t.id, (x) => { x.projectId = projectId })
+    await this.d.store.update(t.id, (x) => { x.projectId = projectId; x.branchKind = kind as BranchKind })
     const notice = await this.run(t.id, { type: 'start' })
     if (notice) throw new ToolError(notice)
     // The tab's name exactly as list_sessions shows it, so the refs said here work.
@@ -1323,6 +1324,8 @@ export function ownBranchPush(command: string, branch: string): string | null {
     if (bad) return `${bad} is not allowed here.`
     const [remote, ...refs] = args.filter((a) => !a.startsWith('-'))
     if (remote !== undefined && remote !== 'origin') return `Push to origin, not ${remote}.`
+    // A bare push goes where the branch tracks, which for a branch made from origin/develop can be develop.
+    if (!refs.length) return 'Name what you push: a bare git push goes where your branch tracks, which may be the base branch.'
     const mine = (r: string): boolean => {
       const [src, dst] = r.includes(':') ? r.split(':') as [string, string] : [r, r === 'HEAD' ? branch : r]
       return (src === 'HEAD' || src === branch) && (dst === branch || dst === `refs/heads/${branch}`)
@@ -1331,6 +1334,28 @@ export function ownBranchPush(command: string, branch: string): string | null {
     if (other !== undefined) return `${other} is not your branch.`
   }
   return any ? null : 'That is not a git push this gate can read.'
+}
+
+/**
+ * Why a shell command would take a coder off its own branch, or null. It
+ * never creates or switches to another branch, and never checks out the
+ * base or another of the main lines (develop, main, master, origin/…).
+ * A file checkout (`git checkout -- f`, `git checkout <sha> -- f`) is fine,
+ * and so is anything this cannot read as a branch.
+ */
+export function leavesBranch(command: string, branch: string, base: string): string | null {
+  const MOVES = /\bgit((?:\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|--[\w-]+(?:=\S+)?))*)\s+(switch|checkout)\b([^;&|\n]*)/g
+  const MAIN = new Set(['develop', 'main', 'master', base])
+  const stay = `Stay on your branch, ${branch}: never develop, main or another branch, and no new branches.`
+  for (const m of command.matchAll(MOVES)) {
+    const args = (m[3]!.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map((w) => w.replace(/^["']|["']$/g, ''))
+    if (m[2] === 'checkout' && args.includes('--')) continue
+    if (args.some((a) => ['-b', '-B', '-c', '-C', '--create', '--force-create', '--orphan', '--detach', '-d'].includes(a))) return stay
+    const target = args.find((a) => !a.startsWith('-'))
+    if (target === undefined || target === branch) continue
+    if (m[2] === 'switch' || MAIN.has(target) || /^(origin|upstream)\/|^refs\//.test(target)) return stay
+  }
+  return null
 }
 
 /** A path for any shell's command line: double quotes, refused if it holds what a shell would expand. */

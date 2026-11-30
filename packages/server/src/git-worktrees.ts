@@ -181,7 +181,9 @@ export const realGit: GitOps = {
   },
   async addWorktree(dir, spec) {
     const args = spec.create
-      ? ['worktree', 'add', '-b', spec.branch, spec.path, ...(spec.base ? [spec.base] : [])]
+      // --no-track: a new branch made from origin/develop must not track it,
+      // or a bare `git push` from it goes to develop.
+      ? ['worktree', 'add', '--no-track', '-b', spec.branch, spec.path, ...(spec.base ? [spec.base] : [])]
       : ['worktree', 'add', spec.path, spec.branch]
     try {
       // No -c here: see the note at the top.

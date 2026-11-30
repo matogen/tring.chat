@@ -415,7 +415,12 @@ export interface Ticket {
   interviewClosed?: boolean
   /** The coders' own calls during the build, shown on the built card for the user to check. */
   decisions: BuildDecision[]
+  /** What its branches are named under: feature/, bugfix/ or hotfix/. Never the base branch. Absent: feature. */
+  branchKind?: BranchKind
 }
+
+export const BRANCH_KINDS = ['feature', 'bugfix', 'hotfix'] as const
+export type BranchKind = typeof BRANCH_KINDS[number]
 
 /** A repo's units merged onto its base and tested together. */
 export interface Integration {
