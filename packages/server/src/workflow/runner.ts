@@ -9,7 +9,7 @@ import type { GateDecision } from '../hook-route.ts'
 import { secretEquals } from '../security.ts'
 import { TAB_NAME_MAX, ToolError, type ToolDef, type WorkflowTools } from '../orchestrator-tools.ts'
 import { cleanPrompt, typePrompt } from '../type-prompt.ts'
-import { coderBrief, integratorBrief, jobText, noteText, plannerBrief, repoTests, reviewerBrief } from './briefs.ts'
+import { coderBrief, integratorBrief, jobText, noteText, plannerBrief, reminderText, repoTests, reviewerBrief } from './briefs.ts'
 import { cardsFor, checklist, prOf, pushBase, step, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
 import { HeadWatcher, type StackGit } from './git.ts'
 import { matches } from './plan.ts'
@@ -32,6 +32,8 @@ export interface RunnerSession {
   projectId: string
   slot: number
   claude: { id: string; cwd: string } | null
+  /** The command the tile was opened with; kept, not re-run, when it is restored. */
+  command?: string | null
   tracker: { status: SessionStatus }
   write(data: string): void
   prompted(): void
@@ -48,6 +50,8 @@ export interface RunnerDeps {
     findSession(id: string): RunnerSession | undefined
     kill(sessionId: string): void
     deleteProject(id: string): void
+    /** Spawns a restored tab's tiles without switching the view (ProjectManager.ensure). */
+    ensure?(projectId: string): unknown
   }
   inbox: { list(): InboxItem[] }
   /** Claude usage is past the quota guard. */
@@ -102,6 +106,16 @@ const READY_SETTLE_MS = 1500
 /** Activity is recorded at most this often per PR: hooks fire on every tool call. */
 const ACTIVITY_EVERY_MS = 60_000
 const BASE_FETCH_MS = 10 * 60_000
+/** An agent idle this long while tring still waits on its report is reminded (remind). */
+export const UNREPORTED_MS = 90_000
+/** After a restart, how long a reopened agent is given to settle before it is told where it was. */
+const RESUMED_SETTLE_MS = 5000
+/** After a restart, how long a tile may stay without a Claude before its command is run again. */
+const RELAUNCH_MS = 30_000
+/** Reminders per piece of work; after that the stuck check (engine, STUCK_MS) puts a card up. */
+const MAX_REMINDERS = 2
+/** The phases in which a ticket's agents are at work. */
+const AT_WORK = new Set(['planning', 'building', 'integrating'])
 const FORGE_MS = 2 * 60_000
 
 export class WorkflowRunner implements WorkflowTools {
@@ -112,6 +126,13 @@ export class WorkflowRunner implements WorkflowTools {
   private readonly idleSince = new Map<string, number>()
   private readonly lastActivity = new Map<string, number>()
   private readonly prefixes = new Map<string, string>()
+  /** Tiles read back from tiles.json at startup: reopened by a restart, and not yet told so. */
+  private restarted = new Set<string>()
+  private startedAt = 0
+  /** Per tile: since when it has been idle owing a report, and the reminders sent for what it owes. */
+  private readonly quietSince = new Map<string, number>()
+  private readonly reminders = new Map<string, { owes: string; sent: number; spell: number }>()
+  private readonly relaunched = new Set<string>()
   private readonly watcher: HeadWatcher
   private timer: NodeJS.Timeout | null = null
   private lastTick = 0
@@ -137,11 +158,14 @@ export class WorkflowRunner implements WorkflowTools {
     } catch {
       this.tiles = []
     }
+    this.restarted = new Set(this.tiles.map((r) => this.key(r.ticketId, r.role, r.pr, r.repo)))
     this.rewatch()
   }
 
   start(): void {
     this.stop()
+    this.startedAt = this.now
+    this.resume()
     this.timer = setInterval(() => { void this.pump() }, 2000)
     this.timer.unref?.()
     this.watcher.start(5000)
@@ -424,6 +448,79 @@ export class WorkflowRunner implements WorkflowTools {
     this.queues.set(k, [...(this.queues.get(k) ?? []), text])
   }
 
+  /**
+   * After a restart, the tabs of tickets still at work are opened, so their
+   * agents' conversations come back: a restored tab is otherwise asleep until
+   * someone views it (ProjectManager), and its agents with it.
+   */
+  private resume(): void {
+    const working = this.d.store.list()
+      .filter((t) => t.projectId && AT_WORK.has(t.phase) && this.tiles.some((r) => r.ticketId === t.id))
+    for (const id of new Set(working.map((t) => t.projectId!))) this.d.pm.ensure?.(id)
+    // Before the first tick: the time tring was down must not count as theirs.
+    for (const t of working) void this.run(t.id, { type: 'resumed' })
+  }
+
+  /** What a tile's agent owes tring, if anything: what it is doing and the tool that reports it. */
+  private owed(t: Ticket, r: TileRecord): { what: string; tool: string } | null {
+    if (!AT_WORK.has(t.phase)) return null
+    if (r.role === 'planner') return t.phase === 'planning' ? { what: `planning ${t.localKey}`, tool: '`submit_plan`' } : null
+    if (r.role === 'integrator') {
+      return r.repo && t.integration[r.repo]?.status === 'running'
+        ? { what: `checking ${r.repo}'s PRs of ${t.localKey} together`, tool: '`report_integration`' } : null
+    }
+    const p = r.pr !== null ? prOf(t, r.pr) : undefined
+    if (!p || p.paused || p.flags.blocked) return null
+    const key = localKeyOf(t, p.index)
+    if (r.role === 'reviewer') return p.reviewing ? { what: `reviewing ${key}`, tool: '`submit_review`' } : null
+    switch (p.work) {
+      case 'coding': return { what: `coding ${key}`, tool: '`report`' }
+      case 'fixing': return { what: `fixing the review findings on ${key}`, tool: '`resolve_finding` for each finding, then `report`' }
+      case 'restacking': return { what: `restacking ${key}`, tool: '`report` (kind "restacked")' }
+      case 'pushing': return { what: `pushing ${key}`, tool: '`open_pr`' }
+      default: return null
+    }
+  }
+
+  /**
+   * Prompts an agent that is idle while tring still waits on it. A turn can
+   * end without the report (it wrote the doc and stopped, or finished and
+   * never called the tool), and after a restart every agent is idle in a
+   * reopened conversation that nobody typed into. Each is told once per quiet
+   * spell, at most MAX_REMINDERS times for one piece of work; past that the
+   * stuck check puts a card up. A restored tile whose conversation could not
+   * be reopened runs its command again.
+   */
+  remind(): void {
+    const waiting = new Set(this.d.inbox.list().filter((i) => i.kind !== 'reply').map((i) => i.sessionId))
+    for (const r of this.tiles) {
+      const k = this.key(r.ticketId, r.role, r.pr, r.repo)
+      const t = this.d.store.get(r.ticketId)
+      const owes = t ? this.owed(t, r) : null
+      const s = owes ? this.sessionOf(r) : undefined
+      if (!owes || !s || s.tracker.status === 'exited') { this.quietSince.delete(k); continue }
+      if (!s.claude) {
+        if (this.restarted.has(k) && !this.relaunched.has(k) && this.now - this.startedAt >= RELAUNCH_MS &&
+          s.tracker.status !== 'busy' && s.command?.startsWith('claude ')) {
+          this.relaunched.add(k)
+          s.write(`${s.command}\r`)
+        }
+        continue
+      }
+      if (this.queues.get(k)?.length || s.tracker.status === 'busy' || waiting.has(s.id)) { this.quietSince.delete(k); continue }
+      const since = this.quietSince.get(k) ?? this.now
+      this.quietSince.set(k, since)
+      const restarted = this.restarted.has(k)
+      if (this.now - since < (restarted ? RESUMED_SETTLE_MS : UNREPORTED_MS)) continue
+      const seen = this.reminders.get(k)
+      const sent = seen?.owes === owes.what ? seen.sent : 0
+      if (seen?.spell === since || sent >= MAX_REMINDERS) continue
+      this.reminders.set(k, { owes: owes.what, sent: sent + 1, spell: since })
+      this.restarted.delete(k)
+      this.queue(r.ticketId, r.role, r.pr, reminderText(owes.what, owes.tool, restarted), r.repo)
+    }
+  }
+
   /** Types queued messages into tiles whose agents are idle and not holding a prompt. */
   async deliver(): Promise<void> {
     const waiting = new Set(this.d.inbox.list().filter((i) => i.kind !== 'reply').map((i) => i.sessionId))
@@ -468,6 +565,7 @@ export class WorkflowRunner implements WorkflowTools {
 
   /** The runner's clock: deliveries every pump, the engine's tick every 30 s, base fetches every 10 min. */
   async pump(): Promise<void> {
+    this.remind()
     await this.deliver()
     const active = this.d.store.list().filter((t) => t.phase === 'building' || t.phase === 'integrating')
     if (this.now - this.lastTick >= 30_000) {

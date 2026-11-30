@@ -631,3 +631,116 @@ describe('WorkflowRunner: a single PR of agent commits', () => {
     expect(r.ticket().prs[0]).toMatchObject({ status: 'pushed', prUrl: 'https://bitbucket.org/matogen/api/pull-requests/7' })
   })
 })
+
+describe('WorkflowRunner: an agent that owes a report', () => {
+  const reminders = (typed: string[]) => typed.filter((t) => /tring has had no report|tring restarted/.test(t))
+
+  it('reminds a coder that stopped without reporting, once per quiet spell and at most twice', async () => {
+    const r = await approved()
+    await r.flush()
+    const coder = r.tile('CHV-9-1')!
+    expect(r.ticket().prs.find((p) => p.index === 1)!.work).toBe('coding')
+    // The daemon pumps every 2 s; this one starts the quiet spell.
+    await r.runner.pump()
+    r.advance(60_000); await r.flush()
+    expect(reminders(coder.typed)).toEqual([])
+    r.advance(40_000); await r.flush()
+    expect(reminders(coder.typed)).toEqual([expect.stringMatching(/^You stopped, but tring has had no report from you: you are coding CHV-9-1\. If you are done, call `report` now/)])
+    // Still the same quiet spell: nothing more.
+    r.advance(200_000); await r.flush()
+    expect(reminders(coder.typed)).toHaveLength(1)
+    // It worked and stopped again: once more, and then it is left to the stuck card.
+    for (let i = 0; i < 2; i++) {
+      coder.tracker.status = 'busy'; await r.runner.pump()
+      coder.tracker.status = 'idle'; await r.runner.pump()
+      r.advance(100_000); await r.flush()
+      // Still busy to the engine: its hooks are what reset the stuck clock.
+      await r.runner.onHook(coder.id)
+    }
+    expect(reminders(coder.typed)).toHaveLength(2)
+  })
+
+  it('does not remind an agent that is working, waiting on a card, or has reported', async () => {
+    const r = await approved()
+    await r.flush()
+    const coder = r.tile('CHV-9-1')!
+    coder.tracker.status = 'busy'
+    r.advance(300_000); await r.flush()
+    expect(reminders(coder.typed)).toEqual([])
+    coder.tracker.status = 'idle'
+    await r.as('CHV-9-1')('blocked', { reason: 'needs the DB password' })
+    r.advance(300_000); await r.flush()
+    expect(reminders(coder.typed)).toEqual([])
+  })
+
+  it('after a restart, opens the ticket\'s tab and tells each agent at work where it was', async () => {
+    const r = await approved()
+    await r.flush()
+    const coder = r.tile('CHV-9-1')!
+    const ensured: string[] = []
+    let now = 5_000_000
+    const again = new WorkflowRunner({
+      store: r.store, settings: { get: () => r.settings }, git: fakeGit(), pm: { ...r.pm, ensure: (id: string) => { ensured.push(id) } },
+      inbox: { list: () => [] }, quotaHigh: () => false, tileDir: path.join(r.dir, 'tiles'), url: 'http://127.0.0.1:7331',
+      mcpScript: '/opt/tring/tring-mcp.js', node: '/usr/bin/node', now: () => now,
+      type: (s, text) => { (s as FakeSession).typed.push(text) },
+    })
+    await again.load()
+    again.start()
+    again.stop()
+    expect(ensured).toEqual([r.ticket().projectId])
+    // Down long enough for the stuck check to have fired: that time is not the agent's.
+    await new Promise((res) => setTimeout(res, 20))
+    expect(r.store.get(r.ticket().id)!.prs[0]!.lastActivity).toBe(now)
+    const before = coder.typed.length
+    await again.pump(); now += 6000; await again.pump(); now += 2000; await again.pump()
+    expect(coder.typed.slice(before)).toEqual([expect.stringMatching(/^tring restarted, and reopened this conversation\. You were coding CHV-9-1\. Call `stack_brief`/)])
+  })
+
+  it('after a restart, runs a tile\'s command again when its conversation could not be reopened', async () => {
+    const r = await approved()
+    await r.flush()
+    const coder = r.tile('CHV-9-1')!
+    coder.claude = null
+    const written: string[] = []
+    coder.write = (d: string) => { written.push(d) }
+    let now = 5_000_000
+    const again = new WorkflowRunner({
+      store: r.store, settings: { get: () => r.settings }, git: fakeGit(), pm: r.pm,
+      inbox: { list: () => [] }, quotaHigh: () => false, tileDir: path.join(r.dir, 'tiles'), url: 'http://127.0.0.1:7331',
+      mcpScript: '/opt/tring/tring-mcp.js', node: '/usr/bin/node', now: () => now,
+    })
+    await again.load()
+    again.start()
+    again.stop()
+    await new Promise((res) => setTimeout(res, 20))
+    await again.pump()
+    expect(written).toEqual([])
+    now += 31_000
+    await again.pump(); await again.pump()
+    expect(written).toEqual([`${coder.command}\r`])
+  })
+})
+
+describe('the stack engine after a restart', () => {
+  it('starts the stuck clock again for work in flight, and lifts only the stuck flag tring set', async () => {
+    const r = await approved()
+    await r.flush()
+    const id = r.ticket().id
+    await r.store.update(id, (t) => { t.prs[0]!.flags.blocked = 'no activity for 10 minutes'; t.prs[1]!.flags.blocked = 'needs the DB password'; t.prs[1]!.work = 'coding' })
+    r.advance(3_600_000)
+    const again = new WorkflowRunner({
+      store: r.store, settings: { get: () => r.settings }, git: fakeGit(), pm: r.pm,
+      inbox: { list: () => [] }, quotaHigh: () => false, tileDir: path.join(r.dir, 'tiles'), url: 'http://127.0.0.1:7331',
+      mcpScript: '/opt/tring/tring-mcp.js', node: '/usr/bin/node', now: () => 9_000_000,
+    })
+    await again.load()
+    again.start()
+    again.stop()
+    await new Promise((res) => setTimeout(res, 20))
+    const [one, two] = r.store.get(id)!.prs
+    expect(one!.flags.blocked).toBeNull()
+    expect(one!.lastActivity).toBe(9_000_000)
+    expect(two!.flags.blocked).toBe('needs the DB password')
+  })
+})

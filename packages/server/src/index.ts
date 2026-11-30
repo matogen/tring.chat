@@ -267,6 +267,7 @@ async function main(): Promise<void> {
       findSession: (id) => pm.findSession(id),
       kill: (id) => pm.findManager(id)?.kill(id),
       deleteProject: (id) => pm.deleteProject(id),
+      ensure: (id) => pm.ensure(id),
     },
     inbox,
     quotaHigh: () => limits.some((l) => l.percent >= 90),

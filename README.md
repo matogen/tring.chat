@@ -467,7 +467,12 @@ rather than an empty centre.
 
 Reopening brings back every project with its tabs, slots, names and working
 directories. The active project's shells spawn immediately; other projects spawn when
-you first switch to them.
+you first switch to them. Two exceptions open at once: a multi-PR ticket's tab while its
+agents are at work, and any project whose tile the orchestrator addresses (it lists the
+rest as asleep). Each reopened ticket agent is told tring restarted, to re-read its brief
+with `stack_brief`, and to report if it had already finished. An agent that ends a turn
+without reporting is reminded after 90 seconds of quiet, at most twice before the PR's
+card says it is stuck.
 
 If your shell's startup file changes directory — `cd /mnt/c` in a `~/.bashrc`,
 say — it runs *after* the shell has been placed in the directory you chose, and

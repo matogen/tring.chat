@@ -182,6 +182,21 @@ part of a stack and what it sits on. Never open or edit the PR yourself.`
   }
 }
 
+/**
+ * For an agent that is idle while tring still waits on it: what it was doing,
+ * and the tool that tells tring it is done. After a restart its conversation
+ * was reopened but nothing was typed into it, so it is told that too, and to
+ * read its brief again with stack_brief.
+ */
+export function reminderText(what: string, tool: string, restarted: boolean): string {
+  return restarted
+    ? `tring restarted, and reopened this conversation. You were ${what}. Call \`stack_brief\` to read your brief and ` +
+      `where the stack is now. If you had already finished, call ${tool} now. Otherwise carry on where you left off, ` +
+      `and call ${tool} when you are done, or \`blocked\` with the reason if you cannot go on.`
+    : `You stopped, but tring has had no report from you: you are ${what}. If you are done, call ${tool} now. ` +
+      `If you are waiting on something or cannot go on, call \`blocked\` with the reason. Otherwise carry on.`
+}
+
 export function noteText(t: Ticket, note: Note): string {
   switch (note.kind) {
     case 'revise':

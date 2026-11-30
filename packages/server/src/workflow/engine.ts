@@ -73,6 +73,8 @@ export type EngineEvent =
   | { type: 'merged'; pr: number }
   | { type: 'tileClosed'; role: 'coder'; pr: number }
   | { type: 'activity'; pr: number }
+  /** tring restarted and reopened the ticket's agents: their stuck clocks start again. */
+  | { type: 'resumed' }
   | { type: 'tick' }
 
 export type IntegrationResult =
@@ -149,6 +151,8 @@ export interface StepResult {
 
 /** Busy with no hooks or reports for this long counts as stuck. */
 export const STUCK_MS = 10 * 60_000
+/** What the stuck check sets a PR's blocked flag to: tring's own, not an agent's `blocked`. */
+export const STUCK_REASON = `no activity for ${Math.round(STUCK_MS / 60_000)} minutes`
 /** Review rounds in a row that each bring new held findings before the PR counts as stuck. */
 export const MAX_HELD_ROUNDS = 3
 
@@ -363,11 +367,25 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       return null
     }
 
+    case 'resumed':
+      // The time tring was down is not the agents': each was reopened (runner
+      // resume) and is reminded where it was, which is what Nudge would do.
+      // A stuck flag tring set goes with it; one an agent raised stays.
+      for (const pr of t.prs) {
+        if (pr.work === 'idle' && !pr.reviewing) continue
+        pr.lastActivity = env.now
+        if (pr.flags.blocked === STUCK_REASON) {
+          pr.flags.blocked = null
+          log(t, env, pr.index, 'tring', 'restarted: reopened its agent')
+        }
+      }
+      return null
+
     case 'tick':
       for (const pr of t.prs) {
         const busy = pr.work !== 'idle' || pr.reviewing
         if (busy && !pr.flags.blocked && env.now - pr.lastActivity > STUCK_MS) {
-          pr.flags.blocked = `no activity for ${Math.round(STUCK_MS / 60_000)} minutes`
+          pr.flags.blocked = STUCK_REASON
           log(t, env, pr.index, 'tring', pr.flags.blocked)
         }
       }
