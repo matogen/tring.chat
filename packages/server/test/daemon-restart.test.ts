@@ -81,7 +81,8 @@ async function rig(): Promise<Rig> {
     config,
     port,
     url: `http://127.0.0.1:${port}`,
-    env: { ...process.env, XDG_CONFIG_HOME: config, PATH: `${bin}${path.delimiter}${process.env['PATH'] ?? ''}` },
+    // Named outright: a daemon run from source would otherwise use tring-dev (config-dir.ts).
+    env: { ...process.env, TRING_CONFIG_DIR: path.join(config, 'tring'), PATH: `${bin}${path.delimiter}${process.env['PATH'] ?? ''}` },
   }
 }
 
