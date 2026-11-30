@@ -96,6 +96,8 @@ export class TicketStore {
       integration: {},
       combined: {},
       followUps: [],
+      interview: [],
+      decisions: [],
     }
     this.tickets.set(t.id, t)
     await this.save(t)
@@ -168,6 +170,8 @@ function renderParent(t: Ticket): string {
     '',
     t.text,
   ]
+  const answered = t.interview.filter((q) => q.answer !== null)
+  if (answered.length) lines.push('', '## Decided with the user while planning', '', ...interviewLines(t))
   if (t.plan) {
     lines.push('', `## Plan (version ${t.plan.version})`, '', t.plan.summary)
     if (t.strategy) lines.push('', `Landing as: ${strategyPhrase(t.strategy)} (the user's choice)`)
@@ -230,12 +234,20 @@ function renderPr(t: Ticket, pr: StackPr): string {
     '', '## Acceptance criteria', '',
     ...(p?.acceptance ?? []).map((a) => `- ${a}`),
   )
+  if (t.interview.some((q) => q.answer !== null)) lines.push('', '## Decided with the user while planning', '', ...interviewLines(t))
+  const mine = t.decisions.filter((d) => d.pr === pr.index)
+  if (mine.length) lines.push('', '## Decisions made while building', '', ...mine.map((d) => `- ${d.decision} (${d.why})`))
   if (pr.review?.findings.length) {
     lines.push('', `## Review (round ${pr.review.round})`, '', ...pr.review.findings.map(findingLine))
   }
   const log = t.log.filter((e) => e.pr === pr.index)
   if (log.length) lines.push('', '## Work log', '', ...log.map(logLine))
   return lines.join('\n') + '\n'
+}
+
+/** Each answered planning question and the user's answer: what every agent of the ticket builds on. */
+export function interviewLines(t: Pick<Ticket, 'interview'>): string[] {
+  return t.interview.filter((q) => q.answer !== null).map((q) => `- ${q.question} → ${q.answer}`)
 }
 
 function findingLine(f: Finding): string {
@@ -264,6 +276,8 @@ function upgrade(t: Ticket): Ticket {
   t.integration ??= {}
   t.combined ??= {}
   t.followUps ??= []
+  t.interview ??= []
+  t.decisions ??= []
   return t
 }
 

@@ -78,6 +78,14 @@ describe('phone notifications for workflow cards', () => {
     expect(JSON.stringify(sent)).not.toContain('secret')
   })
 
+  it('says the planner has a question, or the ticket is built, and nothing from either', async () => {
+    const { n, sent } = notifier([phone])
+    await n.fire(wf('t1:ask:1', { title: 'CHV-9 planning, question 1: secret scope?', message: 'secret' }))
+    await n.fire(wf('t1:built:1.a1-2.b1', { title: 'CHV-9 is built: look it over', message: 'secret' }))
+    expect(sent.map((s) => (s as { body: string }).body)).toEqual(['The planner has a question for you', 'A ticket is built: look it over'])
+    expect(JSON.stringify(sent)).not.toContain('secret')
+  })
+
   it('says an integration check failed, or units conflict, and nothing more', async () => {
     const { n, sent } = notifier([phone])
     await n.fire(wf('t1:integration:api:m1abc', { title: 'api: the units fail together', message: 'secret.e2e failed' }))

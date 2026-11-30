@@ -61,7 +61,12 @@ export type EngineEvent =
   | { type: 'review'; pr: number; findings: ReviewFinding[]; testsPassed: boolean; evidence: string; range: { base: string; head: string } }
   | { type: 'requestChange'; from: number; to: number; what: string }
   | { type: 'amendInterface'; pr: number; name: string; contract: string; why: string }
+  /** To a PR still building, a note; to one built and not yet pushed, a change the user asks for (its coder makes it, then it is reviewed again). */
   | { type: 'tell'; pr: number; text: string }
+  /** The planner's question to the user, before it plans (`ask_user`). */
+  | { type: 'ask'; question: string; why: string; choices: Array<{ label: string; note?: string }>; recommended: number }
+  /** A coder's own call where its brief is silent (`record_decision`). */
+  | { type: 'decision'; pr: number; decision: string; why: string }
   | { type: 'headMoved'; pr: number; sha: string }
   /** units: the ones that would conflict with the moved base. */
   | { type: 'baseMoved'; repo: string; commits: number; conflict: boolean; units?: number[] }
@@ -109,6 +114,8 @@ export type Job =
   /** Rebase onto `onto` from `from` (the old base), run its tests, report restacked; retarget its PR when `retarget`. */
   | { kind: 'restack'; onto: string; from: string; retarget: string | null }
   | { kind: 'push'; base: string }
+  /** What the user asked to change after reviewing the built work. */
+  | { kind: 'change'; text: string }
 
 /** A message for an agent that is not a piece of work: delivered when it is next idle. */
 export type Note =
@@ -120,6 +127,8 @@ export type Note =
   | { kind: 'changeRequest'; from: number; what: string }
   | { kind: 'interfaceChanged'; name: string; contract: string }
   | { kind: 'amendRejected'; name: string }
+  /** The user answered the planner's question `n`; `closed`: and wants no more. */
+  | { kind: 'answer'; n: number; question: string; answer: string; closed: boolean }
 
 export type Command =
   | { do: 'startPlanner' }
@@ -180,6 +189,8 @@ export function step(ticket: Ticket, event: EngineEvent, env: EngineEnv): StepRe
   if (notice === null) {
     settle(t)
     schedule(t, env, out)
+    // What schedule started can move the phase back (a change to a built PR).
+    settle(t)
   }
   return { ticket: notice === null ? t : ticket, commands: notice === null ? out : [], notice }
 }
@@ -198,6 +209,8 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
 
     case 'planSubmitted': {
       if (t.phase !== 'planning') return 'the plan is already submitted; wait for the user'
+      const open = openQuestion(t)
+      if (open) return `the user has not answered your question ${open.n} yet: end your turn and wait, the answer is typed to you`
       const repos = [...t.repos, ...(e.addedRepos ?? []).filter((r) => !t.repos.some((x) => x.id === r.id))]
       const r = validatePlan(e.plan, { repos, repoIdForPath: env.repoIdForPath })
       if (!r.ok) {
@@ -280,9 +293,43 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
     }
 
     case 'tell': {
-      if (!prOf(t, e.pr)) return `no PR ${e.pr}`
+      const pr = prOf(t, e.pr)
+      if (!pr) return `no PR ${e.pr}`
+      if (changeable(pr)) {
+        askChange(t, pr, e.text.trim(), env)
+        return null
+      }
       log(t, env, e.pr, 'user', `told: ${e.text}`)
       out.push({ do: 'note', pr: e.pr, note: { kind: 'tell', text: e.text } })
+      return null
+    }
+
+    case 'ask': {
+      if (t.phase !== 'planning') return 'questions are asked before the plan is submitted'
+      if (t.interviewClosed) return 'the user wants no more questions: decide the rest yourself, list it in the plan summary, and submit the plan'
+      const open = openQuestion(t)
+      if (open) return `question ${open.n} is still waiting for the user: one at a time; end your turn, the answer is typed to you`
+      const question = e.question.trim()
+      const choices = e.choices.map((c) => ({ label: c.label.trim(), ...(c.note?.trim() ? { note: c.note.trim() } : {}) })).filter((c) => c.label)
+      if (!question) return 'give the question'
+      if (choices.length < 2 || choices.length > LETTERS.length) return `give 2 to ${LETTERS.length} choices`
+      if (!Number.isInteger(e.recommended) || e.recommended < 0 || e.recommended >= choices.length) return 'recommend one of the choices (its index, from 0)'
+      const n = t.interview.length + 1
+      t.interview.push({
+        n, question, why: e.why.trim(), choices: choices.map((c, i) => ({ key: LETTERS[i]!, ...c })),
+        recommended: LETTERS[e.recommended]!, answer: null,
+      })
+      log(t, env, null, 'planner', `asked: ${question}`)
+      return null
+    }
+
+    case 'decision': {
+      const pr = prOf(t, e.pr)
+      if (!pr) return `no PR ${e.pr}`
+      if (!e.decision.trim() || !e.why.trim()) return 'say what you decided and why'
+      t.decisions.push({ pr: pr.index, decision: e.decision.trim(), why: e.why.trim(), at: env.now })
+      pr.lastActivity = env.now
+      log(t, env, pr.index, 'coder', `decided: ${e.decision.trim()} (${e.why.trim()})`)
       return null
     }
 
@@ -290,7 +337,8 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       const pr = prOf(t, e.pr)
       if (!pr) return `no PR ${e.pr}`
       if (pr.headSha === e.sha) return 'unchanged'
-      moved(t, pr, e.sha, false, env, out)
+      // A change the user asked for carries on up the stack without asking again.
+      moved(t, pr, e.sha, !!pr.changing, env, out)
       return null
     }
 
@@ -522,6 +570,7 @@ function review(t: Ticket, e: Extract<EngineEvent, { type: 'review' }>, env: Eng
   const held = fresh.filter((f) => f.holds)
   pr.heldRounds = held.length ? pr.heldRounds + 1 : 0
   pr.status = held.length ? 'in-review' : 'review-clean'
+  if (!held.length) pr.changing = false
   if (pr.heldRounds >= MAX_HELD_ROUNDS) {
     pr.flags.blocked = HELD_REASON
   }
@@ -644,6 +693,32 @@ function act(t: Ticket, e: Extract<EngineEvent, { type: 'action' }>, env: Engine
     case 'later':
       pr!.restack!.deferred = true
       return null
+    case 'pick':
+    case 'other':
+    case 'enough': {
+      const q = t.interview.find((x) => x.n === card.question)!
+      const choice = q.choices.find((c) => c.key === arg)
+      if (verb === 'pick' && !choice) return `no choice ${arg}`
+      q.answer = verb === 'pick' ? `${choice!.key}. ${choice!.label}` : verb === 'other' ? text : 'left to the planner'
+      if (verb === 'enough') t.interviewClosed = true
+      log(t, env, null, 'user', verb === 'enough' ? 'no more questions: the planner decides the rest' : `answered question ${q.n}: ${q.answer}`)
+      out.push({ do: 'notePlanner', note: { kind: 'answer', n: q.n, question: q.question, answer: q.answer, closed: verb === 'enough' } })
+      return null
+    }
+    case 'change': {
+      // The PRs it names (CHV-2864-3), or the only one there is to change.
+      const open = t.prs.filter(changeable)
+      const named = [...text.matchAll(new RegExp(`\\b${t.localKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-(\\d+)\\b`, 'gi'))]
+        .map((m) => Number(m[1])).filter((n, i, all) => all.indexOf(n) === i)
+      const to = named.length ? open.filter((p) => named.includes(p.index)) : open.length === 1 ? open : []
+      if (named.length && to.length < named.length) {
+        const gone = named.filter((n) => !open.some((p) => p.index === n))
+        return `${gone.map((n) => `${t.localKey}-${n}`).join(', ')} cannot take a change now (pushed, merged, or not in this ticket)`
+      }
+      if (!to.length) return `say which PR it is about, e.g. ${t.localKey}-${open[0]?.index ?? 1}, or ask the orchestrator to work it out`
+      for (const p of to) askChange(t, p, text, env)
+      return null
+    }
     case 'answer':
       pr!.flags.blocked = null
       pr!.lastActivity = env.now
@@ -912,6 +987,19 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
     work(p, 'restacking', { kind: 'restack', onto, from: p.restack.from, retarget })
   }
 
+  // Changes the user asked for once the work was built: coded, then tested and reviewed again.
+  for (const p of order) {
+    if (!ready(p) || p.work !== 'idle' || p.reviewing || p.restack || !p.changes?.length || atLeast(p, 'pushed')) continue
+    if (!take(!p.coder)) continue
+    const text = p.changes.join('\n\n')
+    p.changes = []
+    p.status = 'coding'
+    p.review = null
+    p.heldRounds = 0
+    p.changing = true
+    work(p, 'coding', { kind: 'change', text })
+  }
+
   // Fixes the user asked for, including findings routed to this PR from another.
   for (const p of order) {
     if (!ready(p) || p.work !== 'idle' || p.reviewing) continue
@@ -991,8 +1079,10 @@ export interface CardAction {
 
 export interface CardSpec {
   id: string
-  kind: 'plan' | 'finding' | 'review' | 'restack' | 'blocked' | 'push' | 'amendment' | 'feature' | 'integration'
+  kind: 'plan' | 'finding' | 'review' | 'restack' | 'blocked' | 'push' | 'amendment' | 'feature' | 'integration' | 'ask' | 'built'
   prIndex?: number
+  /** An ask card's planning question (InterviewQuestion.n). */
+  question?: number
   /** An integration card's repo. */
   repo?: string
   findingId?: string
@@ -1007,6 +1097,34 @@ export function cardsFor(t: Ticket): CardSpec[] {
   const cards: CardSpec[] = [featureCard(t)]
   if (t.phase === 'abandoned' || t.phase === 'done') return cards
   const agents = (): CardAction => ({ id: 'agents', label: 'Agents', needsValue: { min: 4, max: 16, value: t.maxAgents } })
+
+  // The planner's open question: one card, its own buttons, one choice each.
+  const q = t.phase === 'planning' ? openQuestion(t) : undefined
+  if (q) {
+    cards.push({
+      id: `${t.id}:ask:${q.n}`, kind: 'ask', question: q.n,
+      title: `${t.localKey} planning, question ${q.n}: ${q.question}`,
+      body: [
+        q.question,
+        ...(q.why ? ['', q.why] : []),
+        '',
+        ...q.choices.map((c) => `**${c.key}.** ${c.label}${c.key === q.recommended ? ' (recommended)' : ''}${c.note ? `: ${c.note}` : ''}`),
+      ].join('\n'),
+      actions: [
+        ...q.choices.map((c): CardAction => ({ id: `pick:${c.key}`, label: `${c.key}. ${c.label}`, ...(c.key === q.recommended ? { primary: true } : {}) })),
+        { id: 'other', label: 'Other answer…', needsText: true },
+        { id: 'enough', label: 'Enough questions: plan it' },
+      ],
+    })
+  }
+
+  if (built(t)) {
+    cards.push({
+      id: `${t.id}:built:${t.prs.map((p) => `${p.index}.${(p.headSha ?? '').slice(0, 7)}`).join('-')}`, kind: 'built',
+      title: `${t.localKey} is built: look it over`, body: builtBody(t),
+      actions: [{ id: 'change', label: 'Change…', needsText: true, primary: true }],
+    })
+  }
 
   if (t.phase === 'awaiting-approval' && t.plan) {
     cards.push({
@@ -1177,8 +1295,11 @@ function featureCard(t: Ticket): CardSpec {
     actions.push({ id: 'cancel', label: 'Cancel ticket' })
   }
   const c = checklist(t)
+  const asking = t.phase === 'planning' ? openQuestion(t) : undefined
   const body = [
     `${t.phase} · ${Math.round(progress(t) * 100)} %`,
+    ...(asking ? [`The planner's question ${asking.n} is waiting for you.`] : []),
+    ...(built(t) ? ['Built: look it over, and say what to change.'] : []),
     ...Object.entries(c).map(([k, v]) => `${v === true ? '✅' : v === false ? '⬜' : '❔'} ${k}`),
     ...t.prs.map((p) => `- ${t.localKey}-${p.index} ${plannedOf(t, p)?.title ?? ''}: ${p.status}${p.flags.needsRestack ? ' ⟳' : ''}` +
       `${p.flags.blocked ? ' ⚠' : ''}${p.paused ? ' ⏸' : ''}`),
@@ -1192,8 +1313,10 @@ function featureCard(t: Ticket): CardSpec {
 function planBody(t: Ticket): string {
   const p = t.plan!
   const added = p.addRepos.map((r) => `- ➕ ${r.path}: ${r.why}`)
+  const answered = t.interview.filter((q) => q.answer !== null)
   return [
     p.summary,
+    ...(answered.length ? ['', 'Decided with you while planning:', ...answered.map((q) => `- ${q.question} → ${q.answer}`)] : []),
     '',
     `Repos: ${t.repos.map((r) => `${r.id} (${r.baseBranch})`).join(', ')}`,
     ...added,
@@ -1367,6 +1490,52 @@ export function pushBase(t: Ticket, p: StackPr): string {
   if (parent) return parent.branch
   const repo = repoOf(t, p)!
   return t.combined[repo.id]?.branch ?? repo.baseBranch
+}
+
+const LETTERS = ['A', 'B', 'C', 'D', 'E', 'F']
+
+/** The planner's question still waiting for the user, if any. */
+export const openQuestion = (t: Ticket): Ticket['interview'][number] | undefined => t.interview.find((q) => q.answer === null)
+
+/** A PR the user's review can still change: coded and tested, not yet pushed. */
+const changeable = (p: StackPr): boolean => atLeast(p, 'tests-passing') && !atLeast(p, 'pushed')
+
+/** The user's change for a built PR: made by its coder once it is free (schedule). */
+function askChange(t: Ticket, p: StackPr, text: string, env: EngineEnv): void {
+  p.changes = [...(p.changes ?? []), text]
+  log(t, env, p.index, 'user', `asked for a change: ${text}`)
+}
+
+/**
+ * The ticket is built and waits on the user's look before anything leaves
+ * the machine: every PR reviewed and quiet, every repo passing together
+ * where the check runs, nothing changing, and something still to push.
+ */
+function built(t: Ticket): boolean {
+  if (t.phase !== 'integrating' || !t.prs.length) return false
+  if (t.prs.some((p) => p.work !== 'idle' || p.reviewing || p.restack || p.changes?.length || p.flags.blocked)) return false
+  if (t.integrationCheck && t.repos.some((r) => unitsIn(t, r.id).length && !integrationPassing(t, r.id))) return false
+  return t.strategy === 'single'
+    ? Object.values(t.combined).some((c) => !c.pushedSha)
+    : t.prs.some((p) => !atLeast(p, 'pushed'))
+}
+
+/** What the built card shows: what each PR does, and the calls the agents made that the user should check. */
+function builtBody(t: Ticket): string {
+  const decided = t.decisions.filter((d) => prOf(t, d.pr) && !atLeast(prOf(t, d.pr)!, 'merged'))
+  return [
+    `Every PR is reviewed${t.integrationCheck ? ' and passes together' : ''}. Nothing is pushed until you say. ` +
+      'Look it over, then say what to change (name the PR, e.g. ' + `${t.localKey}-${t.prs[0]!.index}), or push it from its card.`,
+    '',
+    ...t.prs.map((p) => {
+      const x = plannedOf(t, p)
+      return `**${t.localKey}-${p.index} ${x?.title ?? ''}** (${x?.repo ?? '?'}, ${p.branch}${p.headSha ? ` at ${p.headSha.slice(0, 8)}` : ''}): ${x?.scope ?? ''}`
+    }),
+    ...(decided.length
+      ? ['', '**Decided by the agents while building (check these):**', ...decided.map((d) => `- ${t.localKey}-${d.pr}: ${d.decision} (${d.why})`)]
+      : ['', 'The agents made no calls of their own beyond the plan.']),
+    ...(t.followUps.length ? ['', 'Follow-ups (already on the base):', ...t.followUps.map((f) => `- ${t.localKey}-${f.pr}: ${f.summary}`)] : []),
+  ].join('\n')
 }
 
 /** Every unit merged, and every final PR: the ticket is done. */

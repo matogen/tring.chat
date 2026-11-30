@@ -22,6 +22,27 @@ const COMMON: ToolDef[] = [
 ]
 
 const PLANNER: ToolDef[] = [{
+  name: 'ask_user',
+  description: 'Ask the user one question before you plan: something that would change the plan and that the ticket and the code do not settle (scope, a design decision, an edge case, an ambiguity). It goes on the ticket\'s card as lettered choices with yours recommended. One at a time: after asking, end your turn; the answer is typed to you.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      question: { type: 'string', description: 'One question, plainly put.' },
+      why: { type: 'string', description: 'What in the plan turns on it, in a sentence.' },
+      choices: {
+        type: 'array', minItems: 2, maxItems: 6,
+        items: {
+          type: 'object',
+          properties: { label: { type: 'string' }, note: { type: 'string', description: 'What choosing it means.' } },
+          required: ['label'], additionalProperties: false,
+        },
+      },
+      recommended: { type: 'integer', minimum: 0, description: 'The index (from 0) of the choice you recommend.' },
+    },
+    required: ['question', 'why', 'choices', 'recommended'],
+    additionalProperties: false,
+  },
+}, {
   name: 'submit_plan',
   description: 'Submit the plan. All its problems come back at once if it has any; otherwise it goes to the user to approve.',
   inputSchema: {
@@ -100,11 +121,24 @@ const CODER: ToolDef[] = [
     },
   },
   {
-    name: 'blocked',
-    description: 'You cannot go on without the user: a conflict in a file you do not own, something broken outside your PR, or a product or design decision your brief, the plan and the code do not settle. It is the only way to reach the user: it goes on the ticket\'s card, and their answer is typed back to you. Not for what you can decide yourself.',
+    name: 'record_decision',
+    description: 'Where your brief and the plan are silent, make the most reasonable choice consistent with them, record it here, and carry on. The user checks these when they look over the built work, and asks for a change if they want another.',
     inputSchema: {
       type: 'object',
-      properties: { reason: { type: 'string', description: 'What you need. For a decision: the question and the options, with the one you would pick.' } },
+      properties: {
+        decision: { type: 'string', description: 'What you chose, e.g. "Unknown statuses show as Unknown, not hidden".' },
+        why: { type: 'string', description: 'Why, in a sentence: what in the plan or the code it follows.' },
+      },
+      required: ['decision', 'why'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'blocked',
+    description: 'Only when going on would be destructive or wasted: a conflict in a file you do not own, something broken outside your PR, a plan that cannot work as written. It stops your PR and goes to the user on the ticket\'s card; their answer is typed back to you. A question the brief leaves open is not this: decide it and call record_decision.',
+    inputSchema: {
+      type: 'object',
+      properties: { reason: { type: 'string', description: 'What stops you, and what you need to go on.' } },
       required: ['reason'],
       additionalProperties: false,
     },

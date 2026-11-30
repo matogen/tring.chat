@@ -10,7 +10,7 @@ import { secretEquals } from '../security.ts'
 import { TAB_NAME_MAX, ToolError, type ToolDef, type WorkflowTools } from '../orchestrator-tools.ts'
 import { cleanPrompt, typePrompt } from '../type-prompt.ts'
 import { coderBrief, integratorBrief, jobText, noteText, plannerBrief, reminderText, repoTests, reviewerBrief } from './briefs.ts'
-import { cardsFor, checklist, prOf, pushBase, step, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
+import { cardsFor, checklist, openQuestion, prOf, pushBase, step, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
 import { HeadWatcher, type StackGit } from './git.ts'
 import { matches } from './plan.ts'
 import { toolsFor, type Role } from './stack-tools.ts'
@@ -109,11 +109,11 @@ const MERGE = /\bgh\s+pr\s+merge\b|\bgit\b[^;&|\n]*\bmerge\b[^;&|\n]*\borigin\b/
  */
 const NOBODY = 'Nobody is watching this tile: tring runs it, and the user sees only what tring raises on the ticket\'s cards.'
 const ASK_INSTEAD: Record<Role, string> = {
-  coder: `${NOBODY} Settle what your brief, the plan and the code settle, and carry on. If it is a product or design ` +
-    'decision only the user can make, call `blocked` with the question and the options: it goes on the ticket\'s card, ' +
-    'and the answer is typed back to you.',
-  planner: `${NOBODY} Make the call the ticket and the code support, and write any question still open into the plan's ` +
-    'summary: the user reads it on the plan card, and asks for changes there before approving.',
+  coder: `${NOBODY} The user's questions were asked while planning, and they look over the built work at the end. ` +
+    'Make the most reasonable choice consistent with your brief and the plan, call `record_decision` with what you ' +
+    'chose and why, and carry on.',
+  planner: `${NOBODY} Ask with \`ask_user\` instead: one question, why it matters, its choices and the one you ` +
+    'recommend. It goes on the ticket\'s card, and the answer is typed back to you.',
   reviewer: `${NOBODY} Decide from the evidence: what you cannot settle, raise as a finding with \`submit_review\`.`,
   integrator: `${NOBODY} Decide from the evidence, and report with \`report_integration\`.`,
 }
@@ -546,7 +546,8 @@ export class WorkflowRunner implements WorkflowTools {
   /** What a tile's agent owes tring, if anything: what it is doing and the tool that reports it. */
   private owed(t: Ticket, r: TileRecord): { what: string; tool: string } | null {
     if (!AT_WORK.has(t.phase)) return null
-    if (r.role === 'planner') return t.phase === 'planning' ? { what: `planning ${t.localKey}`, tool: '`submit_plan`' } : null
+    // Waiting on the user's answer to its question is not owing anything.
+    if (r.role === 'planner') return t.phase === 'planning' && !openQuestion(t) ? { what: `planning ${t.localKey}`, tool: '`submit_plan`' } : null
     if (r.role === 'integrator') {
       return r.repo && t.integration[r.repo]?.status === 'running'
         ? { what: `checking ${r.repo}'s PRs of ${t.localKey} together`, tool: '`report_integration`' } : null
@@ -982,6 +983,19 @@ export class WorkflowRunner implements WorkflowTools {
           'Asked the user. Keep to the current contract until you hear back.')
       case 'blocked':
         return say(await this.run(t.id, { type: 'blocked', pr: r.pr!, reason: str('reason') || 'no reason given' }), 'The user has been told.')
+      case 'record_decision':
+        return say(await this.run(t.id, { type: 'decision', pr: r.pr!, decision: str('decision'), why: str('why') }),
+          'Recorded for the user to check when they look over the built work. Carry on.')
+      case 'ask_user': {
+        const choices = (Array.isArray(args['choices']) ? args['choices'] : []).filter((c) => c && typeof c === 'object')
+          .map((c: Record<string, unknown>) => ({ label: String(c['label'] ?? ''), ...(typeof c['note'] === 'string' ? { note: c['note'] } : {}) }))
+        const notice = await this.run(t.id, {
+          type: 'ask', question: str('question'), why: str('why'), choices,
+          recommended: typeof args['recommended'] === 'number' ? args['recommended'] : -1,
+        })
+        if (notice) throw new ToolError(notice)
+        return `Asked (question ${this.d.store.get(t.id)!.interview.length}): it is on the ticket's card. End your turn now; the answer is typed to you.`
+      }
       case 'submit_review': {
         const findings: ReviewFinding[] = (Array.isArray(args['findings']) ? args['findings'] : []).map((f: Record<string, unknown>) => ({
           severity: (['high', 'medium', 'low', 'nit'].includes(String(f['severity'])) ? f['severity'] : 'medium') as ReviewFinding['severity'],
@@ -1171,7 +1185,10 @@ export class WorkflowRunner implements WorkflowTools {
     const lines = [
       `${t.localKey} ${t.title} — ${t.phase}; agents ${t.maxAgents}; repos ${t.repos.map((r) => `${r.id} (${r.root}, on ${r.baseBranch})`).join(', ')}`,
       ...(t.planErrors.length ? ['The planner is fixing:', ...t.planErrors.map((e) => `- ${e}`)] : []),
+      ...t.interview.map((q) => `Planning question ${q.n}: ${q.question} — ${q.answer ?? `waiting for the user (${q.choices.map((c) => `${c.key}. ${c.label}`).join('; ')}; recommended ${q.recommended})`}`),
       ...(t.plan ? [`Plan v${t.plan.version}: ${t.plan.summary}`] : []),
+      ...t.decisions.map((d) => `Decided while building, ${localKeyOf(t, d.pr)}: ${d.decision} (${d.why})`),
+      ...(cardsFor(t).some((c) => c.kind === 'built') ? ['Built: waiting for the user to look it over (ticket_action change, or tell with pr).'] : []),
       ...t.prs.map((p) => {
         const findings = (p.review?.findings ?? []).map((f) =>
           `    ${f.id} [${f.severity}${f.holds ? ', holds' : ''}] ${f.summary} — ${typeof f.resolution === 'string' ? f.resolution : JSON.stringify(f.resolution)}`)
@@ -1205,7 +1222,21 @@ export class WorkflowRunner implements WorkflowTools {
       if (pr === undefined || !text) throw new ToolError('tell needs pr and text')
       const notice = await this.run(t.id, { type: 'tell', pr, text })
       if (notice) throw new ToolError(notice)
-      return `Passed to ${localKeyOf(t, pr)}; it gets it when it is next idle.`
+      // A built PR takes it as a change (engine tell), logged as one.
+      const asked = this.d.store.get(t.id)!.log.some((l) => l.pr === pr && l.text === `asked for a change: ${text.trim()}`)
+      return asked
+        ? `Queued as a change to ${localKeyOf(t, pr)}: its coder makes it, then it is tested, reviewed and restacked again.`
+        : `Passed to ${localKeyOf(t, pr)}; it gets it when it is next idle.`
+    }
+    // A planning question: the choice's letter, or the user's own words.
+    if (action === 'answer' && pr === undefined) {
+      const ask = cardsFor(t).find((c) => c.kind === 'ask')
+      if (!ask || !text) throw new ToolError(ask ? 'answer needs text: a choice\'s letter, or the user\'s own answer' : 'no question is waiting; see ticket_status')
+      const letter = text.trim().toUpperCase().replace(/[.)]$/, '')
+      const id = ask.actions.some((a) => a.id === `pick:${letter}`) ? `pick:${letter}` : 'other'
+      const notice = await this.run(t.id, { type: 'action', cardId: ask.id, action: id, ...(id === 'other' ? { text } : {}) })
+      if (notice) throw new ToolError(notice)
+      return `Answered; the planner gets it now.`
     }
     const cards = cardsFor(t)
     const byKind = (kind: string): typeof cards[number] | undefined =>
@@ -1227,6 +1258,8 @@ export class WorkflowRunner implements WorkflowTools {
       merged: () => [cards[0], `merged:${pr}`],
       resume: () => [cards[0], `resume:${pr}`],
       answer: () => [byKind('blocked'), 'answer'],
+      change: () => [byKind('built'), 'change'],
+      enough: () => [byKind('ask'), 'enough'],
       nudge: () => [byKind('blocked'), 'nudge'],
       fresh: () => [byKind('blocked'), 'fresh'],
       pause: () => [byKind('blocked'), 'pause'],

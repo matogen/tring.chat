@@ -323,6 +323,36 @@ export interface StackPr {
   headSha: string | null
   review: Review | null
   prUrl: string | null
+  /** Changes the user asked for after reviewing the built work, waiting for its coder (schedule). */
+  changes?: string[]
+  /** Making such a change: a head it moves restacks what sits on it without asking, until it is review-clean again. */
+  changing?: boolean
+}
+
+/**
+ * A question the planner put to the user before planning (`ask_user`), one
+ * at a time: the questions belong there, so the build need not ask any.
+ */
+export interface InterviewQuestion {
+  /** 1, 2, … in the order asked. */
+  n: number
+  question: string
+  /** Why it matters for the plan. */
+  why: string
+  /** Lettered A, B, C… */
+  choices: Array<{ key: string; label: string; note?: string }>
+  /** The key of the choice the planner recommends. */
+  recommended: string
+  /** What the user picked or wrote; null while it is open. */
+  answer: string | null
+}
+
+/** A call a coder made itself where the brief was silent (`record_decision`), for the user to check after the build. */
+export interface BuildDecision {
+  pr: number
+  decision: string
+  why: string
+  at: number
 }
 
 export type TicketPhase = 'planning' | 'awaiting-approval' | 'building' | 'integrating' | 'done' | 'abandoned'
@@ -379,6 +409,12 @@ export interface Ticket {
   combined: Record<string, CombinedPr>
   /** Problems a review found that were already on the base: listed, never holding a PR. */
   followUps: Array<{ pr: number; summary: string }>
+  /** The planner's questions to the user and their answers, in order. */
+  interview: InterviewQuestion[]
+  /** The user said "enough questions": the planner decides the rest. */
+  interviewClosed?: boolean
+  /** The coders' own calls during the build, shown on the built card for the user to check. */
+  decisions: BuildDecision[]
 }
 
 /** A repo's units merged onto its base and tested together. */
