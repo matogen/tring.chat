@@ -1606,3 +1606,42 @@ describe('WorkflowRunner: questions up front, decisions during the build, the us
     expect(r.ticket().prs[0]).toMatchObject({ status: 'coding', work: 'coding', changing: true })
   })
 })
+
+describe('WorkflowRunner: follow-ups after the ticket is done', () => {
+  it('reopens a done ticket in its own tab: a follow-up branch off the fresh base, its lane\'s agent resumed', async () => {
+    const fetched: string[] = []
+    const r = await rig(fakeGit({ fetchBase: async (_repo: string, base: string) => { fetched.push(base); return { commits: 0, error: null } } }))
+    await r.runner.startTicket({ key: 'CHV-9', title: 'Orders', text: 'show orders', source: 'goby', repos: [{ path: ROOT }] })
+    await new Promise((res) => setTimeout(res, 50))
+    await r.as('CHV-9 planner')('submit_plan', { plan })
+    await r.runner.act(r.ticket().id, cardsFor(r.ticket()).find((c) => c.kind === 'plan')!.id, 'approve')
+    await new Promise((res) => setTimeout(res, 50))
+    // Built, pushed and merged by the user; the agents closed, their conversations kept.
+    const close = (r.runner as unknown as { close(id: string, role: string, pr: number): Promise<void> }).close.bind(r.runner)
+    for (const i of [1, 2]) await close(r.ticket().id, 'coder', i)
+    await r.store.update(r.ticket().id, (t) => {
+      t.phase = 'done'
+      for (const p of t.prs) { p.status = 'merged'; p.work = 'idle'; p.coder = null; p.coderConversation = `00000000-0000-4000-8000-00000000000${p.index}` }
+    })
+    const said = await r.runner.ticketAction({ ticket: 'CHV-9', action: 'tell', pr: 2, text: 'Return 404 for a missing order' })
+    expect(said).toMatch(/^Reopened CHV-9 for a follow-up, in its own tab\. CHV-9-3 is a follow-up PR in .* after CHV-9-2: branch bugfix\/CHV-9-return-404-for-a-missing-order off origin\/develop, in its own worktree\. Its lane's agent is resumed for it/)
+    expect(said).toMatch(/opens its PR into develop; merging it is the user's/)
+    await r.flush()
+    expect(fetched).toContain('develop')
+    const coder = r.tile('CHV-9-3')!
+    expect(coder.command).toMatch(/--resume 00000000-0000-4000-8000-000000000002$/)
+    // In the tab the ticket already has, not another project's.
+    expect(r.pm.projects).toHaveLength(1)
+    expect(coder.typed.join('\n')).toMatch(/CHV-9 was done \(CHV-9-2 is merged\), and the user asks for a follow-up:\n\nReturn 404 for a missing order/)
+    expect(coder.typed.join('\n')).toMatch(/Its branch is bugfix\/CHV-9-return-404-for-a-missing-order, made from origin\/develop/)
+    expect(r.ticket().phase).toBe('building')
+    expect(r.runner.ticketViews()[0]!.repos[0]!.prs.find((p) => p.index === 3)).toMatchObject({ followUp: true, on: 'develop' })
+  })
+
+  it('routes a tell with no PR by its files, and says which repos it has when it cannot tell', async () => {
+    const r = await approved()
+    await r.store.update(r.ticket().id, (t) => { t.phase = 'done'; for (const p of t.prs) p.status = 'merged' })
+    expect(await r.runner.ticketAction({ ticket: 'CHV-9', action: 'tell', text: 'tidy up', files: ['db/orders.sql'] })).toMatch(/CHV-9-3 is a follow-up PR .* after CHV-9-1/)
+    await expect(r.runner.ticketAction({ ticket: 'CHV-9', action: 'tell' })).rejects.toThrow(/tell needs text/)
+  })
+})

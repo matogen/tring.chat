@@ -250,6 +250,21 @@ the evidence.${pr.prUrl ? ` Your PR (${pr.prUrl}) is already open: do not push t
         : `The user says push. Push your branch (\`git push -u origin HEAD\`), then call \`open_pr\` with a title and body:
 tring opens the draft PR against \`${job.base}\`. Write the body with the pr skill if it is installed, and say it is
 part of a stack and what it sits on. Never open or edit the PR yourself.`
+    case 'followUp': {
+      const run = t.plan?.prs.find((x) => x.index === pr.index)?.tests.run ?? []
+      return `${t.localKey} was done (${job.of !== null ? `${localKeyOf(t, job.of)} is merged` : 'its PRs are merged'}), and the user asks for a follow-up:
+
+${job.text}
+
+This is ${localKeyOf(t, pr.index)}, a follow-up PR. Its branch is ${pr.branch}, made from origin/${job.base} (which has the merged
+work), in its own worktree: ${pr.worktree}. Work only there; any earlier worktree and branch of this ticket are finished,
+never commit to them. Any file of this repo may be edited for it.
+
+Make the change, commit, run the tests${run.length ? ` (${run.join('; ')})` : ''} on that commit, and call \`report\` with kind
+"tests_passing", the sha and the evidence. It is reviewed and tested, then tring pushes it and opens its PR into
+${job.base}; merging it is the user's. If after looking nothing needs to change, report "tests_passing" on the unchanged
+HEAD and say why in the evidence: the follow-up then closes without a PR. Never push.`
+    }
     case 'change':
       return `The user looked over the built work and asks for this change to ${localKeyOf(t, pr.index)}:
 

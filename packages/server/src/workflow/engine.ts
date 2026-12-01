@@ -81,7 +81,12 @@ export type EngineEvent =
   | { type: 'lease'; pr: number; path: string; why: string }
   | { type: 'amendInterface'; pr: number; name: string; contract: string; why: string }
   /** To a PR still building, a note; to one built and not yet pushed, a change the user asks for (its coder makes it, then it is reviewed again). */
-  | { type: 'tell'; pr: number; text: string }
+  /**
+   * The user's words for a PR. Without `pr`, routed by `repo` and `files` (and
+   * PR keys, paths and repo names in the text). For a merged lane, or a done
+   * ticket, it becomes a follow-up PR (followUp) and the ticket reopens.
+   */
+  | { type: 'tell'; pr?: number; text: string; repo?: string; files?: string[] }
   /** The planner's question to the user, before it plans (`ask_user`). */
   | { type: 'ask'; question: string; why: string; choices: Array<{ label: string; note?: string }>; recommended: number }
   /** A coder's own call where its brief is silent (`record_decision`). */
@@ -160,6 +165,8 @@ export type Job =
   | { kind: 'push'; base: string }
   /** What the user asked to change after reviewing the built work. */
   | { kind: 'change'; text: string }
+  /** A follow-up PR's first job: the change asked for after `of` merged, on a new branch off `base`. */
+  | { kind: 'followUp'; text: string; of: number | null; base: string }
 
 /** A message for an agent that is not a piece of work: delivered when it is next idle. */
 export type Note =
@@ -375,7 +382,8 @@ export function step(ticket: Ticket, event: EngineEvent, env: EngineEnv): StepRe
 
 /** Mutates `t` for one event and adds commands; a string means "refused, nothing changed". */
 function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): string | null {
-  if ((t.phase === 'abandoned' || t.phase === 'done') && e.type !== 'tick') {
+  // A done ticket still takes the user's words: they reopen it for a follow-up PR (tell).
+  if ((t.phase === 'abandoned' || t.phase === 'done') && e.type !== 'tick' && !(t.phase === 'done' && e.type === 'tell')) {
     return e.type === 'action' && e.action === 'cleanup' ? 'clean up from its dialog' : `the ticket is ${t.phase}`
   }
   switch (e.type) {
@@ -494,15 +502,19 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
     }
 
     case 'tell': {
-      const pr = prOf(t, e.pr)
-      if (!pr) return `no PR ${e.pr}`
+      const text = e.text.trim()
+      if (!text) return 'say what to tell it'
+      const pr = routeTell(t, e)
+      if (typeof pr === 'string') return pr
+      // Merged: its branch is finished, so the change goes on a follow-up PR off the base.
+      if (pr.status === 'merged') return followUp(t, pr, text, env)
       if (changeable(pr)) {
-        askChange(t, pr, e.text.trim(), env)
+        askChange(t, pr, text, env)
         return null
       }
-      log(t, env, e.pr, 'user', `told: ${e.text}`)
-      out.push({ do: 'note', pr: e.pr, note: { kind: 'tell', text: e.text } })
-      leaseFromWords(t, pr, e.text, env, out)
+      log(t, env, pr.index, 'user', `told: ${text}`)
+      out.push({ do: 'note', pr: pr.index, note: { kind: 'tell', text } })
+      leaseFromWords(t, pr, text, env, out)
       return null
     }
 
@@ -813,6 +825,15 @@ function report(t: Ticket, e: Extract<EngineEvent, { type: 'report' }>, env: Eng
       pr.headSha = e.git.head
       pr.flags.failing = false
       if (pr.work === 'coding') pr.work = 'idle'
+      // A follow-up whose agent found nothing to change: no commits, so no PR; the ticket is done again.
+      if (pr.followUp && pr.baseSha && e.git.head === pr.baseSha && pr.status !== 'pushed') {
+        pr.status = 'merged'
+        pr.work = 'idle'
+        log(t, env, pr.index, 'coder', `nothing to change, so no PR: ${e.evidence}`)
+        if (pr.coder) out.push({ do: 'closeCoder', pr: pr.index })
+        landed(t, out)
+        return null
+      }
       if (pr.status === 'planned' || pr.status === 'coding') {
         pr.status = env.settings.requireFreshReview ? 'tests-passing' : 'review-clean'
       }
@@ -1318,7 +1339,7 @@ function autoPush(t: Ticket, env: EngineEnv, out: Command[]): void {
     if (t.baseMoved[repo.id]?.conflict) continue
     // A push that failed waits for the user's word (pushNow), not a retry on every step.
     if (t.combined[repo.id]?.failed) continue
-    if (t.strategy === 'single') {
+    if (assembled(t, repo.id)) {
       const c = t.combined[repo.id]
       const i = t.integration[repo.id]
       if (!c || c.status === 'merged' || c.onOrigin === 'pushing' || !i?.sha || i.sha === c.pushedSha) continue
@@ -1351,7 +1372,7 @@ function autoMerge(t: Ticket, env: EngineEnv, out: Command[]): void {
     const up = (p: StackPr): boolean => p.status === 'pushed' && !!p.prUrl && isPrUrl(p.prUrl) && !!p.pushedSha && p.headSha === p.pushedSha && !p.mergeFailed
     const tops = [...units].sort((a, b) => depth(t, b) - depth(t, a))
     for (const p of tops) {
-      if (!up(p) || childrenOf(t, p.index).some((c) => c.status !== 'merged')) continue
+      if (p.followUp || !up(p) || childrenOf(t, p.index).some((c) => c.status !== 'merged')) continue
       const below = parentOf(t, p)
       const feature = t.combined[repo.id]
       let target: string | null = null
@@ -1606,9 +1627,10 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
       out.push({
         do: 'integrate', repo: repo.id,
         // A final PR's feature branch holds the units merged into it so far: the rest are tested on it.
-        base: t.strategy === 'independent' && t.combined[repo.id]?.onOrigin === true ? t.combined[repo.id]!.branch : repo.baseBranch,
+        base: t.strategy === 'independent' && t.combined[repo.id]?.onOrigin === true && t.combined[repo.id]!.status === 'local' &&
+          units.some((p) => !p.followUp) ? t.combined[repo.id]!.branch : repo.baseBranch,
         tips: Object.entries(tips).map(([u, sha]) => ({ unit: Number(u), branch: prOf(t, Number(u))!.branch, sha })),
-        ...(t.strategy === 'single' ? { assemble: assembly(t, repo.id) } : {}),
+        ...(assembled(t, repo.id) ? { assemble: assembly(t, repo.id) } : {}),
       })
     }
   }
@@ -1619,7 +1641,7 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
   // Pushes, bottom up, by tring itself. A final PR's feature branch goes to origin first.
   for (const p of order) {
     if (!ready(p) || !p.pushAllowed || p.work !== 'idle' || !pushable(t, p)) continue
-    const combined = t.combined[repoOf(t, p)!.id]
+    const combined = p.followUp ? undefined : t.combined[repoOf(t, p)!.id]
     if (combined && combined.onOrigin !== true) {
       if (combined.onOrigin === false) {
         combined.onOrigin = 'pushing'
@@ -1647,7 +1669,9 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
         from: parent ? parent.branch : `origin/${repoOf(t, p)!.baseBranch}`,
       })
     }
-    work(p, 'coding', { kind: 'code' })
+    work(p, 'coding', p.followUp
+      ? { kind: 'followUp', text: p.followUp.text, of: p.followUp.of, base: repoOf(t, p)!.baseBranch }
+      : { kind: 'code' })
   }
   t.queued = waits.prs.size || waits.repos.size ? { prs: [...waits.prs].sort((a, b) => a - b), repos: [...waits.repos] } : null
 }
@@ -1916,6 +1940,7 @@ function featureCard(t: Ticket): CardSpec {
     `${t.phase} · ${Math.round(progress(t) * 100)} %`,
     ...(asking ? [`The planner's question ${asking.n} is waiting for you.`] : []),
     ...(built(t) ? ['Ready to push: every lane is reviewed and tested together. Look it over, and say what to change.'] : []),
+    ...followUpLines(t),
     ...(t.stall?.reasons?.length ? ['Stalled: its card says why.'] : []),
     ...Object.entries(c).map(([k, v]) => `${v === true ? '✅' : v === false ? '⬜' : '❔'} ${k}`),
     ...t.prs.map((p) => `- ${t.localKey}-${p.index} ${plannedOf(t, p)?.title ?? ''}: ${p.status}${p.flags.needsRestack ? ' ⟳' : ''}` +
@@ -1925,6 +1950,17 @@ function featureCard(t: Ticket): CardSpec {
       : []),
   ].join('\n')
   return { id: `${t.id}:feature`, kind: 'feature', title: `${t.localKey} ${t.title}`, body, actions }
+}
+
+/** The feature card's lines for follow-up PRs still open: what each is for, where it goes and how far it is. */
+function followUpLines(t: Ticket): string[] {
+  const open = t.prs.filter((p) => p.followUp && p.status !== 'merged')
+  if (!open.length) return []
+  return [
+    `Follow-up (reopened after it was done): ${open.length} PR(s), each on its own branch into its base; merging them is yours.`,
+    ...open.map((p) => `- ${keyOf(t, p.index)} \`${p.branch}\` into \`${pushBase(t, p)}\`${p.followUp!.of !== null ? ` (after ${keyOf(t, p.followUp!.of)})` : ''}: ` +
+      `${p.status}${p.prUrl ? ` · ${p.prUrl}` : ''} — ${p.followUp!.text.replace(/\s+/g, ' ').slice(0, 120)}`),
+  ]
 }
 
 function planBody(t: Ticket): string {
@@ -2077,8 +2113,8 @@ function leavesOver(t: Ticket, p: StackPr): StackPr[] {
  * with a moved base.
  */
 function pushable(t: Ticket, p: StackPr): boolean {
-  // A single PR is pushed whole, by tring, never a unit at a time.
-  if (t.strategy === 'single') return false
+  // A single PR is pushed whole, by tring, never a unit at a time (a follow-up after it is a lane of its own).
+  if (t.strategy === 'single' && !p.followUp) return false
   if (p.restack || p.flags.blocked) return false
   if (p.status === 'pushed' && !p.flags.repush) return false
   if (p.status !== 'review-clean' && p.status !== 'pushed') return false
@@ -2112,6 +2148,8 @@ export function pushBase(t: Ticket, p: StackPr): string {
   const parent = parentOf(t, p)
   if (parent) return parent.branch
   const repo = repoOf(t, p)!
+  // A follow-up goes straight into the base: the feature branch's PR is long merged.
+  if (p.followUp) return repo.baseBranch
   return t.combined[repo.id]?.branch ?? repo.baseBranch
 }
 
@@ -2246,6 +2284,10 @@ function assembly(t: Ticket, repo: string): Array<{ unit: number; from: string; 
   })
 }
 
+/** A single PR's repo with units of it still to land: they go as one assembled PR. Follow-ups after it go as lanes. */
+const assembled = (t: Ticket, repo: string): boolean =>
+  t.strategy === 'single' && (t.combined[repo]?.units ?? []).some((i) => prOf(t, i) && prOf(t, i)!.status !== 'merged')
+
 /** A repo's units still to land. */
 const unitsIn = (t: Ticket, repo: string): StackPr[] =>
   t.prs.filter((p) => p.status !== 'merged' && plannedOf(t, p)?.repo === repo)
@@ -2258,10 +2300,11 @@ const unitsIn = (t: Ticket, repo: string): StackPr[] =>
 function tipsOf(t: Ticket, repo: string): Record<number, string> | null {
   const tips: Record<number, string> = {}
   // A single PR is made of every unit, in order.
-  const units = t.strategy === 'single' ? (t.combined[repo]?.units ?? []).map((i) => prOf(t, i)!).filter((p) => p.status !== 'merged') : unitsIn(t, repo)
+  const single = assembled(t, repo)
+  const units = single ? (t.combined[repo]?.units ?? []).map((i) => prOf(t, i)!).filter((p) => p.status !== 'merged') : unitsIn(t, repo)
   for (const p of units) {
     // A lane's top carries what is below it; a PR that has moved on since (a PR on it merged into it) is a tip too.
-    const kids = t.strategy === 'single' ? [] : childrenOf(t, p.index).filter((c) => c.status !== 'merged')
+    const kids = single ? [] : childrenOf(t, p.index).filter((c) => c.status !== 'merged')
     if (kids.length && kids.every((c) => c.baseSha === p.headSha)) continue
     if (!p.headSha) return null
     tips[p.index] = p.headSha
@@ -2312,6 +2355,97 @@ function findFinding(t: Ticket, id: string): { f: Finding; pr: StackPr } | undef
 function defaultBranch(t: Ticket, p: PlannedPr): string {
   const slug = p.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'pr'
   return `${t.branchKind ?? 'feature'}/${t.localKey}-${p.index}-${slug}`
+}
+
+/* ---------- follow-ups: the user's words after a lane (or the ticket) is done ---------- */
+
+/** Paths in the user's words: tokens with a slash or a file extension. */
+function pathsIn(text: string): string[] {
+  return [...text.matchAll(/[\w@.\-/\\]+/g)].map((m) => m[0].replace(/^[./\\]+|[.,;:]+$/g, ''))
+    .filter((w) => (w.includes('/') || w.includes('\\') || /\.[a-z]{1,5}$/i.test(w)) && !/^https?:/i.test(w))
+    .map(norm)
+}
+
+/**
+ * Which PR the user's words are for: `pr`; else a PR key in the text; else the
+ * lane owning the files named (or the paths in the text); else the repo named
+ * (or the only one) and its newest lane. A merged lane with an open follow-up
+ * routes to that follow-up. A string: why it could not tell.
+ */
+function routeTell(t: Ticket, e: { pr?: number; text: string; repo?: string; files?: string[] }): StackPr | string {
+  const lanes = t.prs.filter((p) => !p.followUp)
+  const openFollowUp = (repo: string | undefined, of?: number): StackPr | undefined => t.prs.filter((p) =>
+    p.followUp && p.status !== 'merged' && plannedOf(t, p)?.repo === repo && (of === undefined || p.followUp.of === of)).pop()
+  const settle = (p: StackPr): StackPr => p.status === 'merged' && !p.followUp ? openFollowUp(plannedOf(t, p)?.repo, p.index) ?? p : p
+  if (e.pr !== undefined) {
+    const p = prOf(t, e.pr)
+    return p ? settle(p) : `no PR ${e.pr}; its PRs: ${t.prs.map((x) => x.index).join(', ') || 'none yet'}`
+  }
+  const key = t.localKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const named = [...e.text.matchAll(new RegExp(`\\b${key}-(\\d+)\\b`, 'g'))]
+    .map((m) => prOf(t, Number(m[1]))).filter((p): p is StackPr => !!p)
+  if (named.length) return settle(named[0]!)
+  const repo = e.repo !== undefined ? t.repos.find((r) => r.id === e.repo)?.id
+    : t.repos.length === 1 ? t.repos[0]!.id
+    : t.repos.find((r) => e.text.toLowerCase().includes(r.id.toLowerCase()))?.id
+  if (e.repo !== undefined && !repo) return `no repo ${e.repo} in ${t.localKey}; its repos: ${t.repos.map((r) => r.id).join(', ')}`
+  const files = [...(e.files ?? []).map(norm), ...pathsIn(e.text)]
+  if (files.length && t.plan) {
+    const score = (p: StackPr): number => {
+      const x = plannedOf(t, p)
+      return !x || (repo && x.repo !== repo) ? 0 : files.filter((f) => x.owns.some((g) => matches(g, f))).length
+    }
+    const best = [...lanes].sort((a, b) => score(b) - score(a) || b.index - a.index)[0]
+    if (best && score(best) > 0) return settle(best)
+  }
+  if (repo) {
+    const open = openFollowUp(repo)
+    if (open) return open
+    const inRepo = lanes.filter((p) => plannedOf(t, p)?.repo === repo)
+    // Still in flight: the one not merged; else the newest lane, whose agent knows the most of it.
+    const pick = inRepo.find((p) => p.status !== 'merged') ?? [...inRepo].sort((a, b) => b.index - a.index)[0]
+    if (pick) return settle(pick)
+  }
+  return `say which PR (pr) or repo (repo) this is for: ${t.repos.map((r) => `${r.id} (${lanes.filter((p) => plannedOf(t, p)?.repo === r.id).map((p) => keyOf(t, p.index)).join(', ') || 'no PRs'})`).join('; ')}`
+}
+
+/**
+ * A change for a merged lane: a follow-up PR in its repo, on a new branch off
+ * the base (bugfix/<KEY>-<short>), coded by the lane's own agent resumed in a
+ * new worktree, reviewed, tested together, pushed by tring and opened as a PR
+ * into the base, whose merging stays the user's. A done ticket reopens for it,
+ * and is done again once it merges.
+ */
+function followUp(t: Ticket, lane: StackPr, text: string, env: EngineEnv): string | null {
+  const planned = plannedOf(t, lane)
+  if (!planned || !t.plan) return `${keyOf(t, lane.index)} is not in the plan`
+  const index = Math.max(...t.prs.map((p) => p.index), ...t.plan.prs.map((p) => p.index)) + 1
+  const short = slug(text.split('\n')[0]!).slice(0, 32).replace(/-+$/, '') || 'follow-up'
+  const taken = new Set(t.prs.map((p) => p.branch))
+  const branch = [`bugfix/${t.localKey}-${short}`, `bugfix/${t.localKey}-${index}-${short}`].find((b) => !taken.has(b))!
+  const title = `Follow-up: ${text.split('\n')[0]!.replace(/\s+/g, ' ').trim().slice(0, 70)}`
+  t.plan.prs.push({
+    index, repo: planned.repo, below: null, title, scope: text,
+    // After the ticket, the change may touch any file of its repo: there is no other PR left to own them.
+    owns: ['**'], uses: [], tests: { add: [], run: [...planned.tests.run] },
+    acceptance: [`What the user asked after ${keyOf(t, lane.index)} merged is done: ${text.replace(/\s+/g, ' ').slice(0, 200)}`],
+  })
+  t.prs.push({
+    index, branch, worktree: null, status: 'planned', work: 'idle', reviewing: false, paused: false, restack: null,
+    pushAllowed: false, lastActivity: env.now, heldRounds: 0, coder: null,
+    // The lane's agent, resumed: it keeps the ticket's context.
+    coderConversation: lane.coderConversation ?? lane.coder?.claudeId ?? null,
+    flags: { needsRestack: false, baseFailing: false, blocked: null, interfaceReady: false, failing: false },
+    baseSha: null, headSha: null, review: null, prUrl: null,
+    followUp: { of: lane.index, text, at: env.now },
+  })
+  if (t.phase === 'done') {
+    t.phase = 'building'
+    log(t, env, null, 'tring', 'reopened for a follow-up after it was done')
+  } else if (t.phase === 'integrating') t.phase = 'building'
+  log(t, env, index, 'user', `follow-up after ${keyOf(t, lane.index)} merged: ${text}`)
+  log(t, env, index, 'tring', `${keyOf(t, index)} on \`${branch}\` off origin/${t.repos.find((r) => r.id === planned.repo)?.baseBranch ?? 'its base'}, into it once reviewed and tested`)
+  return null
 }
 
 function log(t: Ticket, env: EngineEnv, pr: number | null, who: Ticket['log'][number]['who'], text: string): void {

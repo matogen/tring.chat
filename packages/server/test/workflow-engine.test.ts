@@ -1475,7 +1475,7 @@ describe('stack engine: tring merges stacked PRs into their lane', () => {
     expect(off.merges).toEqual([])
     const r = lane()
     r.integrate('api', 'failing')
-    expect(r.merges).toEqual([])
+    expect(r.merges.filter((m) => m.pr === 4)).toEqual([])
   })
 
   it('says why it could not merge, and does not try again until the PR is pushed again', () => {
@@ -1747,5 +1747,105 @@ describe('stack engine: questions up front, decisions during the build, the user
     expect(jobs(r.send({ type: 'tell', pr: 1, text: 'rename total to amount' }).commands)).toEqual([])
     expect(r.pr(1).changes).toEqual(['rename total to amount'])
     expect(jobs(r.review(1).commands)).toContainEqual({ pr: 1, job: 'change' })
+  })
+})
+
+describe('stack engine: follow-ups after the ticket is done', () => {
+  /** Every lane pushed and merged by the user: the ticket is done. Lane 3's agent was closed with its conversation kept. */
+  function done(o: RigOptions = {}) {
+    const r = rig({ restack: 'auto', autoMerge: true, ...o })
+    r.approve()
+    r.clean(1, 'a1')
+    r.clean(2, 'b1')
+    r.clean(3, 'c1')
+    r.integrate('api')
+    r.integrate('web')
+    r.t.prs[2]!.coderConversation = 'conv-3'
+    for (const i of [1, 2, 3]) r.send({ type: 'merged', pr: i })
+    expect(r.t.phase).toBe('done')
+    return r
+  }
+
+  it('reopens a done ticket for the user\'s change: a follow-up PR off the base, by the lane\'s agent resumed', () => {
+    const r = done()
+    const res = r.send({ type: 'tell', pr: 3, text: 'Fix the i18n key on the orders page' })
+    expect(res.notice).toBeNull()
+    expect(r.t.phase).toBe('building')
+    const f = r.pr(4)
+    expect(f.branch).toBe('bugfix/CHV-1-fix-the-i18n-key-on-the-orders-p')
+    expect(f).toMatchObject({ coderConversation: 'conv-3', followUp: { of: 3, text: 'Fix the i18n key on the orders page' } })
+    expect(r.t.plan!.prs.find((x) => x.index === 4)).toMatchObject({ repo: 'web', below: null, owns: ['**'] })
+    expect(res.commands).toContainEqual({ do: 'createWorktree', pr: 4, repo: 'web', branch: f.branch, from: 'origin/develop' })
+    expect(res.commands).toContainEqual({ do: 'work', pr: 4, newTile: true, job: { kind: 'followUp', text: 'Fix the i18n key on the orders page', of: 3, base: 'develop' } })
+    expect(r.card('feature')!.body).toMatch(/Follow-up \(reopened after it was done\)[\s\S]*CHV-1-4 `bugfix\/CHV-1-fix-the-i18n-key-on-the-orders-p` into `develop` \(after CHV-1-3\)/)
+  })
+
+  it('pushes the follow-up into the base once reviewed and tested, never merges it, and is done again when the user does', () => {
+    const r = done()
+    r.send({ type: 'tell', pr: 3, text: 'Fix the i18n key' })
+    r.pass(4, 'f1')
+    r.review(4)
+    r.integrate('web')
+    expect(r.pushes.at(-1)).toEqual({ pr: 4, sha: 'f1', base: 'develop' })
+    expect(r.pr(4).status).toBe('pushed')
+    // Into develop: the user's to merge, whatever autoMerge says.
+    expect(r.merges.filter((m) => m.pr === 4)).toEqual([])
+    expect(r.t.phase).not.toBe('done')
+    const res = r.send({ type: 'merged', pr: 4 })
+    expect(r.t.phase).toBe('done')
+    expect(kinds(res.commands)).toContain('closeAll')
+  })
+
+  it('closes a follow-up that needed no change without a PR, and the ticket is done again', () => {
+    const r = done()
+    r.send({ type: 'tell', pr: 3, text: 'Check the Worker env is set' })
+    const base = r.pr(4).baseSha!
+    r.pass(4, base)
+    expect(r.pr(4).status).toBe('merged')
+    expect(r.t.phase).toBe('done')
+    expect(r.pushes.some((p) => p.pr === 4)).toBe(false)
+  })
+
+  it('routes words with no PR by files, PR keys or repo, and sends more words for a lane to its open follow-up', () => {
+    const r = done()
+    r.send({ type: 'tell', text: 'the route breaks', files: ['src/routes/orders.ts'] })
+    expect(r.pr(4)).toMatchObject({ followUp: { of: 2 } })
+    r.send({ type: 'tell', text: 'and CHV-1-1 needs an index on db/orders.sql' })
+    // db/** is PR 1's, but api already has a follow-up open: same repo, a new one for lane 1.
+    expect(r.pr(5)).toMatchObject({ followUp: { of: 1 } })
+    // The orders page (web) by repo.
+    r.send({ type: 'tell', repo: 'web', text: 'wrong colour' })
+    expect(r.pr(6)).toMatchObject({ followUp: { of: 3 } })
+    // More for web: to its open follow-up, not a fourth branch.
+    r.send({ type: 'tell', repo: 'web', text: 'and the title' })
+    expect(r.t.prs).toHaveLength(6)
+    expect(r.t.log.at(-1)).toMatchObject({ pr: 6, who: 'user', text: 'told: and the title' })
+    // Naming a merged lane that has a follow-up goes to the follow-up too.
+    r.send({ type: 'tell', pr: 3, text: 'also the footer' })
+    expect(r.t.prs).toHaveLength(6)
+  })
+
+  it('asks which PR or repo when it cannot tell, and a cancelled ticket still takes nothing', () => {
+    const r = done()
+    expect(r.send({ type: 'tell', text: 'something is off' }).notice).toMatch(/say which PR \(pr\) or repo \(repo\).*api \(CHV-1-1, CHV-1-2\); web \(CHV-1-3\)/)
+    expect(r.send({ type: 'tell', repo: 'nope', text: 'x' }).notice).toMatch(/no repo nope/)
+    expect(r.t.phase).toBe('done')
+    r.t.phase = 'abandoned'
+    expect(r.send({ type: 'tell', pr: 3, text: 'x' }).notice).toBe('the ticket is abandoned')
+  })
+
+  it('makes a follow-up for a merged lane while the rest of the ticket is still open', () => {
+    const r = rig({ restack: 'auto' })
+    r.approve()
+    r.clean(1, 'a1')
+    r.clean(2, 'b1')
+    r.clean(3, 'c1')
+    r.integrate('api')
+    r.integrate('web')
+    r.send({ type: 'merged', pr: 3 })
+    expect(r.t.phase).not.toBe('done')
+    r.send({ type: 'tell', pr: 3, text: 'tweak the page' })
+    expect(r.pr(4)).toMatchObject({ followUp: { of: 3 }, status: 'coding' })
+    expect(r.t.phase).toBe('building')
   })
 })

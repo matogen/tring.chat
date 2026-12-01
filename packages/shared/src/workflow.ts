@@ -280,6 +280,8 @@ export interface TicketView {
       reviewSlot?: number | null
       /** The PR it asked for a change and waits on (request_change), e.g. "CHV-1-3"; not the user. */
       waitingOn?: string | null
+      /** A follow-up PR, made after the ticket (or its lane) was done. */
+      followUp?: boolean
     }>
   }>
 }
@@ -390,6 +392,12 @@ export interface StackPr {
   mergedInto?: number | null
   /** tring could not merge its PR, why: not tried again until it is pushed again. */
   mergeFailed?: string | null
+  /**
+   * A follow-up PR: a change asked for after the lane it is about (`of`) merged,
+   * on its own branch off the base (bugfix/<KEY>-<short>), into the base. Not
+   * Ticket.followUps, which lists problems found already on the base.
+   */
+  followUp?: { of: number | null; text: string; at: number } | null
 }
 
 /**

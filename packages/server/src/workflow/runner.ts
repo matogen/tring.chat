@@ -328,6 +328,8 @@ export class WorkflowRunner implements WorkflowTools {
       case 'notePlanner': return this.queue(t.id, 'planner', null, noteText(t, c.note))
       case 'createWorktree': {
         const repo = t.repos.find((r) => r.id === c.repo)!
+        // A follow-up starts from the base as it is on origin now, the merged lanes included.
+        if (prOf(t, c.pr)?.followUp && c.from.startsWith('origin/')) await this.d.git.fetchBase(repo.root, c.from.slice('origin/'.length), c.from).catch(() => null)
         const made = await this.d.git.createWorktree(repo.root, { branch: c.branch, from: c.from })
         await this.apply(t.id, { type: 'worktree', pr: c.pr, path: made.path, baseSha: made.baseSha })
         for (const text of lookAtWorktree(repo.root, made.path)) await this.apply(t.id, { type: 'quirk', repo: repo.id, text, by: 'tring', pr: c.pr })
@@ -986,12 +988,12 @@ export class WorkflowRunner implements WorkflowTools {
   async readForge(t: Ticket): Promise<void> {
     await this.backfillPrs(t)
     // A single PR's units are followed through the one PR they are in.
-    for (const p of t.prs.filter((x) => x.status === 'pushed' && t.strategy !== 'single')) {
+    for (const p of t.prs.filter((x) => x.status === 'pushed' && (t.strategy !== 'single' || x.followUp))) {
       const st = p.prUrl && isPrUrl(p.prUrl) ? await this.forge.pr(p.prUrl) : null
       if (!st) {
         const repo = this.repoOf(t, p)
         // Merged into what its PR targets: a final PR's feature branch, or the base.
-        const into = repo ? t.combined[repo.id]?.branch ?? repo.baseBranch : ''
+        const into = repo ? pushBase(t, p) : ''
         if (repo && await this.d.git.landed(repo.root, p.branch, into)) await this.run(t.id, { type: 'merged', pr: p.index })
         continue
       }
@@ -1036,9 +1038,8 @@ export class WorkflowRunner implements WorkflowTools {
    * the base is still the user's to merge.
    */
   async backfillPrs(t: Ticket): Promise<void> {
-    if (t.strategy === 'single') return
     for (const p of t.prs) {
-      if (p.status === 'merged' || !p.prUrl || isPrUrl(p.prUrl) || p.work !== 'idle') continue
+      if ((t.strategy === 'single' && !p.followUp) || p.status === 'merged' || !p.prUrl || isPrUrl(p.prUrl) || p.work !== 'idle') continue
       const repo = this.repoOf(t, p)
       if (!repo) continue
       // Only a branch that is on origin has anything to open a PR from.
@@ -1169,6 +1170,7 @@ export class WorkflowRunner implements WorkflowTools {
             slot: this.recordFor(t.id, 'coder', x.index)?.slot ?? null,
             reviewSlot: this.recordFor(t.id, 'reviewer', x.index)?.slot ?? null,
             waitingOn: ((n) => n === null ? null : localKeyOf(t, n))(waitingOn(t, x.index)),
+            ...(p?.followUp ? { followUp: true } : {}),
           }
         }),
       })),
@@ -1760,14 +1762,30 @@ export class WorkflowRunner implements WorkflowTools {
       return `Running the ${repo} integration check again: a new merge and a new integrator.`
     }
     if (action === 'tell') {
-      if (pr === undefined || !text) throw new ToolError('tell needs pr and text')
-      const notice = await this.run(t.id, { type: 'tell', pr, text })
+      if (!text) throw new ToolError('tell needs text (and pr, or repo and files, to say which PR it is for)')
+      const repo = typeof args['repo'] === 'string' ? args['repo'] : undefined
+      const files = Array.isArray(args['files']) ? args['files'].filter((f): f is string => typeof f === 'string') : undefined
+      const before = new Set(t.prs.map((p) => p.index))
+      const wasDone = t.phase === 'done'
+      const notice = await this.run(t.id, { type: 'tell', ...(pr !== undefined ? { pr } : {}), text, ...(repo ? { repo } : {}), ...(files?.length ? { files } : {}) })
       if (notice) throw new ToolError(notice)
-      // A built PR takes it as a change (engine tell), logged as one.
-      const asked = this.d.store.get(t.id)!.log.some((l) => l.pr === pr && l.text === `asked for a change: ${text.trim()}`)
-      return asked
-        ? `Queued as a change to ${localKeyOf(t, pr)}: its coder makes it, then it is tested, reviewed and restacked again.`
-        : `Passed to ${localKeyOf(t, pr)}; it gets it when it is next idle.`
+      const now = this.d.store.get(t.id)!
+      // A merged lane (or a done ticket): a follow-up PR on a branch of its own off the base.
+      const made = now.prs.find((p) => !before.has(p.index) && p.followUp)
+      if (made) {
+        const repoOfIt = now.plan?.prs.find((x) => x.index === made.index)?.repo ?? '?'
+        const base = now.repos.find((r) => r.id === repoOfIt)?.baseBranch ?? 'its base'
+        return `${wasDone ? `Reopened ${now.localKey} for a follow-up, in its own tab. ` : ''}${localKeyOf(now, made.index)} is a follow-up PR in ${repoOfIt}` +
+          `${made.followUp!.of !== null ? ` after ${localKeyOf(now, made.followUp!.of)}` : ''}: branch ${made.branch} off origin/${base}, in its own worktree. ` +
+          `${made.coderConversation ? 'Its lane\'s agent is resumed for it, with the ticket\'s context. ' : ''}It is coded, reviewed and tested, then tring ` +
+          `pushes it and opens its PR into ${base}; merging it is the user's. The ticket is done again once it merges.`
+      }
+      // Which PR it went to: the one the log names last.
+      const to = [...now.log].reverse().find((l) => l.who === 'user' && l.pr !== null && (l.text === `asked for a change: ${text.trim()}` || l.text === `told: ${text.trim()}`))
+      if (!to) return 'Passed on.'
+      return to.text.startsWith('asked for a change')
+        ? `Queued as a change to ${localKeyOf(now, to.pr!)}: its coder makes it, then it is tested, reviewed and restacked again.`
+        : `Passed to ${localKeyOf(now, to.pr!)}; it gets it when it is next idle.`
     }
     // A planning question: the choice's letter, or the user's own words.
     if (action === 'answer' && pr === undefined) {
