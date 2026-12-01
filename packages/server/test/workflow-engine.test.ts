@@ -1307,6 +1307,15 @@ describe('stack engine: tring merges stacked PRs into their lane', () => {
     expect(r.t.log.map((l) => l.text)).toContain('merged CHV-1-4 into CHV-1-2')
   })
 
+  it('asks for each merge once, though the merged lane\'s tile closes while it is under way', () => {
+    const r = lane({ holdMerges: true })
+    r.integrate('api')
+    expect(r.pr(4).work).toBe('merging')
+    const res = r.send({ type: 'tileClosed', role: 'coder', pr: 4 })
+    expect(r.pr(4).work).toBe('merging')
+    expect(res.commands.some((c) => c.do === 'mergeLane')).toBe(false)
+  })
+
   it('merges nothing whose PR is only a link to open one by hand', () => {
     const r = lane({ holdPushes: true })
     r.integrate('api')

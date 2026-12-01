@@ -700,7 +700,8 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       const pr = prOf(t, e.pr)
       if (!pr) return `no PR ${e.pr}`
       pr.coder = null
-      if (pr.work !== 'idle') pr.work = 'idle'
+      // Its agent's work goes with its tile; a push or merge tring is making itself does not.
+      if (pr.work !== 'idle' && pr.work !== 'pushing' && pr.work !== 'merging') pr.work = 'idle'
       return null
     }
 
