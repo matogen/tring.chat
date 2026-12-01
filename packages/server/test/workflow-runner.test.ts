@@ -937,7 +937,7 @@ describe('WorkflowRunner: independent PRs and a final combined PR', () => {
     const pushedPr = (n: number, sha: string) => ({ status: 'pushed', work: 'idle', reviewing: false, headSha: sha, pushedSha: sha, prUrl: `https://bitbucket.org/matogen/api/pull-requests/${n}` })
     await r.store.update(r.ticket().id, (t) => {
       Object.assign(t.prs[0]!, pushedPr(1, 'a1'))
-      Object.assign(t.prs[1]!, pushedPr(2, 'b1'))
+      Object.assign(t.prs[1]!, pushedPr(2, 'b1'), { baseSha: 'a1' })
       t.phase = 'integrating'
       t.integration['api'] = { status: 'passing', base: 'b0', tips: { 2: 'b1' }, sha: 'm1', conflict: null, evidence: 'ok' }
     })

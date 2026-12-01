@@ -713,7 +713,10 @@ describe('stack engine: lanes, pushes and merges', () => {
     r.approve()
     r.clean(1, 'a1')
     const res = (() => { r.send({ type: 'report', pr: 2, kind: 'interface_ready' }); r.pass(2, 'b1'); return r.review(2) })()
-    expect(res.commands).toContainEqual({ do: 'integrate', repo: 'api', base: 'develop', tips: [{ unit: 2, branch: 'feature/CHV-1-2-orders-api', sha: 'b1' }] })
+    // PR 2 still sits on where PR 1 was when it started: PR 1's head goes in too.
+    expect(res.commands).toContainEqual({ do: 'integrate', repo: 'api', base: 'develop', tips: [
+      { unit: 1, branch: 'feature/CHV-1-1-orders-table', sha: 'a1' }, { unit: 2, branch: 'feature/CHV-1-2-orders-api', sha: 'b1' },
+    ] })
   })
 
   it('takes the integrator\'s verdict only for the merge it was given', () => {
@@ -795,7 +798,7 @@ describe('stack engine: lanes, pushes and merges', () => {
     r.advance(45_000)
     expect(kinds(r.send({ type: 'tick' }).commands)).not.toContain('integrate')
     r.advance(15_000)
-    expect(r.send({ type: 'tick' }).commands).toContainEqual(expect.objectContaining({ do: 'integrate', repo: 'api', tips: [expect.objectContaining({ unit: 2, sha: 'b2' })] }))
+    expect(r.send({ type: 'tick' }).commands).toContainEqual(expect.objectContaining({ do: 'integrate', repo: 'api', tips: expect.arrayContaining([expect.objectContaining({ unit: 2, sha: 'b2' })]) }))
     expect(r.t.settling?.['api']).toBeUndefined()
   })
 
@@ -1314,6 +1317,19 @@ describe('stack engine: tring merges stacked PRs into their lane', () => {
     const res = r.send({ type: 'tileClosed', role: 'coder', pr: 4 })
     expect(r.pr(4).work).toBe('merging')
     expect(res.commands.some((c) => c.do === 'mergeLane')).toBe(false)
+  })
+
+  it('tests a lane together with what was merged into it while another PR still sits on it (CHV-2864-5, 6 and 7)', () => {
+    // 1 <- 2 and 1 <- 4: two PRs on the same one, like howen-driver's 6 and 7 on 5.
+    const plan = ordersPlan()
+    plan.prs.push(planned({ index: 4, below: 1, title: 'Orders export', owns: ['src/export/**'] }))
+    const r = rig({ restack: 'auto', autoMerge: true, plan })
+    r.approve()
+    r.clean(1, 'a1'); r.clean(2, 'b1'); r.clean(4, 'd1'); r.clean(3, 'c1')
+    r.integrate('api')
+    expect(r.merges).toEqual([{ pr: 2, target: 'feature/CHV-1-1-orders-table' }])
+    // 1 now holds 2 as well; 4 still sits on 1 as it was. The next check merges both, not 4 alone.
+    expect(r.t.integration['api']).toMatchObject({ status: 'running', tips: { 1: 'm-feature/CHV-1-1-orders-table', 4: 'd1' } })
   })
 
   it('merges nothing whose PR is only a link to open one by hand', () => {

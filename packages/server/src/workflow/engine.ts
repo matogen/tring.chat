@@ -2191,7 +2191,9 @@ function tipsOf(t: Ticket, repo: string): Record<number, string> | null {
   // A single PR is made of every unit, in order.
   const units = t.strategy === 'single' ? (t.combined[repo]?.units ?? []).map((i) => prOf(t, i)!).filter((p) => p.status !== 'merged') : unitsIn(t, repo)
   for (const p of units) {
-    if (t.strategy !== 'single' && childrenOf(t, p.index).some((c) => c.status !== 'merged')) continue
+    // A lane's top carries what is below it; a PR that has moved on since (a PR on it merged into it) is a tip too.
+    const kids = t.strategy === 'single' ? [] : childrenOf(t, p.index).filter((c) => c.status !== 'merged')
+    if (kids.length && kids.every((c) => c.baseSha === p.headSha)) continue
     if (!p.headSha) return null
     tips[p.index] = p.headSha
   }
