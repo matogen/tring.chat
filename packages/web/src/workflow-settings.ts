@@ -57,7 +57,8 @@ function forgesNote(): HTMLElement {
 
 /** Settings' Bitbucket line: who tring is there, or how to connect it. */
 export function bitbucketLine(b: { user: string; from: string } | { error: string }): string {
-  if ('user' in b) return `Bitbucket: connected as ${b.user} (token from ${b.from}). tring opens PRs, retargets and merges stacked ones into their lane, and reads their builds.`
+  if ('user' in b) return `Bitbucket: connected as ${b.user} (token from ${b.from}). tring opens PRs, retargets and merges stacked ones into their lane, and reads their builds. ` +
+    'Builds are read from each PR\'s commit statuses, so the token needs no read:pipeline:bitbucket scope; without that scope Bitbucket answers 403 on /pipelines/, which tring does not use.'
   return `Bitbucket: not connected (${b.error}). You open each PR from the link tring gives. To connect, create an Atlassian API token with ` +
     'the read:user:bitbucket, read:repository:bitbucket, read:pullrequest:bitbucket and write:pullrequest:bitbucket scopes, and set ' +
     'BITBUCKET_EMAIL (your Atlassian email) and BITBUCKET_API_TOKEN in the environment tring starts in, then restart tring.'

@@ -175,6 +175,22 @@ describe('Forge on Bitbucket Cloud, through its REST API', () => {
     expect(await forge.pr(PR_URL)).toEqual({ state: 'open', ci: 'pending' })
   })
 
+  it('reads the builds of the commit a PR is at now, not those of commits a force-push replaced', async () => {
+    const { forge, calls } = bitbucket({
+      [`GET ${API}/pullrequests/42`]: { json: { state: 'OPEN', source: { commit: { hash: 'abc123def456' } } } },
+      [`GET ${API}/pullrequests/42/statuses`]: { json: { values: [{ key: 'pipeline', state: 'FAILED', updated_on: 'z' }] } },
+      [`GET ${API}/commit/abc123def456/statuses`]: { json: { values: [{ key: 'pipeline', state: 'SUCCESSFUL', updated_on: 'a' }] } },
+    })
+    expect(await forge.pr(PR_URL)).toEqual({ state: 'open', ci: 'green' })
+    expect(calls.map((c) => new URL(c.url).pathname)).toEqual([`${API}/pullrequests/42`, `${API}/commit/abc123def456/statuses`])
+    // Statuses it cannot read (a token without the scope): unknown, not red.
+    const denied = bitbucket({
+      [`GET ${API}/pullrequests/42`]: { json: { state: 'OPEN', source: { commit: { hash: 'abc123def456' } } } },
+      [`GET ${API}/commit/abc123def456/statuses`]: { status: 403, json: { error: { message: 'scope' } } },
+    })
+    expect(await denied.forge.pr(PR_URL)).toEqual({ state: 'open', ci: null })
+  })
+
   it('maps Bitbucket\'s states: merged, declined or superseded is closed, a stopped build is red', async () => {
     const one = (state: string, build: string | null) => bitbucket({
       [`GET ${API}/pullrequests/42`]: { json: { state } },

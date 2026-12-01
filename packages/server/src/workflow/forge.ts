@@ -277,7 +277,12 @@ export class Forge {
     const st = (pr.json as { state?: string }).state
     const into = (pr.json as { destination?: { branch?: { name?: string } } }).destination?.branch?.name
     const state = st === 'MERGED' ? 'merged' : st === 'DECLINED' || st === 'SUPERSEDED' ? 'closed' : 'open'
-    const statuses = await this.bb('GET', `${ws}/${repo}/pullrequests/${id}/statuses?pagelen=100`)
+    // The builds of the commit the PR is at now: the PR's own list keeps those of commits a force-push replaced.
+    // Through statuses, not /pipelines (which needs read:pipeline:bitbucket).
+    const head = (pr.json as { source?: { commit?: { hash?: string } } }).source?.commit?.hash
+    const statuses = head && /^[0-9a-f]{7,64}$/.test(head)
+      ? await this.bb('GET', `${ws}/${repo}/commit/${head}/statuses?pagelen=100`)
+      : await this.bb('GET', `${ws}/${repo}/pullrequests/${id}/statuses?pagelen=100`)
     return { state, ci: 'error' in statuses ? null : bbRollup((statuses.json as { values?: BbStatus[] }).values ?? []), ...(into ? { into } : {}) }
   }
 

@@ -706,6 +706,8 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       pr.status = 'merged'
       pr.work = 'idle'
       if (e.into != null) pr.mergedInto = e.into
+      // Merged: there is nothing of it left to rebase.
+      pr.restack = null
       log(t, env, pr.index, e.into != null ? 'tring' : 'user', e.into != null ? `merged into ${keyOf(t, e.into)}` : 'merged')
       if (pr.coder) out.push({ do: 'closeCoder', pr: pr.index })
       for (const c of childrenOf(t, pr.index)) {
@@ -1284,10 +1286,16 @@ function amend(t: Ticket, id: string, yes: boolean, env: EngineEnv, out: Command
 function settle(t: Ticket): void {
   const failing = new Set(t.prs.filter((p) => p.flags.failing).map((p) => p.index))
   for (const pr of t.prs) {
+    // A merged lane is never restacked: a restack asked for just before it merged goes.
+    if (pr.status === 'merged') pr.restack = null
     pr.flags.needsRestack = !!pr.restack
     pr.flags.baseFailing = upstream(t, pr.index).some((i) => failing.has(i))
     // Its findings went elsewhere (routed to another PR) or were settled: nothing left to fix.
     if (pr.work === 'fixing' && !fixRequestsFor(t, pr.index).length) pr.work = 'idle'
+  }
+  // A repo whose lanes have all merged has nothing left to test together: its check goes (unless one is running).
+  for (const [repo, i] of Object.entries(t.integration)) {
+    if (i.status !== 'running' && t.prs.length && !unitsIn(t, repo).length) delete t.integration[repo]
   }
   if (t.phase === 'building' && t.prs.length && t.prs.every((p) => atLeast(p, 'review-clean'))) t.phase = 'integrating'
   else if (t.phase === 'integrating' && t.prs.some((p) => !atLeast(p, 'review-clean'))) t.phase = 'building'
@@ -1976,10 +1984,14 @@ function integrated(t: Ticket): boolean | null {
 
 /** Green when every pushed PR's CI is; red when any is; unknown until the forge says. */
 function ci(t: Ticket): boolean | null {
-  const pushed = t.prs.filter((p) => atLeast(p, 'pushed'))
-  const states = pushed.map((p) => t.ci?.[p.index])
+  // The open PRs: a merged one has landed, whatever its last build said. Unknown while the forge cannot say.
+  const open = t.prs.filter((p) => p.status !== 'merged')
+  if (!t.prs.length || !t.prs.some((p) => atLeast(p, 'pushed'))) return null
+  if (!open.length) return true
+  if (open.some((p) => p.status !== 'pushed')) return open.some((p) => t.ci?.[p.index] === 'red') ? false : null
+  const states = open.map((p) => t.ci?.[p.index])
   if (states.some((s) => s === 'red')) return false
-  return pushed.length > 0 && pushed.length === t.prs.length && states.every((s) => s === 'green') ? true : null
+  return states.every((s) => s === 'green') ? true : null
 }
 
 /** 0..1: how far along the stack is, each PR counted by its status. */

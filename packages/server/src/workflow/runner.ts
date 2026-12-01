@@ -994,9 +994,15 @@ export class WorkflowRunner implements WorkflowTools {
         if (repo && await this.d.git.landed(repo.root, p.branch, into)) await this.run(t.id, { type: 'merged', pr: p.index })
         continue
       }
-      if (st.ci && this.d.store.get(t.id)?.ci?.[p.index] !== st.ci) {
+      // What the forge says now, unknown included: an old red must not stand once it cannot be read.
+      if ((this.d.store.get(t.id)?.ci?.[p.index] ?? null) !== st.ci) {
         const ci = st.ci
-        await this.d.store.update(t.id, (x) => { x.ci = { ...(x.ci ?? {}), [p.index]: ci } })
+        await this.d.store.update(t.id, (x) => {
+          const next = { ...(x.ci ?? {}) }
+          if (ci) next[p.index] = ci
+          else delete next[p.index]
+          x.ci = next
+        })
         this.d.onChange?.()
       }
       if (st.state === 'merged') {

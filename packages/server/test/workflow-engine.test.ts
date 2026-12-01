@@ -1307,6 +1307,47 @@ describe('stack engine: a single PR of agent commits', () => {
 
 })
 
+describe('stack engine: after lanes merge (CHV-2864 teltonika)', () => {
+  function pushedAll() {
+    const r = rig({ restack: 'auto' })
+    r.approve()
+    r.clean(1, 'a1'); r.clean(2, 'b1'); r.clean(3, 'c1')
+    r.integrate('api'); r.integrate('web')
+    return r
+  }
+
+  it('drops a restack asked for just before a lane merged, and never restacks a merged lane', () => {
+    const r = pushedAll()
+    r.t.prs[2]!.restack = { from: 'c0', approved: true, deferred: false }
+    r.send({ type: 'merged', pr: 3 })
+    expect(r.pr(3)).toMatchObject({ status: 'merged', restack: null, flags: expect.objectContaining({ needsRestack: false }) })
+    // One left over from before (as CHV-2864-2 had) goes at the next step.
+    r.t.prs[2]!.restack = { from: 'c0', approved: true, deferred: false }
+    expect(jobs(r.send({ type: 'tick' }).commands)).toEqual([])
+    expect(r.pr(3).flags.needsRestack).toBe(false)
+  })
+
+  it('runs no check, and waits on none, for a repo whose lanes have all merged', () => {
+    const r = pushedAll()
+    r.send({ type: 'merged', pr: 3 })
+    expect(r.t.integration['web']).toBeUndefined()
+    expect(r.t.integration['api']).toMatchObject({ status: 'passing' })
+    expect(checklist(r.t)['tested together']).toBe(true)
+  })
+
+  it('calls CI green from the open PRs only: unknown while the forge cannot say, red only for an open PR', () => {
+    const r = pushedAll()
+    expect(checklist(r.t)['CI green']).toBeNull()
+    r.t.ci = { 1: 'green', 2: 'green', 3: 'red' }
+    expect(checklist(r.t)['CI green']).toBe(false)
+    // PR 3 merged with its old red build: it no longer counts.
+    r.send({ type: 'merged', pr: 3 })
+    expect(checklist(r.t)['CI green']).toBe(true)
+    r.t.ci = { 1: 'green' }
+    expect(checklist(r.t)['CI green']).toBeNull()
+  })
+})
+
 describe('stack engine: memory and process pressure', () => {
   it('starts no more than tring\'s limit across tickets allows, and says what waits', () => {
     const r = rig({ maxAgents: 8, plan: { ...ordersPlan(), advice: advice('independent'), interfaces: [],
