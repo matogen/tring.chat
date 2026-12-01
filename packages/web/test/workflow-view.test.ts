@@ -14,7 +14,7 @@ describe('Settings → Workflow', () => {
   it('shows its options once it is on, the later ones greyed', () => {
     const controls = workflowControls(on)
     expect(controls.map((c) => c.key)).toEqual([
-      'multiPr', 'defaultStrategy', 'combinedPr', 'requireFreshReview', 'autoRestack', 'maxAgents', 'integrationCheck', 'autoMerge',
+      'multiPr', 'defaultStrategy', 'combinedPr', 'requireFreshReview', 'autoRestack', 'maxAgents', 'integrationCheck', 'maxActiveAgents', 'maxChecks', 'closeIdleAgents', 'reapOrphans', 'autoMerge',
       'models', 'models', 'models', 'models', 'maxPrLines', 'testFirst',
     ])
     const later = controls.filter((c) => c.later).map((c) => c.key)
@@ -225,6 +225,9 @@ describe('the stack rail and tab badge', () => {
     expect(chips.map((c) => c.slot)).toEqual([2, 7, 8, null])
     const row = workRows(view([pr({ index: 1 })], {}, { integration: { status: 'running', sha: 'm1', slot: 9 } }))[0]!
     expect(row.integration).toMatchObject({ state: 'running', slot: 9 })
+    // Waiting for room under tring's limits: said so.
+    const queued = workRows(view([pr({ index: 1 })], {}, { integration: { status: 'waiting', sha: null, slot: null, queued: true } }))[0]!
+    expect(queued.integration).toMatchObject({ state: 'waiting', label: 'queued to test together' })
   })
 
   it('names a ticket\'s tiles for the picker by PR number and title, the planner and others keeping their own', () => {

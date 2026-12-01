@@ -58,7 +58,20 @@ export interface WorkflowSettings {
    * only ever into the ticket's own branches, never develop, main or release.
    */
   autoMerge: boolean
+  /** Agents at work at once across every ticket (coders, reviewers, integrators); the rest wait, "queued". */
+  maxActiveAgents: number
+  /** Integration checks (full test runs) at once across every ticket; one while memory is low. */
+  maxChecks: number
+  /** A PR's agent that has been idle a while once its PR is reviewed is closed, and resumed (--resume) when it has work. */
+  closeIdleAgents: boolean
+  /** Child processes left behind by a ticket tile whose shell or agent has exited are killed (the process tree). */
+  reapOrphans: boolean
 }
+
+export const MIN_ACTIVE = 1
+export const MAX_ACTIVE = 32
+export const MIN_CHECKS = 1
+export const MAX_CHECKS = 8
 
 export const MIN_AGENTS = 4
 export const MAX_AGENTS = 16
@@ -78,6 +91,10 @@ export const DEFAULT_WORKFLOW: Readonly<WorkflowSettings> = Object.freeze({
   combinedPr: false,
   models: DEFAULT_MODELS(),
   autoMerge: true,
+  maxActiveAgents: 8,
+  maxChecks: 2,
+  closeIdleAgents: true,
+  reapOrphans: true,
 })
 
 /** Whole agents, within the slider's range. */
@@ -92,7 +109,7 @@ export function clampAgents(n: number): number {
  */
 export function mergeWorkflow(base: WorkflowSettings, patch: unknown): WorkflowSettings {
   const p = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch as Record<string, unknown> : {}
-  const bool = (k: 'multiPr' | 'requireFreshReview' | 'testFirst' | 'integrationCheck' | 'combinedPr' | 'autoMerge'): boolean =>
+  const bool = (k: 'multiPr' | 'requireFreshReview' | 'testFirst' | 'integrationCheck' | 'combinedPr' | 'autoMerge' | 'closeIdleAgents' | 'reapOrphans'): boolean =>
     typeof p[k] === 'boolean' ? p[k] as boolean : base[k]
   const lines = p['maxPrLines']
   return {
@@ -113,7 +130,16 @@ export function mergeWorkflow(base: WorkflowSettings, patch: unknown): WorkflowS
     combinedPr: bool('combinedPr'),
     models: mergeModels(base.models ?? DEFAULT_MODELS(), p['models']),
     autoMerge: typeof p['autoMerge'] === 'boolean' ? p['autoMerge'] : base.autoMerge ?? true,
+    maxActiveAgents: whole(p['maxActiveAgents'], MIN_ACTIVE, MAX_ACTIVE, base.maxActiveAgents ?? DEFAULT_WORKFLOW.maxActiveAgents),
+    maxChecks: whole(p['maxChecks'], MIN_CHECKS, MAX_CHECKS, base.maxChecks ?? DEFAULT_WORKFLOW.maxChecks),
+    closeIdleAgents: typeof p['closeIdleAgents'] === 'boolean' ? p['closeIdleAgents'] : base.closeIdleAgents ?? true,
+    reapOrphans: typeof p['reapOrphans'] === 'boolean' ? p['reapOrphans'] : base.reapOrphans ?? true,
   }
+}
+
+/** A whole number in [min, max], or `was` when it is not a number. */
+function whole(v: unknown, min: number, max: number, was: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, Math.round(v))) : was
 }
 
 /** Role by role, field by field: a model that is not a model name, or an unknown effort, counts as unset. */
@@ -225,7 +251,7 @@ export interface TicketView {
     id: string
     baseBranch: string
     /** Its integration check, once one has run; `slot`: its integration check's tile, while it is open. */
-    integration: { status: Integration['status']; sha: string | null; slot?: number | null } | null
+    integration: { status: Integration['status']; sha: string | null; slot?: number | null; queued?: boolean } | null
     /** Its single PR, or independent PRs' final PR. */
     combined: { branch: string; status: CombinedPr['status']; prUrl: string | null; commits: Array<{ unit: number; verified: boolean }> } | null
     prs: Array<{
@@ -504,6 +530,8 @@ export interface Ticket {
   stall?: { since: number; reasons?: string[] } | null
   /** What agents (or tring) found out about a repo's environment, for every agent after them (each PR's handoff). */
   quirks?: Array<{ repo: string; text: string; by: string; at: number }>
+  /** What would start now but waits for room (the ticket's agents, or tring's limits across tickets): shown "queued". */
+  queued?: { prs: number[]; repos: string[] } | null
 }
 
 export const BRANCH_KINDS = ['feature', 'bugfix', 'hotfix'] as const

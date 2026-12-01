@@ -17,7 +17,7 @@ describe('workflow settings', () => {
   it('starts with the multi-PR workflow off, and its sub-options at their defaults', async () => {
     const { s } = await store()
     expect(s.get()).toEqual({
-      autoMerge: true,
+      autoMerge: true, maxActiveAgents: 8, maxChecks: 2, closeIdleAgents: true, reapOrphans: true,
       multiPr: false,
       requireFreshReview: true,
       autoRestack: 'auto',
@@ -57,6 +57,13 @@ describe('workflow settings', () => {
     expect((await s.update({ maxAgents: 2 })).maxAgents).toBe(4)
     expect((await s.update({ maxAgents: 40 })).maxAgents).toBe(16)
     expect((await s.update({ maxAgents: 7.6 })).maxAgents).toBe(8)
+  })
+
+  it('keeps the limits across tickets within range, in whole numbers', async () => {
+    const { s } = await store()
+    expect(await s.update({ maxActiveAgents: 0, maxChecks: 99 })).toMatchObject({ maxActiveAgents: 1, maxChecks: 8 })
+    expect(await s.update({ maxActiveAgents: 5.4, maxChecks: 'two' })).toMatchObject({ maxActiveAgents: 5, maxChecks: 8 })
+    expect(await s.update({ closeIdleAgents: false, reapOrphans: 'no' })).toMatchObject({ closeIdleAgents: false, reapOrphans: true })
   })
 
   it('ignores values of the wrong kind and keys it does not know', async () => {

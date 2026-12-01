@@ -127,7 +127,13 @@ export type IntegrationResult =
 
 export interface EngineEnv {
   now: number
-  settings: Pick<WorkflowSettings, 'requireFreshReview' | 'autoRestack' | 'integrationCheck' | 'defaultStrategy' | 'combinedPr'> & { autoMerge?: boolean }
+  settings: Pick<WorkflowSettings, 'requireFreshReview' | 'autoRestack' | 'integrationCheck' | 'defaultStrategy' | 'combinedPr'> & { autoMerge?: boolean; closeIdleAgents?: boolean }
+  /**
+   * The room tring's limits across tickets leave this one: the limits less what
+   * the other tickets have at work (agents, integration checks). This ticket's
+   * own work is taken off in schedule. Absent: no limit beyond the ticket's own.
+   */
+  global?: { agents: number; checks: number }
   /** Claude usage is past 90 %: no new agent starts. */
   quotaHigh: boolean
   repoIdForPath: (path: string) => string
@@ -751,6 +757,7 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
         // Waiting on a peer is not stuck: an unanswered request is dealt with below.
         if (busy && !pr.flags.blocked && waitingOn(t, pr.index) === null && env.now - pr.lastActivity > STUCK_MS) selfHelp(t, pr, env, out)
       }
+      if (env.settings.closeIdleAgents) closeIdle(t, env, out)
       // A request its owner has left unanswered as long: the owner is as good
       // as away, so tring lets the asker edit the files; with none named, it is stuck.
       for (const req of t.requests ?? []) {
@@ -1346,6 +1353,27 @@ function autoMerge(t: Ticket, env: EngineEnv, out: Command[]): void {
   }
 }
 
+/** How long a reviewed PR's agent may sit idle before tring closes it (it comes back with --resume). */
+export const IDLE_CLOSE_MS = 5 * 60_000
+
+/**
+ * Frees what a done PR's agent holds (Claude Code and the processes under it):
+ * a reviewed PR whose agent has had nothing to do for IDLE_CLOSE_MS. Its
+ * conversation is kept; work or a message for it reopens it with --resume.
+ */
+function closeIdle(t: Ticket, env: EngineEnv, out: Command[]): void {
+  for (const p of t.prs) {
+    if (!p.coder || p.work !== 'idle' || p.reviewing || p.restack || p.changes?.length || p.flags.blocked) continue
+    if (p.status !== 'review-clean' && p.status !== 'pushed') continue
+    if (fixRequestsFor(t, p.index).length || waitingOn(t, p.index) !== null) continue
+    // An owner with a request to answer stays up to answer it.
+    if (t.requests?.some((r) => r.to === p.index && r.status === 'open')) continue
+    if (env.now - p.lastActivity < IDLE_CLOSE_MS) continue
+    out.push({ do: 'closeCoder', pr: p.index })
+    log(t, env, p.index, 'tring', `closed its idle agent to free memory; it is resumed when it has work`)
+  }
+}
+
 /** How long a ticket may sit with nothing at work, queued or waiting on the user before the watchdog acts. */
 export const STALL_MS = 3 * 60_000
 
@@ -1357,7 +1385,8 @@ export const STALL_MS = 3 * 60_000
  */
 function watch(t: Ticket, env: EngineEnv, out: Command[], ticking: boolean): void {
   if (t.phase !== 'building' && t.phase !== 'integrating') { if (t.stall) t.stall = null; return }
-  const moving = working(t) > 0 || Object.keys(t.settling ?? {}).length > 0 || out.some((c) => c.do !== 'note')
+  const moving = working(t) > 0 || Object.keys(t.settling ?? {}).length > 0 || out.some((c) => c.do !== 'note') ||
+    !!(t.queued?.prs.length || t.queued?.repos.length)
   const userHasIt = cardsFor(t).some((c) => c.kind !== 'feature' && c.kind !== 'stalled')
   if (moving || userHasIt) { if (t.stall) t.stall = null; return }
   t.stall ??= { since: env.now }
@@ -1384,7 +1413,7 @@ function unstick(t: Ticket, env: EngineEnv, out: Command[]): string[] {
     if (p.paused || p.flags.blocked || p.status === 'merged' || p.work !== 'idle' || p.reviewing) continue
     const key = keyOf(t, p.index)
     // Coding with no agent at work on it: start its agent on it again.
-    if (p.status === 'coding' && waitingOn(t, p.index) === null && !p.restack) {
+    if (p.status === 'coding' && waitingOn(t, p.index) === null && !p.restack && (env.global?.agents ?? 1) > 0) {
       p.work = 'coding'
       p.lastActivity = env.now
       out.push({ do: 'work', pr: p.index, job: { kind: 'code' }, newTile: !p.coder })
@@ -1453,11 +1482,16 @@ export function working(t: Ticket): number {
 function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
   if (t.phase !== 'building' && t.phase !== 'integrating') return
   let room = t.maxAgents - working(t)
+  // env.global is the room the other tickets leave; this one's own work is taken off as it is now.
+  let agents = (env.global?.agents ?? Infinity) - working(t)
+  let checks = (env.global?.checks ?? Infinity) - Object.values(t.integration).filter((i) => i.status === 'running').length
   const order = [...t.prs].sort((a, b) => depth(t, a) - depth(t, b) || a.index - b.index)
   const ready = (p: StackPr): boolean => !p.paused && !p.flags.blocked && p.status !== 'merged'
-  const take = (newTile: boolean): boolean => {
-    if (room <= 0 || (newTile && env.quotaHigh)) return false
+  const waits = { prs: new Set<number>(), repos: new Set<string>() }
+  const take = (newTile: boolean, p?: StackPr): boolean => {
+    if (room <= 0 || agents <= 0 || (newTile && env.quotaHigh)) { if (p) waits.prs.add(p.index); return false }
     room--
+    agents--
     return true
   }
   const work = (p: StackPr, w: StackPr['work'], job: Job): void => {
@@ -1479,7 +1513,7 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
       p.status = 'review-clean'
       continue
     }
-    if (!take(true)) continue
+    if (!take(true, p)) continue
     p.reviewing = true
     p.status = 'in-review'
     p.lastActivity = env.now
@@ -1497,7 +1531,7 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
     // Not onto a PR whose agent is still moving its head (coding, fixing, a
     // change): one restack once it is done, not one per commit.
     if (parent && (parent.restack || parent.work !== 'idle')) continue
-    if (!take(!p.coder)) continue
+    if (!take(!p.coder, p)) continue
     const repo = repoOf(t, p)!
     const onto = parent ? parent.branch : `origin/${repo.baseBranch}`
     const retarget = parent ? null : (p.prUrl ? repo.baseBranch : null)
@@ -1507,7 +1541,7 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
   // Changes the user asked for once the work was built: coded, then tested and reviewed again.
   for (const p of order) {
     if (!ready(p) || p.work !== 'idle' || p.reviewing || p.restack || !p.changes?.length) continue
-    if (!take(!p.coder)) continue
+    if (!take(!p.coder, p)) continue
     const text = p.changes.join('\n\n')
     p.changes = []
     p.status = 'coding'
@@ -1522,7 +1556,7 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
     if (!ready(p) || p.work !== 'idle' || p.reviewing) continue
     const fixes = fixRequestsFor(t, p.index).filter((f) => f.resolution === 'fix-requested')
     if (!fixes.length) continue
-    if (!take(!p.coder)) continue
+    if (!take(!p.coder, p)) continue
     work(p, 'fixing', { kind: 'fix', findings: fixes })
   }
 
@@ -1546,7 +1580,8 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
         if (!s || !sameTips(s.tips, tips)) { t.settling = { ...t.settling, [repo.id]: { tips, since: env.now } }; continue }
         if (env.now - s.since < settle) continue
       }
-      if (!take(true)) continue
+      if (checks <= 0 || !take(true)) { waits.repos.add(repo.id); continue }
+      checks--
       if (t.settling?.[repo.id]) { const { [repo.id]: _, ...rest } = t.settling; t.settling = rest }
       t.integration[repo.id] = {
         status: 'running', base: null, tips, sha: null, conflict: null, evidence: null, worktree: i?.worktree ?? null,
@@ -1587,7 +1622,7 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
   for (const p of order) {
     if (!ready(p) || p.status !== 'planned' || p.work !== 'idle') continue
     if (!waitsOn(t, p.index).every((i) => interfaceAvailable(prOf(t, i)!))) continue
-    if (!take(true)) continue
+    if (!take(true, p)) continue
     const parent = parentOf(t, p)
     p.status = 'coding'
     if (!p.worktree) {
@@ -1598,6 +1633,7 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
     }
     work(p, 'coding', { kind: 'code' })
   }
+  t.queued = waits.prs.size || waits.repos.size ? { prs: [...waits.prs].sort((a, b) => a - b), repos: [...waits.repos] } : null
 }
 
 /* ---------- cards ---------- */

@@ -38,6 +38,8 @@ import { WorkflowSettingsStore } from './workflow/settings.ts'
 import { TicketStore } from './workflow/tickets.ts'
 import { StackGit } from './workflow/git.ts'
 import { Forge, bitbucketCreds, bitbucketCredsOrGit } from './workflow/forge.ts'
+import { Reaper } from './workflow/reaper.ts'
+import { readMemory } from './workflow/memory.ts'
 import { WorkflowRunner } from './workflow/runner.ts'
 import type { Limit } from './usage.ts'
 
@@ -286,6 +288,8 @@ async function main(): Promise<void> {
     node: process.execPath,
     onChange: () => onTickets(),
     forge,
+    reaper: new Reaper(),
+    memory: () => readMemory(),
   })
   await runner.load()
   runner.start()

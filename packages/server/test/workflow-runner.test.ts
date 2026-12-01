@@ -506,6 +506,21 @@ describe('WorkflowRunner: the orchestrator\'s ticket tools', () => {
     expect(r.tile('CHV-9-1')!.typed.join('\n')).toContain(`Read your handoff first (${handoff})`)
   })
 
+  it('brings a closed, idle agent back in its own conversation for a message that wants it', async () => {
+    const r = await approved()
+    await r.flush()
+    const first = r.tile('CHV-9-1')!
+    const conversation = first.claude!.id
+    await r.store.update(r.ticket().id, (t) => { Object.assign(t.prs[0]!, { status: 'review-clean', work: 'idle', headSha: 'a1' }) })
+    await r.runner.run(r.ticket().id, { type: 'tileClosed', role: 'coder', pr: 1 })
+    await (r.runner as unknown as { close: (id: string, role: string, pr: number) => Promise<void> }).close(r.ticket().id, 'coder', 1)
+    expect(r.tile('CHV-9-1')).toBeUndefined()
+    await r.runner.ticketAction({ ticket: 'CHV-9', action: 'tell', pr: 1, text: 'keep the index name short' })
+    await new Promise((res) => setTimeout(res, 50))
+    const back = r.tile('CHV-9-1')!
+    expect(back.command).toContain(`--resume ${conversation}`)
+  })
+
   it('answers a ticket it does not know with the ones it does', () => {
     return rig().then((r) => expect(() => r.runner.ticketStatus('CHV-1')).toThrow(ToolError))
   })
@@ -769,6 +784,17 @@ describe('WorkflowRunner: the integration check', () => {
     expect(items.find((i) => i.id === 'integration:api')).toMatchObject({ safe: true, label: expect.stringContaining(path.resolve('/wt/integration')) })
     await r.runner.cleanup(r.ticket().id, ['integration:api'])
     expect(removed).toEqual([path.resolve('/wt/integration')])
+  })
+
+  it('tells an integrator to test with little parallelism while memory is low', async () => {
+    const r = await clean()
+    await r.flush()
+    expect(r.tile('CHV-9 api integration')!.typed[0]).not.toMatch(/Memory is low/)
+    ;(r.runner as unknown as { mem: unknown }).mem = { free: 6 * 2 ** 30, total: 93 * 2 ** 30 }
+    expect(await r.runner.ticketAction({ ticket: 'CHV-9', action: 'retry', repo: 'api' })).toMatch(/Running the api integration check again/)
+    await new Promise((res) => setTimeout(res, 50))
+    await r.flush()
+    expect(r.tile('CHV-9 api integration')!.typed[0]).toMatch(/Memory is low on this machine \(6\.0 GB free\)[\s\S]*--test-concurrency=2/)
   })
 
   it('opens no integrator for a merge whose tree passed before', async () => {

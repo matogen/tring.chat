@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest'
 import type { Plan, PlannedPr, Ticket } from '@tring/shared/workflow'
 import { advice } from './workflow-advice.ts'
 import {
-  cardsFor, checklist, prOf, step, STALL_MS, STUCK_MS, STUCK_REASON, type Command, type EngineEnv, type EngineEvent, type StepResult,
+  cardsFor, checklist, IDLE_CLOSE_MS, prOf, step, STALL_MS, STUCK_MS, STUCK_REASON, type Command, type EngineEnv, type EngineEvent, type StepResult,
 } from '../src/workflow/engine.ts'
 
 const repos = [
@@ -1282,6 +1282,69 @@ describe('stack engine: a single PR of agent commits', () => {
     expect(r.t.phase).toBe('done')
   })
 
+})
+
+describe('stack engine: memory and process pressure', () => {
+  it('starts no more than tring\'s limit across tickets allows, and says what waits', () => {
+    const r = rig({ maxAgents: 8, plan: { ...ordersPlan(), advice: advice('independent'), interfaces: [],
+      prs: [1, 2, 3, 4].map((i) => planned({ index: i, title: `Unit ${i}`, owns: [`u${i}/**`] })) } })
+    r.send({ type: 'start' })
+    r.send({ type: 'planSubmitted', plan: { ...ordersPlan(), advice: advice('independent'), interfaces: [],
+      prs: [1, 2, 3, 4].map((i) => planned({ index: i, title: `Unit ${i}`, owns: [`u${i}/**`] })) } })
+    const env = (agents: number, checks = 2): EngineEnv => ({ now: 5_000, quotaHigh: false, repoIdForPath: (p) => p, global: { agents, checks }, settings: {
+      requireFreshReview: true, autoRestack: 'auto', integrationCheck: true, defaultStrategy: 'auto', combinedPr: false } })
+    const card = r.card('plan')!
+    const res = step(r.t, { type: 'action', cardId: card.id, action: 'approve', value: 'independent' }, env(2))
+    expect(jobs(res.commands)).toEqual([{ pr: 1, job: 'code' }, { pr: 2, job: 'code' }])
+    expect(res.ticket.queued).toEqual({ prs: [3, 4], repos: [] })
+    // Room frees elsewhere (the other tickets now leave room for four): the next step starts what waited.
+    const next = step(res.ticket, { type: 'tick' }, env(4))
+    expect(jobs(next.commands)).toEqual([{ pr: 3, job: 'code' }, { pr: 4, job: 'code' }])
+    expect(next.ticket.queued).toBeNull()
+  })
+
+  it('runs no more integration checks at once than allowed, the rest queued', () => {
+    const r = rig()
+    r.approve()
+    r.clean(1, 'a1'); r.clean(2, 'b1')
+    r.send({ type: 'report', pr: 3, kind: 'interface_ready' })
+    r.pass(3, 'c1')
+    const t = r.t
+    t.integration = {}
+    const res = step(t, { type: 'tick' }, { now: 9_000, quotaHigh: false, repoIdForPath: (p) => p, global: { agents: 9, checks: 1 },
+      settings: { requireFreshReview: true, autoRestack: 'auto', integrationCheck: true, defaultStrategy: 'auto', combinedPr: false } })
+    expect(res.commands.filter((c) => c.do === 'integrate')).toHaveLength(1)
+  })
+
+  it('does not call a ticket that waits for room stalled', () => {
+    const r = rig()
+    r.send({ type: 'start' })
+    r.send({ type: 'planSubmitted', plan: ordersPlan() })
+    const env = (now: number): EngineEnv => ({ now, quotaHigh: false, repoIdForPath: (p) => p, global: { agents: 0, checks: 0 }, settings: {
+      requireFreshReview: true, autoRestack: 'auto', integrationCheck: true, defaultStrategy: 'auto', combinedPr: false } })
+    // Approved while tring's limit is reached elsewhere: nothing starts, and that is said, not a stall.
+    let t = step(r.t, { type: 'action', cardId: r.card('plan')!.id, action: 'approve' }, env(10_000)).ticket
+    expect(t.queued).toEqual({ prs: [1], repos: [] })
+    t = step(t, { type: 'tick' }, env(10_000)).ticket
+    t = step(t, { type: 'tick' }, env(10_000 + STALL_MS + 1)).ticket
+    expect(t.stall ?? null).toBeNull()
+    expect(cardsFor(t).some((c) => c.kind === 'stalled')).toBe(false)
+  })
+
+  it('closes a reviewed PR\'s idle agent after a while, and only then', () => {
+    const r = rig()
+    r.approve()
+    r.clean(1, 'a1')
+    r.t.prs[0]!.coder = { projectId: 'p1', slot: 2, claudeId: 'c' }
+    const tick = (closeIdleAgents: boolean) => step(r.t, { type: 'tick' }, { now: r.t.prs[0]!.lastActivity + IDLE_CLOSE_MS + 1, quotaHigh: false,
+      repoIdForPath: (p) => p, settings: { requireFreshReview: true, autoRestack: 'auto', integrationCheck: true, defaultStrategy: 'auto', combinedPr: false, closeIdleAgents } })
+    expect(tick(false).commands).not.toContainEqual({ do: 'closeCoder', pr: 1 })
+    const res = tick(true)
+    expect(res.commands).toContainEqual({ do: 'closeCoder', pr: 1 })
+    expect(res.ticket.log.at(-1)!.text).toBe('closed its idle agent to free memory; it is resumed when it has work')
+    // Not one that is still coding.
+    expect(res.commands).not.toContainEqual({ do: 'closeCoder', pr: 2 })
+  })
 })
 
 describe('stack engine: tring merges stacked PRs into their lane', () => {

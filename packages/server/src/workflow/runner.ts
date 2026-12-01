@@ -11,8 +11,10 @@ import { TAB_NAME_MAX, ToolError, type ToolDef, type WorkflowTools } from '../or
 import { cleanPrompt, typePrompt } from '../type-prompt.ts'
 import { coderBrief, integratorBrief, jobText, noteText, plannerBrief, reminderText, repoTests, reviewerBrief, setHandoffPaths } from './briefs.ts'
 import { detectQuirks, renderHandoff } from './handoff.ts'
+import { lowMemory, testConcurrencyHint, type Memory } from './memory.ts'
+import type { Reaper } from './reaper.ts'
 import { existsSync, readFileSync } from 'node:fs'
-import { built, cancelWarning, cardsFor, checklist, leased, NOT_RUNNING, openQuestion, prOf, pushBase, step, waitingOn, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
+import { built, working, cancelWarning, cardsFor, checklist, leased, NOT_RUNNING, openQuestion, prOf, pushBase, step, waitingOn, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
 import { HeadWatcher, type StackGit } from './git.ts'
 import { matches } from './plan.ts'
 import { mergeRefusal, pushRefusal } from './guard.ts'
@@ -44,6 +46,8 @@ export interface RunnerSession {
   agentUp(): boolean
   /** The tile is at its shell's prompt (Session.atShellPrompt): a command typed now runs. */
   atShellPrompt(): boolean
+  /** Its shell's process id, for reaping what it leaves behind (reaper.ts). */
+  pid?: number | null
 }
 
 export interface RunnerDeps {
@@ -80,6 +84,10 @@ export interface RunnerDeps {
   forge?: Pick<Forge, 'pr' | 'open' | 'retarget'> & Partial<Pick<Forge, 'merge' | 'mainBranch'>>
   /** How long a repo's lanes must hold still before its integration check runs; INTEGRATION_SETTLE_MS by default. */
   integrationSettleMs?: number
+  /** Kills what ticket tiles leave behind (Settings reapOrphans); none in tests. */
+  reaper?: Reaper | null
+  /** Reads the machine's free memory, for the limits and the integrators' hint; none in tests. */
+  memory?: (() => Promise<Memory>) | null
 }
 
 /** One thing Clean up… can remove, ticked when it is safe. */
@@ -129,6 +137,10 @@ const ASK_INSTEAD: Record<Role, string> = {
   integrator: `${NOBODY} Decide from the evidence, and report with \`report_integration\`.`,
 }
 const READY_SETTLE_MS = 1500
+/** Notes a closed agent is brought back for: they ask it to answer or to act. */
+const WAKE = new Set(['tell', 'changeRequest', 'peerAnswer', 'leased', 'interfaceChanged', 'amendRejected'])
+/** How often tring looks for what ticket tiles left behind, and reads free memory. */
+const REAP_MS = 60_000
 /** Activity is recorded at most this often per PR: hooks fire on every tool call. */
 const ACTIVITY_EVERY_MS = 60_000
 const BASE_FETCH_MS = 10 * 60_000
@@ -185,6 +197,10 @@ export class WorkflowRunner implements WorkflowTools {
   private lastTick = 0
   private lastFetch = 0
   private lastForge = 0
+  /** Free memory as last read (memory.ts), and when; the reaper's last look. */
+  private mem: Memory | null = null
+  private lastMem = 0
+  private lastReap = 0
   /** Each repo's base head as last told to the engine, by `ticket:repo`: a fetch that finds it unchanged says nothing. */
   private readonly baseHeads = new Map<string, string>()
   private readonly forge: Pick<Forge, 'pr' | 'open' | 'retarget'> & Partial<Pick<Forge, 'merge' | 'mainBranch'>>
@@ -239,31 +255,51 @@ export class WorkflowRunner implements WorkflowTools {
     return next
   }
 
-  private env(): EngineEnv {
+  private env(ticketId?: string): EngineEnv {
     const s = this.d.settings.get()
     return {
       now: this.now,
       settings: {
         requireFreshReview: s.requireFreshReview, autoRestack: s.autoRestack, integrationCheck: s.integrationCheck,
-        defaultStrategy: s.defaultStrategy, combinedPr: s.combinedPr, autoMerge: s.autoMerge ?? true,
+        defaultStrategy: s.defaultStrategy, combinedPr: s.combinedPr, autoMerge: s.autoMerge ?? true, closeIdleAgents: s.closeIdleAgents ?? true,
       },
       quotaHigh: this.d.quotaHigh(),
       repoIdForPath: (p) => path.basename(p),
       integrationSettleMs: this.d.integrationSettleMs ?? INTEGRATION_SETTLE_MS,
+      global: this.globalRoom(s, ticketId),
       // Branches are the engine's own names: <kind>/<KEY>-<n>-<slug>, never a repo's base.
     }
+  }
+
+  /**
+   * What may still start across every ticket: Settings' limits less what is at
+   * work now. While memory is low, one integration check at a time.
+   */
+  private globalRoom(s: WorkflowSettings, except?: string): { agents: number; checks: number } {
+    // The ticket being stepped counts its own work itself (engine schedule), as it is after the event.
+    const active = this.d.store.list().filter((t) => AT_WORK.has(t.phase) && t.id !== except)
+    const agents = active.reduce((n, t) => n + working(t), 0)
+    const checks = active.reduce((n, t) => n + Object.values(t.integration).filter((i) => i.status === 'running').length, 0)
+    const maxChecks = lowMemory(this.mem) ? 1 : s.maxChecks ?? 2
+    return { agents: (s.maxActiveAgents ?? 8) - agents, checks: maxChecks - checks }
   }
 
   /** Not chained: for the runner's own follow-ups inside a step it is already running. */
   private async apply(ticketId: string, e: EngineEvent): Promise<string | null> {
     const t = this.d.store.get(ticketId)
     if (!t) return `no ticket ${ticketId}`
-    const r = step(t, e, this.env())
+    const r = step(t, e, this.env(ticketId))
     if (r.notice) return r.notice
     await this.d.store.update(ticketId, (x) => Object.assign(x, r.ticket))
     await this.exec(ticketId, r.commands)
     this.rewatch()
     this.d.onChange?.()
+    // Room freed here: a ticket waiting on tring's limits is looked at again now, not at the next tick.
+    if (working(r.ticket) < working(t)) {
+      for (const other of this.d.store.list()) {
+        if (other.id !== ticketId && (other.queued?.prs.length || other.queued?.repos.length)) void this.run(other.id, { type: 'tick' })
+      }
+    }
     return null
   }
 
@@ -318,10 +354,18 @@ export class WorkflowRunner implements WorkflowTools {
         this.queue(t.id, 'coder', c.pr, jobText(t, pr, job))
         return
       }
-      case 'note':
-        // A closed tile gets it when it next opens, ahead of the work it opens for.
+      case 'note': {
         this.queue(t.id, 'coder', c.pr, noteText(t, c.note))
+        // A closed tile gets it when it next opens, ahead of the work it opens for; a message that wants
+        // an answer or an act brings a closed (idle, reviewed) agent back in its own conversation.
+        const pr = prOf(this.d.store.get(t.id)!, c.pr)
+        if (WAKE.has(c.note.kind) && pr?.worktree && !pr.paused && pr.status !== 'merged' && !this.recordFor(t.id, 'coder', c.pr)) {
+          const fresh = this.d.store.get(t.id)!
+          await this.spawn(fresh, 'coder', c.pr, pr.worktree, pr.coderConversation)
+          if (!pr.coderConversation) this.queue(t.id, 'coder', c.pr, coderBrief(fresh, prOf(fresh, c.pr)!))
+        }
         return
+      }
       case 'review': {
         const pr = prOf(t, c.pr)!
         await this.spawn(t, 'reviewer', c.pr, pr.worktree!, null, c.range)
@@ -424,7 +468,8 @@ export class WorkflowRunner implements WorkflowTools {
       await this.close(t.id, 'integrator', null, repoId)
       const fresh = this.d.store.get(t.id)!
       await this.spawn(fresh, 'integrator', null, made.worktree, null, undefined, repoId)
-      this.queue(t.id, 'integrator', null, integratorBrief(fresh, repoId, made.sha), repoId)
+      this.queue(t.id, 'integrator', null, integratorBrief(fresh, repoId, made.sha) +
+        (lowMemory(this.mem) && this.mem ? `\n\n${testConcurrencyHint(this.mem)}` : ''), repoId)
     } catch (err) {
       await report({ status: 'error', why: (err as Error).message })
     } finally {
@@ -572,6 +617,10 @@ export class WorkflowRunner implements WorkflowTools {
     if (role === 'coder' && pr !== null && s?.claude) {
       const id = s.claude.id
       await this.d.store.update(ticketId, (x) => { const p = prOf(x, pr); if (p) p.coderConversation = id })
+    }
+    if (s && this.d.reaper && this.d.settings.get().reapOrphans !== false) {
+      const all = this.tiles.map((x) => { const y = this.sessionOf(x); return { key: this.key(x.ticketId, x.role, x.pr, x.repo), pid: y?.pid ?? null, agentUp: !!y?.agentUp() } })
+      await this.d.reaper.scan(all).catch(() => [])
     }
     if (s) this.d.pm.kill(s.id)
     this.tiles = this.tiles.filter((x) => x !== r)
@@ -872,9 +921,33 @@ export class WorkflowRunner implements WorkflowTools {
     return t.repos.find((r) => r.id === repo)
   }
 
+  /**
+   * Kills what ticket tiles left behind (reaper.ts): only processes seen under
+   * one of the workflow's own tiles, once its shell is gone or its agent down.
+   */
+  private async reap(): Promise<void> {
+    const reaper = this.d.reaper
+    if (!reaper || this.d.settings.get().reapOrphans === false) return
+    const tiles = this.tiles.map((r) => {
+      const s = this.sessionOf(r)
+      return { key: this.key(r.ticketId, r.role, r.pr, r.repo), pid: s?.pid ?? null, agentUp: !!s?.agentUp() }
+    })
+    if (!reaper.busy(tiles)) return
+    const killed = await reaper.scan(tiles).catch((err: Error) => { console.warn('tring: looking for leftover processes:', err.message); return [] })
+    if (killed.length) console.warn(`tring: ended ${killed.length} process(es) left behind by ticket tiles: ${killed.join(', ')}`)
+  }
+
   /** The runner's clock: deliveries every pump, the engine's tick every 30 s, base fetches every 10 min. */
   async pump(): Promise<void> {
     await this.resuming
+    if (this.now - this.lastMem >= REAP_MS && this.d.memory) {
+      this.lastMem = this.now
+      this.mem = await this.d.memory().catch(() => this.mem)
+    }
+    if (this.now - this.lastReap >= REAP_MS) {
+      this.lastReap = this.now
+      await this.reap()
+    }
     for (const r of this.tiles) {
       const s = this.sessionOf(r)
       if (s?.tracker.status === 'busy' && s.agentUp()) this.alive(r)
@@ -1069,8 +1142,9 @@ export class WorkflowRunner implements WorkflowTools {
         id: repo.id,
         baseBranch: repo.baseBranch,
         integration: t.integration[repo.id]
-          ? { status: t.integration[repo.id]!.status, sha: t.integration[repo.id]!.sha, slot: this.recordFor(t.id, 'integrator', null, repo.id)?.slot ?? null }
-          : null,
+          ? { status: t.integration[repo.id]!.status, sha: t.integration[repo.id]!.sha, slot: this.recordFor(t.id, 'integrator', null, repo.id)?.slot ?? null,
+            ...(t.queued?.repos.includes(repo.id) ? { queued: true } : {}) }
+          : t.queued?.repos.includes(repo.id) ? { status: 'waiting', sha: null, slot: null, queued: true } : null,
         combined: t.combined[repo.id] ? {
           branch: t.combined[repo.id]!.branch, status: t.combined[repo.id]!.status, prUrl: t.combined[repo.id]!.prUrl,
           commits: t.combined[repo.id]!.commits.map((c) => ({ unit: c.unit, verified: c.verified })),
@@ -1082,7 +1156,7 @@ export class WorkflowRunner implements WorkflowTools {
             status: p?.status ?? 'planned',
             on: x.below !== null ? localKeyOf(t, x.below) : repo.baseBranch,
             branch: p?.branch ?? '', prUrl: p?.prUrl ?? null, work: p?.work ?? 'idle', reviewing: !!p?.reviewing,
-            queued: !!p && p.status === 'planned' && t.phase === 'building',
+            queued: !!p && ((p.status === 'planned' && t.phase === 'building') || !!t.queued?.prs.includes(p.index)),
             needsRestack: !!p?.flags.needsRestack, blocked: p?.flags.blocked ?? null, paused: !!p?.paused,
             // The tiles open now, so a tap on the PR opens one that is there.
             slot: this.recordFor(t.id, 'coder', x.index)?.slot ?? null,

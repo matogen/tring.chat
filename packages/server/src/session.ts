@@ -483,6 +483,11 @@ export class Session {
     this.onCwdChange?.()
   }
 
+  /** The shell's process id (the workflow's reaper finds what runs under it). */
+  get pid(): number | null {
+    try { return this.pty.pid } catch { return null }
+  }
+
   kill(): void {
     if (this.disposed) return
     try {

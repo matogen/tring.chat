@@ -1,6 +1,6 @@
 import type { InboxItem, ProjectInfo } from '@tring/shared/protocol'
 import {
-  AGENT_ROLES, EFFORTS, MAX_AGENTS, MIN_AGENTS, STRATEGY_NAMES, type AgentRole, type PrStatus, type RoleModel, type TicketView, type WorkflowSettings,
+  AGENT_ROLES, EFFORTS, MAX_AGENTS, MIN_AGENTS, MAX_ACTIVE, MIN_ACTIVE, MAX_CHECKS, MIN_CHECKS, STRATEGY_NAMES, type AgentRole, type PrStatus, type RoleModel, type TicketView, type WorkflowSettings,
 } from '@tring/shared/workflow'
 
 /** What Settings → Workflow shows: pure, so it is tested without a page (workflow-settings.ts draws it). */
@@ -64,6 +64,22 @@ export function workflowControls(s: WorkflowSettings): WorkflowControl[] {
     now({
       key: 'integrationCheck', kind: 'toggle', value: s.integrationCheck, label: 'Integration check',
       hint: 'Each repo\'s units merged onto its base and tested together before anything is pushed.',
+    }),
+    now({
+      key: 'maxActiveAgents', kind: 'slider', value: s.maxActiveAgents, min: MIN_ACTIVE, max: MAX_ACTIVE, label: 'Agents at once, all tickets',
+      hint: 'Coders, reviewers and integration checks at work at the same time across every ticket. The rest wait, shown as queued.',
+    }),
+    now({
+      key: 'maxChecks', kind: 'slider', value: s.maxChecks, min: MIN_CHECKS, max: MAX_CHECKS, label: 'Integration checks at once',
+      hint: 'Full test runs at the same time across every ticket. One at a time while memory is low.',
+    }),
+    now({
+      key: 'closeIdleAgents', kind: 'toggle', value: s.closeIdleAgents, label: 'Close idle agents',
+      hint: 'A PR\'s agent idle for 5 minutes once its PR is reviewed is closed to free memory, and resumed in its own conversation when it has work.',
+    }),
+    now({
+      key: 'reapOrphans', kind: 'toggle', value: s.reapOrphans, label: 'End leftover processes',
+      hint: 'Test runners and workers a ticket\'s tile left running after its agent or shell exited are ended. Only processes tring saw start under its own tiles.',
     }),
     now({
       key: 'autoMerge', kind: 'toggle', value: s.autoMerge, label: 'Merge stacked PRs into their lane',
@@ -260,7 +276,10 @@ export function workRows(t: TicketView): WorkRow[] {
     repo: r.id,
     base: r.baseBranch,
     shape: t.strategy === 'single' ? 'single' : t.strategy === 'independent' ? 'side' : 'stack',
-    integration: r.integration ? { state: r.integration.status, label: INTEGRATION_LABEL[r.integration.status], slot: r.integration.slot ?? null } : null,
+    integration: r.integration ? {
+      state: r.integration.status, slot: r.integration.slot ?? null,
+      label: r.integration.queued && r.integration.status !== 'running' ? 'queued to test together' : INTEGRATION_LABEL[r.integration.status],
+    } : null,
     combined: r.combined ? {
       branch: r.combined.branch, prUrl: r.combined.prUrl,
       label: t.strategy === 'single' ? COMBINED_LABEL[r.combined.status] === 'open' ? 'PR open' : COMBINED_LABEL[r.combined.status]
