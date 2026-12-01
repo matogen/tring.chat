@@ -502,6 +502,8 @@ export interface Ticket {
    * one card that says so.
    */
   stall?: { since: number; reasons?: string[] } | null
+  /** What agents (or tring) found out about a repo's environment, for every agent after them (each PR's handoff). */
+  quirks?: Array<{ repo: string; text: string; by: string; at: number }>
 }
 
 export const BRANCH_KINDS = ['feature', 'bugfix', 'hotfix'] as const

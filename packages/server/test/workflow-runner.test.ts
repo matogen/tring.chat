@@ -481,6 +481,31 @@ describe('WorkflowRunner: the orchestrator\'s ticket tools', () => {
     expect(() => r.runner.ticketStatus('CHV-9', { pr: 7 })).toThrow(/has no PR 7; its PRs: 1, 2/)
   })
 
+  it('points a fresh, restarted or compacted coder at its handoff, and keeps the quirks agents record in it', async () => {
+    const r = await approved()
+    await r.flush()
+    const coder = r.tile('CHV-9-1')!
+    const handoff = r.store.handoffPath(r.ticket(), 1)
+    // The brief says where it is; stack_brief opens with it.
+    expect(coder.typed[0]).toContain(handoff)
+    expect(await r.as('CHV-9-1')('stack_brief')).toMatch(/^# Handoff: CHV-9-1 Table/)
+    // A quirk recorded once is in every handoff of the repo, and said only once.
+    expect(await r.as('CHV-9-1')('record_quirk', { quirk: 'vitest needs NODE_PATH=C:\\src\\api\\node_modules' })).toMatch(/^Recorded/)
+    expect(await r.as('CHV-9-1')('record_quirk', { quirk: 'Vitest needs  NODE_PATH=C:\\src\\api\\node_modules' })).toMatch(/^Already known/)
+    expect(await readFile(handoff, 'utf8')).toContain('- vitest needs NODE_PATH=C:\\src\\api\\node_modules')
+    expect(await readFile(r.store.handoffPath(r.ticket(), 2), 'utf8')).toContain('NODE_PATH')
+    // Compacted: told to read it, not to explore.
+    r.runner.onHook(coder.id, 'SessionStart', 'compact')
+    await r.flush()
+    expect(coder.typed.at(-1)).toMatch(/^Your context was just compacted\. Read your handoff \(.+CHV-9-1\.handoff\.md\)/)
+    // A fresh agent is told the same.
+    await r.runner.ticketAction({ ticket: 'CHV-9', action: 'pause', pr: 1 }).catch(() => {})
+    await r.runner.run(r.ticket().id, { type: 'blocked', pr: 1, reason: 'x' })
+    await r.runner.ticketAction({ ticket: 'CHV-9', action: 'fresh', pr: 1 })
+    await r.flush()
+    expect(r.tile('CHV-9-1')!.typed.join('\n')).toContain(`Read your handoff first (${handoff})`)
+  })
+
   it('answers a ticket it does not know with the ones it does', () => {
     return rig().then((r) => expect(() => r.runner.ticketStatus('CHV-1')).toThrow(ToolError))
   })
@@ -1130,7 +1155,7 @@ describe('WorkflowRunner: an agent that owes a report', () => {
     expect(r.store.get(r.ticket().id)!.prs[0]!.lastActivity).toBe(now)
     const before = coder.typed.length
     await again.pump(); now += 6000; await again.pump(); now += 2000; await again.pump()
-    expect(coder.typed.slice(before)).toEqual([expect.stringMatching(/^tring restarted, and reopened this conversation\. You were coding CHV-9-1\. Call `stack_brief`/)])
+    expect(coder.typed.slice(before)).toEqual([expect.stringMatching(/^tring restarted, and reopened this conversation\. You were coding CHV-9-1\. Read your handoff first \(.+CHV-9-1\.handoff\.md\)/)])
   })
 
   it('after a restart, makes a lost tab again and brings its coders back in their own conversations', async () => {

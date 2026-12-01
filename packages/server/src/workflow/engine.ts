@@ -88,6 +88,8 @@ export type EngineEvent =
   | { type: 'headMoved'; pr: number; sha: string }
   /** A PR with a restack pending already sits on what it would be rebased onto (git merge-base): nothing to do. */
   | { type: 'onTop'; pr: number; base: string }
+  /** Something about a repo's environment every agent there should know (record_quirk, or tring's own look at a worktree). */
+  | { type: 'quirk'; repo: string; text: string; by: string; pr?: number }
   /** Push what is ready now, a lane (from `pr`) or every lane: the orchestrator's manual override. */
   | { type: 'pushNow'; pr?: number }
   /** Restack a PR now, whatever its restack card says (the orchestrator's ticket_action restack). */
@@ -596,6 +598,17 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       pr.restack = null
       pr.baseSha = e.base
       log(t, env, pr.index, 'tring', `already on ${e.base.slice(0, 8)}: nothing to restack`)
+      return null
+    }
+
+    case 'quirk': {
+      const text = e.text.trim()
+      if (!text) return 'say what the quirk is'
+      if (!t.repos.some((r) => r.id === e.repo)) return `no repo ${e.repo}`
+      const same = (x: string): string => x.toLowerCase().replace(/\s+/g, ' ')
+      if ((t.quirks ?? []).some((q) => q.repo === e.repo && same(q.text) === same(text))) return 'already known'
+      t.quirks = [...(t.quirks ?? []), { repo: e.repo, text, by: e.by, at: env.now }].slice(-40)
+      log(t, env, e.pr ?? null, 'tring', `${e.repo} quirk (${e.by}): ${text}`)
       return null
     }
 

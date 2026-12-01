@@ -380,7 +380,7 @@ async function main(): Promise<void> {
     forgeCheck: async () => ({ bitbucket: await forge.bitbucketUser() }),
     stack: runner,
     gate: (id, tool, input) => runner.gate(id, tool, input),
-    onHook: (id) => runner.onHook(id),
+    onHook: (id, event, payload) => runner.onHook(id, event, payload?.source),
     driven: (id) => runner.drives(id),
     onUsage: (report) => { limits = report.limits },
     cleanup: { plan: (id) => runner.cleanupPlan(id), run: (id, items) => runner.cleanup(id, items) },

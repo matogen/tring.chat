@@ -9,7 +9,9 @@ import type { GateDecision } from '../hook-route.ts'
 import { secretEquals } from '../security.ts'
 import { TAB_NAME_MAX, ToolError, type ToolDef, type WorkflowTools } from '../orchestrator-tools.ts'
 import { cleanPrompt, typePrompt } from '../type-prompt.ts'
-import { coderBrief, integratorBrief, jobText, noteText, plannerBrief, reminderText, repoTests, reviewerBrief } from './briefs.ts'
+import { coderBrief, integratorBrief, jobText, noteText, plannerBrief, reminderText, repoTests, reviewerBrief, setHandoffPaths } from './briefs.ts'
+import { detectQuirks, renderHandoff } from './handoff.ts'
+import { existsSync, readFileSync } from 'node:fs'
 import { built, cancelWarning, cardsFor, checklist, leased, NOT_RUNNING, openQuestion, prOf, pushBase, step, waitingOn, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
 import { HeadWatcher, type StackGit } from './git.ts'
 import { matches } from './plan.ts'
@@ -189,6 +191,7 @@ export class WorkflowRunner implements WorkflowTools {
 
   constructor(private readonly d: RunnerDeps) {
     this.forge = d.forge ?? new Forge()
+    setHandoffPaths((t, n) => this.d.store.handoffPath(t, n))
     this.watcher = new HeadWatcher(d.git, (key, sha) => {
       const [ticketId, pr] = key.split(':')
       void this.run(ticketId!, { type: 'headMoved', pr: Number(pr), sha })
@@ -291,6 +294,7 @@ export class WorkflowRunner implements WorkflowTools {
         const repo = t.repos.find((r) => r.id === c.repo)!
         const made = await this.d.git.createWorktree(repo.root, { branch: c.branch, from: c.from })
         await this.apply(t.id, { type: 'worktree', pr: c.pr, path: made.path, baseSha: made.baseSha })
+        for (const text of lookAtWorktree(repo.root, made.path)) await this.apply(t.id, { type: 'quirk', repo: repo.id, text, by: 'tring', pr: c.pr })
         return
       }
       case 'work': {
@@ -336,7 +340,7 @@ export class WorkflowRunner implements WorkflowTools {
         const pr = prOf(fresh, c.pr)!
         await this.spawn(fresh, 'coder', c.pr, pr.worktree!, null)
         this.queue(t.id, 'coder', c.pr, `${coderBrief(fresh, pr)}\n\nYou are taking over from an agent that got stuck. ` +
-          `Status: ${pr.status}. Read \`git log\` and \`git status\` in your worktree, then carry on.`)
+          `Read your handoff first (${this.d.store.handoffPath(fresh, c.pr)}): where the work is, what is done and what is next. Carry on from there.`)
         return
       }
       case 'integrate': return this.integrate(t, c.repo, c.base, c.tips, c.assemble)
@@ -595,6 +599,11 @@ export class WorkflowRunner implements WorkflowTools {
     for (const t of working) {
       if (!this.tabOf(t)) { await this.recover(t); continue }
       this.d.pm.ensure?.(t.projectId!)
+      // Quirks of worktrees made before tring looked for them (handoff).
+      for (const p of t.prs.filter((x) => x.worktree && x.status !== 'merged')) {
+        const repo = this.repoOf(t, p)
+        if (repo) for (const text of lookAtWorktree(repo.root, p.worktree!)) void this.run(t.id, { type: 'quirk', repo: repo.id, text, by: 'tring', pr: p.index })
+      }
       // Before the first tick: the time tring was down must not count as theirs.
       void this.run(t.id, { type: 'resumed' })
     }
@@ -652,7 +661,7 @@ export class WorkflowRunner implements WorkflowTools {
           await this.spawn(fresh, 'coder', r.pr, p.worktree, conversation)
           if (!conversation) {
             this.queue(t.id, 'coder', r.pr, `${coderBrief(fresh, p)}\n\nYou are taking over from an agent whose tile was lost. ` +
-              `Status: ${p.status}. Read \`git log\` and \`git status\` in your worktree, then carry on.`)
+              `Read your handoff first (${this.d.store.handoffPath(fresh, r.pr)}): where the work is, what is done and what is next. Carry on from there.`)
             this.restarted.delete(k)
           }
         }
@@ -731,7 +740,7 @@ export class WorkflowRunner implements WorkflowTools {
       if (seen?.spell === since || sent >= MAX_REMINDERS) continue
       this.reminders.set(k, { owes: owes.what, sent: sent + 1, spell: since })
       this.restarted.delete(k)
-      this.queue(r.ticketId, r.role, r.pr, reminderText(owes.what, owes.tool, restarted), r.repo)
+      this.queue(r.ticketId, r.role, r.pr, reminderText(owes.what, owes.tool, restarted, r.role === 'coder' && r.pr !== null ? this.d.store.handoffPath(t, r.pr) : undefined), r.repo)
     }
   }
 
@@ -1151,10 +1160,18 @@ export class WorkflowRunner implements WorkflowTools {
 
   /* ---------- hooks ---------- */
 
-  /** Any hook from a workflow tile: its agent is alive. */
-  onHook(sessionId: string): void {
+  /**
+   * Any hook from a workflow tile: its agent is alive. A coder whose context was
+   * just compacted (SessionStart, source compact) is pointed at its handoff.
+   */
+  onHook(sessionId: string, event?: string, source?: string): void {
     const r = this.recordOfSession(sessionId)
-    if (r) this.alive(r)
+    if (!r) return
+    this.alive(r)
+    if (event === 'SessionStart' && source === 'compact' && r.role === 'coder' && r.pr !== null) {
+      const t = this.d.store.get(r.ticketId)
+      if (t) this.queue(r.ticketId, 'coder', r.pr, `Your context was just compacted. Read your handoff (${this.d.store.handoffPath(t, r.pr)}) for where the work is, what is done and what is next, and carry on from there; do not re-explore what it records.`)
+    }
   }
 
   /** Its agent is at work: hooks, or a tile still printing (a long test run sends no hooks). Recorded at most once a minute. */
@@ -1246,8 +1263,9 @@ export class WorkflowRunner implements WorkflowTools {
           : r.role === 'integrator' ? integratorBrief(t, r.repo ?? '', t.integration[r.repo ?? '']?.sha ?? '(no merge yet)')
           : pr ? reviewerBrief(t, pr, (pr.review?.round ?? 0) + 1, r.range ?? { base: pr.baseSha ?? '', head: pr.headSha ?? '' }, []) : ''
         const docs = renderTicket(t)
-        const local = r.pr !== null ? [...docs.entries()].find(([n]) => n.endsWith(`-${r.pr}.md`))?.[1] : [...docs.values()][0]
-        return `${brief}\n\n---\n\n${local ?? ''}`
+        const local = r.pr !== null ? [...docs.entries()].find(([n]) => n.endsWith(`-${r.pr}.md`) && !n.endsWith('.handoff.md'))?.[1] : [...docs.values()][0]
+        const handoff = r.pr !== null && pr && r.role === 'coder' ? `${renderHandoff(t, pr)}\n---\n\n` : ''
+        return `${handoff}${brief}\n\n---\n\n${local ?? ''}`
       }
       case 'stack_status': return this.stackStatus(t)
       case 'report_integration': {
@@ -1316,6 +1334,13 @@ export class WorkflowRunner implements WorkflowTools {
           'Asked the user. Keep to the current contract until you hear back.')
       case 'blocked':
         return say(await this.run(t.id, { type: 'blocked', pr: r.pr!, reason: str('reason') || 'no reason given' }), 'The user has been told.')
+      case 'record_quirk': {
+        const repo = r.repo ?? (r.pr !== null ? t.plan?.prs.find((x) => x.index === r.pr)?.repo : undefined)
+        if (!repo) throw new ToolError('this tile has no repo')
+        const notice = await this.run(t.id, { type: 'quirk', repo, text: str('quirk'), by: r.role, ...(r.pr !== null ? { pr: r.pr } : {}) })
+        if (notice && notice !== 'already known') throw new ToolError(notice)
+        return notice === 'already known' ? 'Already known; thank you.' : 'Recorded: every agent in this repo sees it in its handoff from now on.'
+      }
       case 'record_decision':
         return say(await this.run(t.id, { type: 'decision', pr: r.pr!, decision: str('decision'), why: str('why') }),
           'Recorded for the user to check when they look over the built work. Carry on.')
@@ -1883,4 +1908,19 @@ export function prBody(t: Ticket, pr: StackPr): string {
     ...(findings.length ? ['', `## Review (round ${pr.review!.round})`, '', ...findings.map((f) => `- [${f.severity}] ${f.summary}${typeof f.resolution === 'string' ? ` (${f.resolution})` : ''}`)] : []),
     '', '🤖 Generated with [Claude Code](https://claude.com/claude-code)',
   ].join('\n')
+}
+
+/** tring's look at a new worktree: the quirks handoff.ts can tell from its files. */
+function lookAtWorktree(root: string, worktree: string): string[] {
+  let scripts: Record<string, string> | null = null
+  try {
+    const pkg = JSON.parse(readFileSync(path.join(worktree, 'package.json'), 'utf8')) as { scripts?: Record<string, unknown> }
+    scripts = Object.fromEntries(Object.entries(pkg.scripts ?? {}).filter((e): e is [string, string] => typeof e[1] === 'string'))
+  } catch {
+    scripts = null
+  }
+  return detectQuirks({
+    platform: process.platform, scripts, root,
+    worktreeHasModules: existsSync(path.join(worktree, 'node_modules')), rootHasModules: existsSync(path.join(root, 'node_modules')),
+  })
 }

@@ -130,8 +130,15 @@ when going on would be destructive or wasted.
 
 ${rules(t)}
 
-Your local ticket, with the whole plan's context, is in \`stack_brief\`; the whole stack is in \`stack_status\`.`
+Your local ticket, with the whole plan's context, is in \`stack_brief\`; the whole stack is in \`stack_status\`.
+tring keeps a short handoff for this PR current: ${handoffNote(t, pr)}. If you are restarted, started afresh or your
+context is compacted, read it first instead of re-exploring. An environment quirk that cost you time: \`record_quirk\`.`
 }
+
+/** Where a PR's handoff is, for the brief; set by the runner (it knows tring's config folder). */
+let handoffDir: ((t: Ticket, n: number) => string) | null = null
+export function setHandoffPaths(f: ((t: Ticket, n: number) => string) | null): void { handoffDir = f }
+const handoffNote = (t: Ticket, pr: StackPr): string => handoffDir ? handoffDir(t, pr.index) : 'stack_brief shows it first'
 
 /** The test commands of a repo's units still to land, each once. */
 export function repoTests(t: Ticket, repo: string): string[] {
@@ -151,7 +158,10 @@ Run each of these, then the repository's full test suite, and its integration an
 ${list(repoTests(t, repo))}
 
 Your tile is read-only: do not edit, commit or push anything. If a command needs setup (installing dependencies,
-a build), do it without changing tracked files. Never ask the user anything: where you are unsure, decide from the
+a build), do it without changing tracked files.${(t.quirks ?? []).some((q) => q.repo === repo) ? `
+Known quirks of this repo (from agents before you):
+${list((t.quirks ?? []).filter((q) => q.repo === repo).map((q) => q.text))}` : ''}
+An environment quirk that costs you time: record it with \`record_quirk\` for the agents after you. Never ask the user anything: where you are unsure, decide from the
 evidence and say what you assumed in your evidence.
 
 ${t.strategy === 'single' && t.combined[repo] ? `This is a single PR: one commit per unit, in this order on top of the base. A commit marked verified is
@@ -257,10 +267,11 @@ words and call \`record_decision\`.`
  * was reopened but nothing was typed into it, so it is told that too, and to
  * read its brief again with stack_brief.
  */
-export function reminderText(what: string, tool: string, restarted: boolean): string {
+export function reminderText(what: string, tool: string, restarted: boolean, handoff?: string): string {
   return restarted
-    ? `tring restarted, and reopened this conversation. You were ${what}. Call \`stack_brief\` to read your brief and ` +
-      `where the stack is now. If you had already finished, call ${tool} now. Otherwise carry on where you left off, ` +
+    ? `tring restarted, and reopened this conversation. You were ${what}. ` +
+      (handoff ? `Read your handoff first (${handoff}): where the work is, what is done and what is next. ` : 'Call `stack_brief` to read your brief and where the stack is now. ') +
+      `If you had already finished, call ${tool} now. Otherwise carry on where you left off, ` +
       `and call ${tool} when you are done.`
     : `You stopped, but tring has had no report from you: you are ${what}. If you are done, call ${tool} now. ` +
       'Nobody will answer a question here: if something is unclear, make the most reasonable call consistent with the ' +

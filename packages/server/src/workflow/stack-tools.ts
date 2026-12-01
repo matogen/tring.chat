@@ -8,6 +8,17 @@ import type { ToolDef } from '../orchestrator-tools.ts'
 
 export type Role = 'planner' | 'coder' | 'reviewer' | 'integrator'
 
+/** Coders, reviewers and integrators: what they learn about the environment outlives them. */
+const QUIRK: ToolDef = {
+  name: 'record_quirk',
+  description: 'Record something about this repo\'s environment that cost you time and that every agent after you should know, e.g. "npm scripts with VAR=x prefixes need Git Bash as the script shell on Windows" or "vitest here needs NODE_PATH set to the main checkout\'s node_modules". It goes into every handoff for this repo. Not for code findings.',
+  inputSchema: {
+    type: 'object',
+    properties: { quirk: { type: 'string', description: 'The quirk and what to do about it, in a sentence or two.' } },
+    required: ['quirk'], additionalProperties: false,
+  },
+}
+
 const COMMON: ToolDef[] = [
   {
     name: 'stack_brief',
@@ -218,5 +229,5 @@ const INTEGRATOR: ToolDef[] = [{
 }]
 
 export function toolsFor(role: Role): ToolDef[] {
-  return [...COMMON, ...(role === 'planner' ? PLANNER : role === 'coder' ? CODER : role === 'integrator' ? INTEGRATOR : REVIEWER)]
+  return [...COMMON, ...(role === 'planner' ? PLANNER : role === 'coder' ? CODER : role === 'integrator' ? INTEGRATOR : REVIEWER), ...(role === 'planner' ? [] : [QUIRK])]
 }
