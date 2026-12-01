@@ -780,6 +780,29 @@ describe('WorkflowRunner: the integration check', () => {
     expect(r.ticket().prs[0]!.restack).toMatchObject({ from: old })
   })
 
+  it('opens the PRs of lanes pushed before it had a forge token, into what each sits on, reusing one already open', async () => {
+    const opened: Array<{ head: string; base: string }> = []
+    const r = await approved()
+    const git = (r.runner as unknown as { d: { git: Record<string, unknown> } }).d.git
+    git['remoteHead'] = async (_repo: string, branch: string) => (branch.includes('-9-') ? 'on-origin' : null)
+    const forge = (r.runner as unknown as { forge: Record<string, unknown> }).forge
+    forge['open'] = async (o: { head: string; base: string }) => { opened.push({ head: o.head, base: o.base }); return { url: `https://bitbucket.org/matogen/api/pull-requests/${opened.length}` } }
+    forge['pr'] = async () => ({ state: 'open', ci: null })
+    const link = (b: string) => `https://bitbucket.org/matogen/api/pull-requests/new?source=${encodeURIComponent(b)}&dest=develop`
+    await r.store.update(r.ticket().id, (t) => {
+      for (const p of t.prs) Object.assign(p, { status: 'pushed', work: 'idle', reviewing: false, headSha: `h${p.index}`, pushedSha: `h${p.index}`, prUrl: link(p.branch) })
+    })
+    await r.runner.readForge(r.ticket())
+    const [one, two] = r.ticket().prs
+    // PR 2 sits on PR 1: its PR goes into PR 1's branch; PR 1's into the base.
+    expect(opened).toEqual([{ head: one!.branch, base: 'develop' }, { head: two!.branch, base: one!.branch }])
+    expect([one!.prUrl, two!.prUrl]).toEqual(['https://bitbucket.org/matogen/api/pull-requests/1', 'https://bitbucket.org/matogen/api/pull-requests/2'])
+    expect(r.ticket().log.map((l) => l.text)).toContain(`its PR into \`${one!.branch}\`: https://bitbucket.org/matogen/api/pull-requests/2`)
+    // Done once: real PRs are followed, not opened again.
+    await r.runner.readForge(r.ticket())
+    expect(opened).toHaveLength(2)
+  })
+
   it('drops a pending restack where the branch already sits on what it would be rebased onto', async () => {
     const r = await clean(fakeGit({ contains: async () => true }))
     await r.store.update(r.ticket().id, (t) => { t.prs[0]!.restack = { from: 'old', approved: false, deferred: true } })

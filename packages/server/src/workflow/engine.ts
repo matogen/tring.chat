@@ -102,6 +102,8 @@ export type EngineEvent =
   | { type: 'merged'; pr: number; into?: number | null }
   /** tring pushed a lane's branch (and opened or pointed its PR: url), or could not (error). */
   | { type: 'lanePushed'; pr: number; sha: string; url?: string | null; byHand?: boolean; error?: string }
+  /** A lane pushed without a forge token got its PR after all (opened, or one already open for its branch). */
+  | { type: 'prOpened'; pr: number; url: string; into: string }
   /** tring merged a lane's PR (into the PR below: its branch is at `head` now), or could not (error). */
   | { type: 'laneMerged'; pr: number; into: number | null; head?: string | null; error?: string }
   | { type: 'tileClosed'; role: 'coder'; pr: number }
@@ -557,6 +559,15 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       if (e.url) pr.prUrl = e.url
       log(t, env, pr.index, 'tring', `pushed ${pr.branch} (${e.sha.slice(0, 8)})${e.url ? (e.byHand ? `; open its PR: ${e.url}` : `: ${e.url}`) : ''}`)
       if (pr.coder) out.push({ do: 'closeCoder', pr: pr.index })
+      return null
+    }
+
+    case 'prOpened': {
+      const pr = prOf(t, e.pr)
+      if (!pr || pr.status === 'merged') return `no PR ${e.pr} to open`
+      if (pr.prUrl === e.url) return 'unchanged'
+      pr.prUrl = e.url
+      log(t, env, pr.index, 'tring', `its PR into \`${e.into}\`: ${e.url}`)
       return null
     }
 

@@ -899,6 +899,7 @@ export class WorkflowRunner implements WorkflowTools {
    * base on origin. A squash merge is then left to Mark merged.
    */
   async readForge(t: Ticket): Promise<void> {
+    await this.backfillPrs(t)
     // A single PR's units are followed through the one PR they are in.
     for (const p of t.prs.filter((x) => x.status === 'pushed' && t.strategy !== 'single')) {
       const st = p.prUrl && isPrUrl(p.prUrl) ? await this.forge.pr(p.prUrl) : null
@@ -933,6 +934,33 @@ export class WorkflowRunner implements WorkflowTools {
       if (!merged) continue
       const feature = cardsFor(this.d.store.get(t.id)!).find((x) => x.kind === 'feature')!
       await this.run(t.id, { type: 'action', cardId: feature.id, action: `merged-final:${repoId}` })
+    }
+  }
+
+  /**
+   * Lanes pushed while tring could not open PRs (no forge token then) hold only a
+   * link to open one by hand. Once it can, each gets its PR: the one already open
+   * for its branch, or a new one, into what it sits on (pushBase: the lane below,
+   * the ticket's feature branch, or the base). Opening is not merging: a PR into
+   * the base is still the user's to merge.
+   */
+  async backfillPrs(t: Ticket): Promise<void> {
+    if (t.strategy === 'single') return
+    for (const p of t.prs) {
+      if (p.status === 'merged' || !p.prUrl || isPrUrl(p.prUrl) || p.work !== 'idle') continue
+      const repo = this.repoOf(t, p)
+      if (!repo) continue
+      // Only a branch that is on origin has anything to open a PR from.
+      if (!await this.d.git.remoteHead(repo.root, p.branch)) continue
+      const origin = await this.d.git.originUrl(repo.root)
+      if (!origin) continue
+      const fresh = this.d.store.get(t.id) ?? t
+      const into = pushBase(fresh, prOf(fresh, p.index) ?? p)
+      const planned = t.plan?.prs.find((x) => x.index === p.index)
+      const opened = await this.forge.open({
+        origin, head: p.branch, base: into, title: `${t.key ?? t.localKey}: ${planned?.title ?? localKeyOf(t, p.index)}`, body: prBody(fresh, p),
+      })
+      if ('url' in opened && isPrUrl(opened.url)) await this.run(t.id, { type: 'prOpened', pr: p.index, url: opened.url, into })
     }
   }
 
