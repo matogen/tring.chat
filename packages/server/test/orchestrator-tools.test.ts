@@ -187,6 +187,19 @@ describe('send_prompt', () => {
     await tools.call('send_prompt', { session: 'a', text: 'next' })
     expect(sessions[0]!.typed).toEqual(['next'])
   })
+  it('presses Enter again until Claude Code shows it took the prompt, and says when it never did', async () => {
+    const wrote: string[] = []
+    let enters = 0
+    // The first Enter is lost in the paste; the second is taken (its UserPromptSubmit hook records the prompt).
+    sessions[0]!.write = (d: string) => { wrote.push(d); if (d === '\r' && ++enters === 2) { clock.t += 1; sessions[0]!.prompted() } }
+    const live = new OrchestratorTools(deps({ type: undefined, submitTiming: { confirmMs: 300, tries: 3, sleep: async () => {} } }))
+    const msg = await live.call('send_prompt', { session: 'a', text: 'log the time' })
+    expect(wrote.filter((w) => w === '\r')).toHaveLength(2)
+    expect(msg).not.toMatch(/did not show it took/)
+    // Never taken: said, after three Enters.
+    sessions[0]!.write = (d: string) => { wrote.push(d) }
+    expect(await live.call('send_prompt', { session: 'a', text: 'again' })).toMatch(/did not show it took the prompt after three Enters/)
+  })
   it('refuses an exited tile', async () => {
     sessions[0]!.tracker.status = 'exited'
     await expect(tools.call('send_prompt', { session: 'a', text: 'x' })).rejects.toThrow(/exited/)

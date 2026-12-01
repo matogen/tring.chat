@@ -5,7 +5,7 @@ import { gitDiff } from './git-diff.ts'
 import {
   defaultWorktreePath, normal, realGit, repoName, samePath, type GitOps, type GitPlace, type Worktree,
 } from './git-worktrees.ts'
-import { cleanPrompt, typePrompt } from './type-prompt.ts'
+import { cleanPrompt, submitPrompt, typePrompt } from './type-prompt.ts'
 import { findTranscript, readTranscript, type Transcript, type Turn } from './transcript.ts'
 import { defaultTranscriptDir } from './usage.ts'
 
@@ -79,6 +79,8 @@ export interface ToolDeps {
   now?: () => number
   /** Typing a prompt; replaced in tests so nothing waits on a timer. */
   type?: (s: ToolSession, text: string) => void
+  /** How long submitPrompt waits for a submit to show; replaced in tests. */
+  submitTiming?: Partial<import('./type-prompt.ts').SubmitTiming>
   /** The multi-PR workflow (workflow/runner.ts); its tools are listed only while it is switched on. */
   workflow?: WorkflowTools | null
 }
@@ -819,6 +821,13 @@ export class OrchestratorTools {
     ;(this.d.type ?? typePrompt)(s, text)
   }
 
+  /** Types and submits a prompt, and confirms the submit by the UserPromptSubmit hook that follows it. */
+  private async submitVerified(s: ToolSession, text: string): Promise<boolean> {
+    s.prompted()
+    const sent = s.promptedAt
+    return submitPrompt(s, text, () => s.promptedAt > sent, this.d.submitTiming ?? {})
+  }
+
   /** A warning for the agent when another agent is busy in the same worktree. */
   private async crowding(s: ToolSession): Promise<string> {
     const placed = await this.placeAll()
@@ -836,8 +845,11 @@ export class OrchestratorTools {
     if (why) throw new ToolError(why)
     const busy = s.tracker.status === 'busy'
     const warning = await this.crowding(s)
-    this.deliver(s, text)
-    return `Sent to ${this.label(s)}${busy ? ' (it was busy, so Claude Code queues it)' : ''}.${warning} ` +
+    // Confirmed: Enter again until Claude Code shows it took the prompt (a busy tile queues it, so not then).
+    const taken = this.d.type || busy ? true : await this.submitVerified(s, text)
+    if (this.d.type || busy) this.deliver(s, text)
+    const unsure = taken ? '' : ' Claude Code did not show it took the prompt after three Enters: it may still be in its input box; read_session to see, or send it again.'
+    return `Sent to ${this.label(s)}${busy ? ' (it was busy, so Claude Code queues it)' : ''}.${warning}${unsure} ` +
       `Use wait_for with "${s.id}" for the answer.`
   }
 
