@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -223,6 +223,18 @@ describe('StackGit: cleaning up', { timeout: 30_000 }, () => {
     expect(await sg.removeWorktree(repo, wt.path)).toBeNull()
     expect(existsSync(wt.path)).toBe(false)
     expect(await sg.deleteBranch(repo, 'feat/done', 'develop')).toBeNull()
+  })
+
+  it('removes a worktree whose node_modules has paths past Windows\' 260 characters', async () => {
+    const wt = await sg.createWorktree(repo, { branch: 'feat/deep', from: 'origin/develop' })
+    writeFileSync(path.join(repo, '.git', 'info', 'exclude'), 'node_modules/\n')
+    // An npm install's nesting: @opentelemetry's packages go well past it.
+    const deep = path.join(wt.path, 'node_modules', ...Array.from({ length: 12 }, (_, i) => `@opentelemetry-package-${i}`))
+    mkdirSync(deep, { recursive: true })
+    writeFileSync(path.join(deep, 'LogarithmMapping.js.map'), '{}')
+    expect(path.join(deep, 'LogarithmMapping.js.map').length).toBeGreaterThan(260)
+    expect(await sg.removeWorktree(repo, wt.path)).toBeNull()
+    expect(existsSync(wt.path)).toBe(false)
   })
 
   it('will not delete a branch that is not merged', async () => {

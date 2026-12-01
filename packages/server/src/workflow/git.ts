@@ -17,9 +17,15 @@ const run = promisify(execFile)
 
 interface Ran { ok: boolean; out: string; err: string; code: number | null }
 
+/**
+ * core.longpaths on every call: Git for Windows otherwise stops at 260
+ * characters, and a worktree's node_modules goes past that (an npm install's
+ * nesting under a .worktrees folder), so removing one failed half-way with
+ * "Filename too long". Git ignores it elsewhere.
+ */
 async function git(cwd: string, args: string[], opts: { timeout?: number; plain?: boolean; env?: NodeJS.ProcessEnv } = {}): Promise<Ran> {
   try {
-    const { stdout, stderr } = await run('git', [...(opts.plain ? [] : ['-c', 'core.fsmonitor=false']), ...args], {
+    const { stdout, stderr } = await run('git', ['-c', 'core.longpaths=true', ...(opts.plain ? [] : ['-c', 'core.fsmonitor=false']), ...args], {
       cwd, encoding: 'utf8', timeout: opts.timeout ?? 10_000, maxBuffer: 16 * 2 ** 20,
       ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}),
     })
@@ -249,7 +255,8 @@ export class StackGit {
 
   /** `git worktree remove`, never forced: one with changes in it stays. Git's words, or null. */
   async removeWorktree(repo: string, worktree: string): Promise<string | null> {
-    const r = await git(repo, ['worktree', 'remove', worktree], { plain: true })
+    // Tens of thousands of files in its node_modules take longer than a git call's usual 10s.
+    const r = await git(repo, ['worktree', 'remove', worktree], { plain: true, timeout: 300_000 })
     return r.ok ? null : lastLines(r.err) || 'git worktree remove failed'
   }
 
