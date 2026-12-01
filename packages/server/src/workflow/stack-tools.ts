@@ -163,6 +163,21 @@ const CODER: ToolDef[] = [
     },
   },
   {
+    name: 'reply_review_comment',
+    description: 'Answer a reviewer\'s comment on your PR after triaging it (tring sent it to you with its id). fixed: you changed the code (commit and report tests_passing first); give the commit. replied: no change, because it is a false positive or out of scope; say why. ask_user: you cannot call it (a design decision, or you are unsure); ask the user, who decides on a card. tring posts fixed and replied on the PR, marked as written by tring.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'integer', description: 'The comment\'s id, as sent to you (#123 is 123).' },
+        outcome: { type: 'string', enum: ['fixed', 'replied', 'ask_user'] },
+        text: { type: 'string', description: 'fixed: what changed; replied: why nothing changes, briefly; ask_user: the question for the user.' },
+        commit: { type: 'string', description: 'fixed: the commit sha that fixes it.' },
+      },
+      required: ['id', 'outcome', 'text'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'blocked',
     description: 'Only when going on would be destructive or wasted: a conflict in a file you do not own, something broken outside your PR, a plan that cannot work as written. It stops your PR and goes to the user on the ticket\'s card; their answer is typed back to you. A question the brief leaves open is not this: decide it and call record_decision. Nor is a file another PR owns: ask that PR with request_change.',
     inputSchema: {

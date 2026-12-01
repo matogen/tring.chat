@@ -302,6 +302,13 @@ branch off the base (bugfix/<KEY>-<short>), resumes that lane's agent with the
 ticket's context, and pushes it and opens its PR into the base once it is
 reviewed and tested. Merging it stays the user's; the ticket is done again
 once it merges.
+
+Reviewers' comments on a ticket's PRs (an AI reviewer's too) are read by
+tring for a few hours after each push and triaged by the PR's agent: it fixes
+real issues, answers false positives on the PR (replies start "🤖 tring:"),
+and asks the user on a card when it cannot call one. Answer such a card with
+\`ticket_action\` comment-fix, comment-reply (with \`text\`) or comment-leave and
+the comment's id.
 `
 
 export const INSTRUCTIONS = `# You are the tring orchestrator

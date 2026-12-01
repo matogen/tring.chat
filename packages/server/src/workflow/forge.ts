@@ -39,6 +39,12 @@ export interface OpenPr {
   body: string
 }
 
+/** A comment on a PR: inline ones name their file and line. */
+export interface PrComment { id: number; author: string; text: string; file: string | null; line: number | null }
+
+/** What tring's own replies on a PR start with, so they are never read back as a reviewer's. */
+export const REPLY_PREFIX = '🤖 tring: '
+
 /** The PR's URL, or why it could not be opened and, where known, a link to open it by hand. */
 export type Opened = { url: string } | { error: string; link?: string }
 
@@ -138,6 +144,12 @@ export async function bitbucketCredsOrGit(configDir: string, env: NodeJS.Process
 }
 
 interface Check { status?: string; conclusion?: string; state?: string }
+interface BbComment {
+  id?: number; deleted?: boolean; content?: { raw?: string }
+  user?: { display_name?: string; nickname?: string }; inline?: { path?: string; to?: number | null; from?: number | null } | null
+}
+interface GhComment { id?: number; body?: string; user?: { login?: string }; path?: string; line?: number | null; original_line?: number | null }
+const GH_PARTS = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/
 interface BbStatus { key?: string; state?: string; updated_on?: string }
 
 export class Forge {
@@ -247,6 +259,63 @@ export class Forge {
     }
     const r = await this.bb('GET', `${origin.owner}/${origin.repo}`)
     return 'error' in r ? null : (r.json as { mainbranch?: { name?: string } }).mainbranch?.name ?? null
+  }
+
+  /**
+   * Every comment on a PR, oldest first, deleted ones left out; null when the
+   * forge cannot say (no token, a link to open a PR by hand). One to a few calls.
+   */
+  async comments(url: string): Promise<PrComment[] | null> {
+    const gh = GH_PARTS.exec(url)
+    if (gh) {
+      try {
+        const at = `repos/${gh[1]}/${gh[2]}`
+        const inline = JSON.parse(await this.gh(['api', `${at}/pulls/${gh[3]}/comments?per_page=100`])) as GhComment[]
+        const general = JSON.parse(await this.gh(['api', `${at}/issues/${gh[3]}/comments?per_page=100`])) as GhComment[]
+        return [...inline, ...general].filter((c) => typeof c.id === 'number').map((c) => ({
+          id: c.id!, author: c.user?.login ?? 'someone', text: c.body ?? '', file: c.path ?? null, line: c.line ?? c.original_line ?? null,
+        }))
+      } catch {
+        return null
+      }
+    }
+    const bb = BB_PR.exec(url)
+    if (!bb) return null
+    const out: PrComment[] = []
+    let next: string | undefined = `${BB_API}/${bb[1]}/${bb[2]}/pullrequests/${bb[3]}/comments?pagelen=100`
+    // The token only ever goes to Bitbucket's API, whatever a page's `next` says.
+    for (let n = 0; next && next.startsWith(`${BB_ROOT}/`) && n < 5; n++) {
+      const r = await this.bb('GET', '', undefined, next)
+      if ('error' in r) return null
+      const page = r.json as { values?: BbComment[]; next?: string }
+      for (const c of page.values ?? []) {
+        if (c.deleted || typeof c.id !== 'number') continue
+        out.push({
+          id: c.id, author: c.user?.display_name ?? c.user?.nickname ?? 'someone', text: c.content?.raw ?? '',
+          file: c.inline?.path ?? null, line: c.inline?.to ?? c.inline?.from ?? null,
+        })
+      }
+      next = page.next
+    }
+    return out
+  }
+
+  /** Replies to a PR's comment, as the token's owner (on GitHub, `inline` says which kind it is). The error, or null. */
+  async reply(url: string, id: number, text: string, inline: boolean): Promise<string | null> {
+    const gh = GH_PARTS.exec(url)
+    if (gh) {
+      const at = `repos/${gh[1]}/${gh[2]}`
+      try {
+        await this.gh(['api', '-X', 'POST', inline ? `${at}/pulls/${gh[3]}/comments/${id}/replies` : `${at}/issues/${gh[3]}/comments`, '-f', `body=${text}`])
+        return null
+      } catch (err) {
+        return `gh could not reply: ${firstLine(err)}`
+      }
+    }
+    const bb = BB_PR.exec(url)
+    if (!bb) return `tring cannot reply on ${url}`
+    const r = await this.bb('POST', `${bb[1]}/${bb[2]}/pullrequests/${bb[3]}/comments`, { content: { raw: text }, parent: { id } })
+    return 'error' in r ? r.error : null
   }
 
   /** Who tring is on Bitbucket (GET /2.0/user), for Settings: never the token. */

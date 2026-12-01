@@ -308,6 +308,20 @@ export function noteText(t: Ticket, note: Note): string {
       return 'tring has not heard from you in a while. Summarise in a few lines where you are and what, if anything, is blocking you, then carry on or call `blocked`.'
     case 'tell':
       return `The user says: ${note.text}`
+    case 'reviewComments':
+      return `${note.comments.length === 1 ? 'A reviewer commented' : `Reviewers left ${note.comments.length} comments`} on ${localKeyOf(t, note.on)}'s PR ` +
+        `(${note.url})${note.merged ? ', after it merged: fixes go on your follow-up branch' : ''}. Some come from an AI reviewer. Triage each one ` +
+        `critically; do not apply them blindly:
+${note.comments.map((c) => `- #${c.id} by ${c.author}${c.file ? ` on ${c.file}${c.line ? `:${c.line}` : ''}` : ''}:\n${c.text.split('\n').map((l) => `    ${l}`).join('\n')}`).join('\n')}
+
+For each, check it against the code and the plan:
+- A real issue: fix it as a normal change (commit, run your tests, report "tests_passing" on that commit), then call
+  \`reply_review_comment\` with its id, outcome "fixed", the commit sha and what changed. tring reviews and pushes it.
+- A false positive, or out of this PR's scope: change nothing; call \`reply_review_comment\` with outcome "replied" and
+  the reason, briefly.
+- Unsure, or a design decision that is the user's: change nothing; call \`reply_review_comment\` with outcome
+  "ask_user" and the question. The user decides on a card; their answer is typed to you.
+Answer every one. tring posts the replies on the PR, marked as written by tring; never post on the forge yourself.`
     case 'changeRequest': {
       const files = note.files?.length ? ` (${note.files.join(', ')})` : ''
       if (!note.id) return `${localKeyOf(t, note.from)} asks for a change in files you own${files}: ${note.what}\nIf it fits your scope, make it, commit and test.`

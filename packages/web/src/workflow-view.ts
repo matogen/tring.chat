@@ -306,6 +306,7 @@ export function workRows(t: TicketView): WorkRow[] {
         ...(p.blocked ? [`stuck: ${p.blocked}`] : []),
         ...(p.paused ? ['paused'] : []),
         ...(p.followUp ? ['follow-up'] : []),
+        ...(p.comments ? [p.comments] : []),
       ],
     })),
   }))

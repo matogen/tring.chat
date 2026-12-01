@@ -1849,3 +1849,101 @@ describe('stack engine: follow-ups after the ticket is done', () => {
     expect(r.t.phase).toBe('building')
   })
 })
+
+describe('stack engine: reviewers\' comments on the ticket\'s PRs', () => {
+  /** Every lane reviewed, tested together and pushed (PRs open on the forge); nothing merged. */
+  function pushed() {
+    const r = rig({ restack: 'auto' })
+    r.approve()
+    r.clean(1, 'a1')
+    r.clean(2, 'b1')
+    r.clean(3, 'c1')
+    r.integrate('api')
+    r.integrate('web')
+    expect(r.pr(3).status).toBe('pushed')
+    return r
+  }
+  const matthias = (id: number, text: string, file: string | null = 'src/orders/page.ts') => ({ id, author: 'Matthias', text, file, line: file ? 7 : null })
+  const notes = (cs: Command[]) => cs.flatMap((c) => (c.do === 'note' ? [{ pr: c.pr, kind: c.note.kind }] : []))
+
+  it('reads comments for a while once a PR is pushed, and hands each new one to its agent once', () => {
+    const r = pushed()
+    expect(r.pr(3).commentsSince).toBeGreaterThan(0)
+    const first = r.send({ type: 'prComments', pr: 3, comments: [matthias(1, 'Null check missing'), matthias(2, 'Use const')] })
+    expect(first.commands).toContainEqual({ do: 'note', pr: 3, note: { kind: 'reviewComments', url: r.pr(3).prUrl, on: 3, merged: false, comments: [matthias(1, 'Null check missing'), matthias(2, 'Use const')] } })
+    expect(r.t.comments!.map((c) => [c.id, c.status, c.by])).toEqual([[1, 'open', 3], [2, 'open', 3]])
+    // The same comments again: nothing new, nothing changes.
+    expect(r.send({ type: 'prComments', pr: 3, comments: [matthias(1, 'Null check missing'), matthias(2, 'Use const')] }).notice).toBe('unchanged')
+    const again = r.send({ type: 'prComments', pr: 3, comments: [matthias(1, 'Null check missing'), matthias(2, 'Use const'), matthias(4, 'Typo')] })
+    expect(again.commands.flatMap((c) => c.do === 'note' && c.note.kind === 'reviewComments' ? c.note.comments.map((x) => x.id) : [])).toEqual([4])
+  })
+
+  it('records what the agent did with each, and shows it on the lane', () => {
+    const r = pushed()
+    r.send({ type: 'prComments', pr: 3, comments: [matthias(1, 'Null check missing'), matthias(2, 'Rename to fooBar')] })
+    expect(r.send({ type: 'commentAnswered', pr: 3, id: 1, outcome: 'fixed', text: 'added the check', commit: 'c2' }).notice).toBeNull()
+    expect(r.send({ type: 'commentAnswered', pr: 3, id: 2, outcome: 'replied', text: 'the name follows the API' }).notice).toBeNull()
+    expect(r.send({ type: 'commentAnswered', pr: 3, id: 2, outcome: 'replied', text: 'again' }).notice).toBe('review comment #2 is already replied')
+    expect(r.send({ type: 'commentAnswered', pr: 1, id: 1, outcome: 'fixed', text: 'x' }).notice).toMatch(/no review comment #1 is CHV-1-1's/)
+    expect(r.card('feature')!.body).toContain('CHV-1-3 Orders page: pushed · 2 review comments: 1 fixed, 1 replied')
+  })
+
+  it('puts a comment the agent cannot call on a card, and passes the user\'s answer back to it', () => {
+    const r = pushed()
+    r.send({ type: 'prComments', pr: 3, comments: [matthias(1, 'Should orders be paginated?')] })
+    r.send({ type: 'commentAnswered', pr: 3, id: 1, outcome: 'ask', text: 'Paginate the list, or keep it whole?' })
+    const card = r.card('comment', 3)!
+    expect(card.title).toBe('CHV-1-3: Matthias\'s review comment needs your call')
+    expect(card.body).toContain('> Should orders be paginated?')
+    expect(card.body).toContain('CHV-1-3\'s agent asks: Paginate the list, or keep it whole?')
+    const res = r.click('comment', 'comment-reply:1', { pr: 3, text: 'Keep it whole: at most 50 orders' })
+    expect(res.commands).toContainEqual({ do: 'note', pr: 3, note: { kind: 'tell', text: expect.stringMatching(/answer Matthias's review comment #1 with: Keep it whole: at most 50 orders/) } })
+    expect(r.t.comments![0]!.status).toBe('open')
+    expect(r.card('comment', 3)).toBeUndefined()
+    r.send({ type: 'commentAnswered', pr: 3, id: 1, outcome: 'ask', text: 'still unsure' })
+    r.click('comment', 'comment-leave:1', { pr: 3 })
+    expect(r.t.comments![0]!.status).toBe('left')
+  })
+
+  it('keeps an agent with comments to triage open, and closes it once they are answered', () => {
+    const r = pushed()
+    r.send({ type: 'prComments', pr: 3, comments: [matthias(1, 'x')] })
+    r.t.prs[2]!.coder = { projectId: 'p1', slot: 4, claudeId: 'c-3' }
+    const tick = () => step(r.t, { type: 'tick' }, { now: r.t.prs[2]!.lastActivity + IDLE_CLOSE_MS + 1, quotaHigh: false, repoIdForPath: (x) => x,
+      settings: { requireFreshReview: true, autoRestack: 'auto', integrationCheck: true, defaultStrategy: 'auto', combinedPr: false, closeIdleAgents: true } }).commands
+    expect(kinds(tick())).not.toContain('closeCoder')
+    r.send({ type: 'commentAnswered', pr: 3, id: 1, outcome: 'replied', text: 'intended' })
+    expect(tick()).toContainEqual({ do: 'closeCoder', pr: 3 })
+  })
+
+  it('takes comments that come after a PR merged into a follow-up, reopening a done ticket', () => {
+    const r = pushed()
+    for (const i of [1, 2, 3]) r.send({ type: 'merged', pr: i })
+    expect(r.t.phase).toBe('done')
+    const res = r.send({ type: 'prComments', pr: 3, comments: [matthias(1, 'Null check missing')] })
+    expect(res.notice).toBeNull()
+    expect(r.t.phase).toBe('building')
+    expect(r.pr(4)).toMatchObject({ followUp: { of: 3 }, branch: expect.stringMatching(/^bugfix\/CHV-1-triage-the-review-comments/) })
+    expect(r.t.comments![0]).toMatchObject({ pr: 3, by: 4, status: 'open' })
+    // The comments first, then where to work.
+    expect(notes(res.commands)).toEqual([{ pr: 4, kind: 'reviewComments' }])
+    expect(jobs(res.commands)).toEqual([{ pr: 4, job: 'followUp' }])
+  })
+
+  it('hands comments still being triaged to a follow-up when their PR merges, and is not done while one waits on the user', () => {
+    const r = pushed()
+    r.send({ type: 'prComments', pr: 3, comments: [matthias(1, 'x'), matthias(2, 'y')] })
+    r.send({ type: 'commentAnswered', pr: 3, id: 2, outcome: 'ask', text: 'which?' })
+    r.send({ type: 'merged', pr: 1 })
+    r.send({ type: 'merged', pr: 2 })
+    r.send({ type: 'merged', pr: 3 })
+    expect(r.t.comments!.find((c) => c.id === 1)).toMatchObject({ by: 4, status: 'open' })
+    expect(r.pr(4).followUp).toMatchObject({ of: 3 })
+    r.send({ type: 'commentAnswered', pr: 4, id: 1, outcome: 'replied', text: 'fine as is' })
+    // The follow-up needed no change: closed. Comment 2 still waits on the user: not done yet.
+    r.pass(4, r.pr(4).baseSha!)
+    expect(r.t.phase).not.toBe('done')
+    r.click('comment', 'comment-leave:2', { pr: 3 })
+    expect(r.t.phase).toBe('done')
+  })
+})

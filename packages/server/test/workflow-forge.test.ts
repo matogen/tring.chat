@@ -269,3 +269,74 @@ describe('bitbucketCreds', () => {
   })
 
 })
+
+describe('Forge: a PR\'s review comments', () => {
+  it('reads every comment of a Bitbucket PR across its pages, inline ones with their file and line, deleted ones left out', async () => {
+    const asked: string[] = []
+    const auths: Array<string | null> = []
+    const forge = new Forge({
+      bitbucket: () => ({ token: 'tok-123', email: 'me@example.com' }),
+      fetch: async (input, init) => {
+        const url = String(input)
+        asked.push(url)
+        auths.push(new Headers(init?.headers).get('authorization'))
+        const page2 = `https://api.bitbucket.org${API}/pullrequests/42/comments?pagelen=100&page=2`
+        const body = url.includes('page=2')
+          ? { values: [{ id: 3, content: { raw: 'nit: rename x' }, user: { display_name: 'Ruan' }, inline: null }],
+            // A page that points anywhere but Bitbucket's API is not followed: the token goes nowhere else.
+            next: 'https://evil.example.com/steal' }
+          : {
+            values: [
+              { id: 1, content: { raw: 'Null check missing here' }, user: { display_name: 'Matthias' }, inline: { path: 'src/a.ts', to: 12, from: null } },
+              { id: 2, deleted: true, content: { raw: '' }, user: { display_name: 'Matthias' } },
+            ],
+            next: page2,
+          }
+        return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+    })
+    expect(await forge.comments(PR_URL)).toEqual([
+      { id: 1, author: 'Matthias', text: 'Null check missing here', file: 'src/a.ts', line: 12 },
+      { id: 3, author: 'Ruan', text: 'nit: rename x', file: null, line: null },
+    ])
+    expect(asked).toHaveLength(2)
+    expect(asked.every((u) => u.startsWith('https://api.bitbucket.org/2.0/'))).toBe(true)
+    expect(auths.every((a) => a?.startsWith('Basic '))).toBe(true)
+  })
+
+  it('replies under a comment as the token\'s owner, and says nothing of the token when Bitbucket refuses', async () => {
+    const { forge, calls } = bitbucket({ [`POST ${API}/pullrequests/42/comments`]: { status: 201, json: { id: 9 } } })
+    expect(await forge.reply(PR_URL, 1, '🤖 tring: Fixed in abcdef12. Added the check.', true)).toBeNull()
+    expect(calls[0]).toMatchObject({ method: 'POST', body: { content: { raw: '🤖 tring: Fixed in abcdef12. Added the check.' }, parent: { id: 1 } } })
+    const refused = bitbucket({ [`POST ${API}/pullrequests/42/comments`]: { status: 403, json: { error: { message: 'scope' } } } })
+    const err = await refused.forge.reply(PR_URL, 1, 'x', false)
+    expect(err).toMatch(/refused the token \(403/)
+    expect(err).not.toContain('tok-123')
+    // No token: nothing read, nothing posted.
+    const none = bitbucket({}, null)
+    expect(await none.forge.comments(PR_URL)).toBeNull()
+    expect(none.calls).toEqual([])
+  })
+
+  it('reads a GitHub PR\'s inline and general comments through gh, and replies to each kind where it belongs', async () => {
+    const asked: string[][] = []
+    const forge = new Forge({
+      gh: async (args) => {
+        asked.push(args)
+        if (args[1]?.endsWith('/pulls/7/comments?per_page=100')) return JSON.stringify([{ id: 11, body: 'off by one', user: { login: 'bot' }, path: 'a.ts', line: 3 }])
+        if (args[1]?.endsWith('/issues/7/comments?per_page=100')) return JSON.stringify([{ id: 12, body: 'LGTM', user: { login: 'amy' } }])
+        return '{}'
+      },
+    })
+    expect(await forge.comments('https://github.com/o/r/pull/7')).toEqual([
+      { id: 11, author: 'bot', text: 'off by one', file: 'a.ts', line: 3 },
+      { id: 12, author: 'amy', text: 'LGTM', file: null, line: null },
+    ])
+    await forge.reply('https://github.com/o/r/pull/7', 11, 'fixed', true)
+    await forge.reply('https://github.com/o/r/pull/7', 12, 'thanks', false)
+    expect(asked.slice(2)).toEqual([
+      ['api', '-X', 'POST', 'repos/o/r/pulls/7/comments/11/replies', '-f', 'body=fixed'],
+      ['api', '-X', 'POST', 'repos/o/r/issues/7/comments', '-f', 'body=thanks'],
+    ])
+  })
+})

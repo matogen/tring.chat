@@ -3,7 +3,7 @@ import { mkdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { InboxItem, ProjectInfo, SessionStatus } from '@tring/shared/protocol'
 import { BRANCH_KINDS, EFFORTS, MODEL_NAME, type BranchKind, type RoleModel, type StackPr, type Ticket, type TicketRepo, type TicketView, type WorkflowSettings } from '@tring/shared/workflow'
-import { Forge, isPrUrl } from './forge.ts'
+import { Forge, isPrUrl, REPLY_PREFIX } from './forge.ts'
 import { writeAtomic } from '../card-store.ts'
 import type { GateDecision } from '../hook-route.ts'
 import { secretEquals } from '../security.ts'
@@ -14,7 +14,7 @@ import { detectQuirks, renderHandoff } from './handoff.ts'
 import { lowMemory, testConcurrencyHint, type Memory } from './memory.ts'
 import type { Reaper } from './reaper.ts'
 import { existsSync, readFileSync } from 'node:fs'
-import { built, working, cancelWarning, cardsFor, checklist, leased, NOT_RUNNING, openQuestion, prOf, pushBase, step, waitingOn, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
+import { built, commentSummary, working, cancelWarning, cardsFor, checklist, leased, NOT_RUNNING, openQuestion, prOf, pushBase, step, waitingOn, type Command, type EngineEnv, type EngineEvent, type IntegrationResult, type ReviewFinding } from './engine.ts'
 import { HeadWatcher, type StackGit } from './git.ts'
 import { matches } from './plan.ts'
 import { mergeRefusal, pushRefusal } from './guard.ts'
@@ -81,7 +81,7 @@ export interface RunnerDeps {
   /** The tickets changed: cards and the stack view are redrawn. */
   onChange?: () => void
   /** Opens and retargets PRs, and reads their merges and CI: gh on GitHub, the REST API on Bitbucket. */
-  forge?: Pick<Forge, 'pr' | 'open' | 'retarget'> & Partial<Pick<Forge, 'merge' | 'mainBranch'>>
+  forge?: Pick<Forge, 'pr' | 'open' | 'retarget'> & Partial<Pick<Forge, 'merge' | 'mainBranch' | 'comments' | 'reply'>>
   /** How long a repo's lanes must hold still before its integration check runs; INTEGRATION_SETTLE_MS by default. */
   integrationSettleMs?: number
   /** Kills what ticket tiles leave behind (Settings reapOrphans); none in tests. */
@@ -138,7 +138,7 @@ const ASK_INSTEAD: Record<Role, string> = {
 }
 const READY_SETTLE_MS = 1500
 /** Notes a closed agent is brought back for: they ask it to answer or to act. */
-const WAKE = new Set(['tell', 'changeRequest', 'peerAnswer', 'leased', 'interfaceChanged', 'amendRejected'])
+const WAKE = new Set(['tell', 'changeRequest', 'peerAnswer', 'leased', 'interfaceChanged', 'amendRejected', 'reviewComments'])
 /** How often tring looks for what ticket tiles left behind, and reads free memory. */
 const REAP_MS = 60_000
 /** Activity is recorded at most this often per PR: hooks fire on every tool call. */
@@ -161,6 +161,10 @@ const MAX_REMINDERS = 2
 /** The phases in which a ticket's agents are at work. */
 const AT_WORK = new Set(['planning', 'building', 'integrating'])
 const FORGE_MS = 2 * 60_000
+/** How often tring looks whether a PR's comments are due a read (readComments sets each PR's own pace). */
+const COMMENTS_MS = 30_000
+/** How long after a PR is pushed (or opened) its comments are read: reviewers, AI ones above all, answer within it. */
+export const COMMENT_WINDOW_MS = 3 * 60 * 60_000
 /** PR statuses in order, for a ticket's percentage. */
 const RANKS = ['planned', 'coding', 'tests-passing', 'in-review', 'review-clean', 'pushed', 'merged']
 /**
@@ -197,13 +201,16 @@ export class WorkflowRunner implements WorkflowTools {
   private lastTick = 0
   private lastFetch = 0
   private lastForge = 0
+  private lastComments = 0
+  /** When each PR's comments were last read, by ticket, PR and push: in memory, so a restart reads each once at once. */
+  private readonly commentReads = new Map<string, number>()
   /** Free memory as last read (memory.ts), and when; the reaper's last look. */
   private mem: Memory | null = null
   private lastMem = 0
   private lastReap = 0
   /** Each repo's base head as last told to the engine, by `ticket:repo`: a fetch that finds it unchanged says nothing. */
   private readonly baseHeads = new Map<string, string>()
-  private readonly forge: Pick<Forge, 'pr' | 'open' | 'retarget'> & Partial<Pick<Forge, 'merge' | 'mainBranch'>>
+  private readonly forge: Pick<Forge, 'pr' | 'open' | 'retarget'> & Partial<Pick<Forge, 'merge' | 'mainBranch' | 'comments' | 'reply'>>
 
   constructor(private readonly d: RunnerDeps) {
     this.forge = d.forge ?? new Forge()
@@ -978,6 +985,13 @@ export class WorkflowRunner implements WorkflowTools {
       this.lastForge = this.now
       for (const t of active) await this.readForge(t)
     }
+    if (this.now - this.lastComments >= COMMENTS_MS) {
+      this.lastComments = this.now
+      // A done ticket too: a comment that comes after its PR merged reopens it for a follow-up.
+      for (const t of this.d.store.list().filter((x) => !x.archived && (x.phase === 'building' || x.phase === 'integrating' || x.phase === 'done'))) {
+        await this.readComments(t)
+      }
+    }
   }
 
   /**
@@ -1027,6 +1041,28 @@ export class WorkflowRunner implements WorkflowTools {
       if (!merged) continue
       const feature = cardsFor(this.d.store.get(t.id)!).find((x) => x.kind === 'feature')!
       await this.run(t.id, { type: 'action', cardId: feature.id, action: `merged-final:${repoId}` })
+    }
+  }
+
+  /**
+   * Reviewers' comments on each PR, for COMMENT_WINDOW_MS after it was pushed or
+   * opened: every minute at first (an AI reviewer answers within minutes), then
+   * less, a quarter of the time since, at most every 15 minutes. New ones go to
+   * the engine to be triaged; tring's own replies are left out.
+   */
+  async readComments(t: Ticket): Promise<void> {
+    if (!this.forge.comments) return
+    for (const p of t.prs) {
+      if (!p.prUrl || !isPrUrl(p.prUrl) || !p.commentsSince) continue
+      const age = this.now - p.commentsSince
+      if (age > COMMENT_WINDOW_MS) continue
+      const key = `${t.id}:${p.index}:${p.commentsSince}`
+      const last = this.commentReads.get(key)
+      if (last !== undefined && this.now - last < Math.min(15 * 60_000, Math.max(60_000, age / 4))) continue
+      this.commentReads.set(key, this.now)
+      const all = await this.forge.comments(p.prUrl).catch(() => null)
+      const theirs = (all ?? []).filter((c) => !c.text.trimStart().startsWith(REPLY_PREFIX.trim()))
+      if (theirs.length) await this.run(t.id, { type: 'prComments', pr: p.index, comments: theirs })
     }
   }
 
@@ -1171,6 +1207,7 @@ export class WorkflowRunner implements WorkflowTools {
             reviewSlot: this.recordFor(t.id, 'reviewer', x.index)?.slot ?? null,
             waitingOn: ((n) => n === null ? null : localKeyOf(t, n))(waitingOn(t, x.index)),
             ...(p?.followUp ? { followUp: true } : {}),
+            comments: commentSummary(t, x.index),
           }
         }),
       })),
@@ -1423,6 +1460,35 @@ export class WorkflowRunner implements WorkflowTools {
         const notice = await this.run(t.id, { type: 'quirk', repo, text: str('quirk'), by: r.role, ...(r.pr !== null ? { pr: r.pr } : {}) })
         if (notice && notice !== 'already known') throw new ToolError(notice)
         return notice === 'already known' ? 'Already known; thank you.' : 'Recorded: every agent in this repo sees it in its handoff from now on.'
+      }
+      case 'reply_review_comment': {
+        const id = Number(args['id'])
+        const outcome = str('outcome')
+        const text = str('text')
+        if (outcome !== 'fixed' && outcome !== 'replied' && outcome !== 'ask_user') throw new ToolError('outcome is fixed, replied or ask_user')
+        if (!text) throw new ToolError(outcome === 'ask_user' ? 'text: the question for the user' : outcome === 'fixed' ? 'text: what changed' : 'text: why nothing changes')
+        const mine = (t.comments ?? []).filter((x) => x.by === r.pr && x.status === 'open')
+        const c = (t.comments ?? []).find((x) => x.id === id && x.by === r.pr)
+        if (!c) throw new ToolError(`no review comment #${args['id']} is yours to answer${mine.length ? `; yours: ${mine.map((x) => `#${x.id}`).join(', ')}` : ''}`)
+        if (c.status !== 'open') throw new ToolError(`#${id} is ${c.status === 'asked' ? 'waiting for the user' : `already ${c.status}`}`)
+        const pr = prOf(t, r.pr!)!
+        const commit = str('commit')
+        if (outcome === 'fixed') {
+          if (!/^[0-9a-f]{7,64}$/i.test(commit)) throw new ToolError('fixed needs commit: the sha of the commit that fixes it')
+          if (pr.worktree && !await this.d.git.contains(pr.worktree, 'HEAD', commit)) throw new ToolError(`${commit} is not on your branch ${pr.branch}: commit the fix there first`)
+        }
+        if (outcome !== 'ask_user') {
+          if (!this.forge.reply) throw new ToolError('tring cannot post on this forge')
+          const where = pr.index !== c.pr ? ` on ${pr.branch} (follow-up PR ${localKeyOf(t, pr.index)})` : ''
+          const up = !!pr.pushedSha && pr.pushedSha.startsWith(commit.toLowerCase())
+          const body = outcome === 'fixed'
+            ? `${REPLY_PREFIX}Fixed in ${commit.slice(0, 8)}${where}${up ? '' : ', pushed once it is reviewed and tested'}. ${text}`
+            : `${REPLY_PREFIX}${text}`
+          const err = await this.forge.reply(c.url, c.id, body, c.file !== null)
+          if (err) throw new ToolError(`tring could not post the reply: ${err}. Try again in a while.`)
+        }
+        return say(await this.run(t.id, { type: 'commentAnswered', pr: r.pr!, id, outcome: outcome === 'ask_user' ? 'ask' : outcome, text, ...(commit ? { commit } : {}) }),
+          outcome === 'ask_user' ? 'Asked the user on the ticket\'s card; their answer is typed to you. Carry on with the rest.' : `Posted on the PR (${c.url}).`)
       }
       case 'record_decision':
         return say(await this.run(t.id, { type: 'decision', pr: r.pr!, decision: str('decision'), why: str('why') }),
@@ -1687,6 +1753,7 @@ export class WorkflowRunner implements WorkflowTools {
           p.work !== 'idle' && p.work, p.reviewing && 'reviewing', p.flags.needsRestack && 'needs restack', p.paused && 'paused',
           p.flags.failing && 'failing', p.flags.baseFailing && 'base failing', p.flags.blocked && `blocked: ${cut(p.flags.blocked, 80)}`,
           waitingOn(t, p.index) !== null && `waits on ${localKeyOf(t, waitingOn(t, p.index)!)}`,
+          p.followUp && 'follow-up', commentSummary(t, p.index),
         ].filter(Boolean).join(', ')
         const title = cut(t.plan?.prs.find((x) => x.index === p.index)?.title ?? '', 48)
         return `${p.index} ${title} — ${p.status} · ${(p.headSha ?? '-').slice(0, 8)}${flags ? ` · ${flags}` : ''}` +
@@ -1721,6 +1788,9 @@ export class WorkflowRunner implements WorkflowTools {
       ...(findings.length ? [`Findings (review round ${p.review!.round}):`, ...findings.map((f) =>
         `- ${f.id} [${f.severity}${f.holds ? ', holds' : ''}]${f.file ? ` ${f.file}${f.line ? `:${f.line}` : ''}` : ''} ${f.summary} — ${typeof f.resolution === 'string' ? f.resolution : JSON.stringify(f.resolution)}`)] : ['No findings.']),
       ...t.decisions.filter((d) => d.pr === index).map((d) => `Decided: ${d.decision} (${d.why})`),
+      ...((t.comments ?? []).some((c) => c.pr === index) ? [`Review comments: ${commentSummary(t, index)}`, ...(t.comments ?? []).filter((c) => c.pr === index).map((c) =>
+        `- #${c.id} ${c.author}${c.file ? ` ${c.file}${c.line ? `:${c.line}` : ''}` : ''}: ${c.text.replace(/\s+/g, ' ').slice(0, 160)} — ${c.status}` +
+        `${c.by !== index ? ` (by ${localKeyOf(t, c.by)})` : ''}${c.commit ? ` in ${c.commit.slice(0, 8)}` : ''}${c.question ? `; asks: ${c.question}` : ''}`)] : []),
       'Log:',
       ...t.log.filter((e) => e.pr === index).slice(-40).map((e) => `- ${new Date(e.at).toISOString().slice(0, 16).replace('T', ' ')} ${e.who}: ${e.text}`),
     ].join('\n')
@@ -1832,6 +1902,9 @@ export class WorkflowRunner implements WorkflowTools {
       route: () => [cards.find((c) => c.kind === 'integration' && c.actions.some((a) => a.id === `route:${pr}`)), `route:${pr}`],
       retry: () => [cards.find((c) => c.kind === 'integration' && c.repo === args['repo']), 'retry'],
       accept: () => [cards.find((c) => c.kind === 'integration' && c.repo === args['repo']), 'accept'],
+      // A review comment the agent asked the user about: fix it, answer it (text), or leave it.
+      ...Object.fromEntries(['comment-fix', 'comment-reply', 'comment-leave'].map((a) => [a, (): [typeof cards[number] | undefined, string] =>
+        [cards.find((c) => c.kind === 'comment' && c.id.endsWith(`:comment:${args['comment']}`)), `${a}:${args['comment']}`]])),
     }
     // Push as a manual override: tring pushes what is ready even without a built card.
     if ((action === 'push' || action === 'push-stack') && !built) {

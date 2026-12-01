@@ -282,6 +282,8 @@ export interface TicketView {
       waitingOn?: string | null
       /** A follow-up PR, made after the ticket (or its lane) was done. */
       followUp?: boolean
+      /** Its PR's review comments, e.g. "2 review comments: 1 fixed, 1 replied". */
+      comments?: string | null
     }>
   }>
 }
@@ -398,6 +400,38 @@ export interface StackPr {
    * Ticket.followUps, which lists problems found already on the base.
    */
   followUp?: { of: number | null; text: string; at: number } | null
+  /** When it was last pushed (or its PR opened): its PR's comments are read for a while after (runner readComments). */
+  commentsSince?: number | null
+}
+
+/**
+ * A comment a reviewer (often an AI reviewer) left on one of the ticket's PRs,
+ * and what became of it. Kept for the ticket's life: a comment id here is never
+ * triaged again, across restarts too.
+ */
+export interface ReviewComment {
+  /** The forge's id for it. */
+  id: number
+  /** The PR (lane) it was left on, and that PR's URL, where the reply goes. */
+  pr: number
+  url: string
+  author: string
+  text: string
+  file: string | null
+  line: number | null
+  /** When tring first saw it. */
+  at: number
+  /**
+   * open: an agent is triaging it; fixed / replied: answered on the PR; asked:
+   * the agent could not call it, so it waits for the user (a card); left: the user said leave it.
+   */
+  status: 'open' | 'fixed' | 'replied' | 'asked' | 'left'
+  /** The PR whose agent triages it: its own, or a follow-up once it merged. */
+  by: number
+  /** The agent's question for the user, while asked. */
+  question?: string
+  /** The commit that fixed it. */
+  commit?: string
 }
 
 /**
@@ -546,6 +580,8 @@ export interface Ticket {
   quirks?: Array<{ repo: string; text: string; by: string; at: number }>
   /** What would start now but waits for room (the ticket's agents, or tring's limits across tickets): shown "queued". */
   queued?: { prs: number[]; repos: string[] } | null
+  /** Reviewers' comments on its PRs, each triaged once. */
+  comments?: ReviewComment[]
 }
 
 export const BRANCH_KINDS = ['feature', 'bugfix', 'hotfix'] as const

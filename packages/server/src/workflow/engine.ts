@@ -114,6 +114,10 @@ export type EngineEvent =
   | { type: 'prOpened'; pr: number; url: string; into: string }
   /** tring merged a lane's PR (into the PR below: its branch is at `head` now), or could not (error). */
   | { type: 'laneMerged'; pr: number; into: number | null; head?: string | null; error?: string }
+  /** What the forge has of a PR's comments now (tring's own replies left out): the new ones are triaged. */
+  | { type: 'prComments'; pr: number; comments: PrCommentIn[] }
+  /** An agent answered a review comment: tring posted its reply (fixed, replied), or it asks the user. */
+  | { type: 'commentAnswered'; pr: number; id: number; outcome: 'fixed' | 'replied' | 'ask'; text: string; commit?: string }
   | { type: 'tileClosed'; role: 'coder'; pr: number }
   | { type: 'activity'; pr: number }
   /**
@@ -123,6 +127,9 @@ export type EngineEvent =
    */
   | { type: 'resumed'; prs?: number[]; newTab?: boolean }
   | { type: 'tick' }
+
+/** A comment on a PR as the forge has it. */
+export interface PrCommentIn { id: number; author: string; text: string; file: string | null; line: number | null }
 
 export type IntegrationResult =
   /** commits: a single PR's, one per unit, as assembled. */
@@ -175,6 +182,8 @@ export type Note =
   | { kind: 'lowerMoved'; lower: number; from: string; to: string }
   | { kind: 'nudge' }
   | { kind: 'tell'; text: string }
+  /** New review comments on `on`'s PR (`url`), to triage. */
+  | { kind: 'reviewComments'; url: string; on: number; comments: PrCommentIn[]; merged: boolean }
   | { kind: 'changeRequest'; from: number; what: string; id?: string; files?: string[] }
   /** The answer to a PR's request_change, from the owner's agent or from tring while the owner was away. */
   | { kind: 'peerAnswer'; from: number; outcome: 'done' | 'leased' | 'declined'; files: string[]; note: string; by: 'owner' | 'tring' }
@@ -382,8 +391,8 @@ export function step(ticket: Ticket, event: EngineEvent, env: EngineEnv): StepRe
 
 /** Mutates `t` for one event and adds commands; a string means "refused, nothing changed". */
 function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): string | null {
-  // A done ticket still takes the user's words: they reopen it for a follow-up PR (tell).
-  if ((t.phase === 'abandoned' || t.phase === 'done') && e.type !== 'tick' && !(t.phase === 'done' && e.type === 'tell')) {
+  // A done ticket still takes the user's words and its PRs' late review comments: they reopen it for a follow-up PR.
+  if ((t.phase === 'abandoned' || t.phase === 'done') && e.type !== 'tick' && !(t.phase === 'done' && (e.type === 'tell' || e.type === 'prComments'))) {
     return e.type === 'action' && e.action === 'cleanup' ? 'clean up from its dialog' : `the ticket is ${t.phase}`
   }
   switch (e.type) {
@@ -578,6 +587,8 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       pr.mergeFailed = null
       pr.flags.repush = false
       if (e.url) pr.prUrl = e.url
+      // A reviewer (often an AI) comments within minutes of a PR or a push: read its comments for a while.
+      pr.commentsSince = env.now
       log(t, env, pr.index, 'tring', `pushed ${pr.branch} (${e.sha.slice(0, 8)})${e.url ? (e.byHand ? `; open its PR: ${e.url}` : `: ${e.url}`) : ''}`)
       if (pr.coder) out.push({ do: 'closeCoder', pr: pr.index })
       return null
@@ -588,6 +599,7 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       if (!pr || pr.status === 'merged') return `no PR ${e.pr} to open`
       if (pr.prUrl === e.url) return 'unchanged'
       pr.prUrl = e.url
+      pr.commentsSince = env.now
       log(t, env, pr.index, 'tring', `its PR into \`${e.into}\`: ${e.url}`)
       return null
     }
@@ -722,11 +734,47 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       pr.restack = null
       log(t, env, pr.index, e.into != null ? 'tring' : 'user', e.into != null ? `merged into ${keyOf(t, e.into)}` : 'merged')
       if (pr.coder) out.push({ do: 'closeCoder', pr: pr.index })
+      // Comments its agent was still triaging: its tile closes, so a follow-up takes them on.
+      const left = (t.comments ?? []).filter((c) => c.by === pr.index && c.status === 'open')
+      if (left.length && pr.prUrl) {
+        const by = triage(t, pr, pr.prUrl, left.map(({ id, author, text, file, line }) => ({ id, author, text, file, line })), env, out)
+        for (const c of left) c.by = by
+      }
       for (const c of childrenOf(t, pr.index)) {
         if (c.status === 'merged' || !c.worktree) continue
         c.restack = { from: pr.headSha ?? c.baseSha ?? '', approved: env.settings.autoRestack === 'auto', deferred: false }
       }
       landed(t, out)
+      return null
+    }
+
+    case 'prComments': {
+      const pr = prOf(t, e.pr)
+      if (!pr?.prUrl) return `${keyOf(t, e.pr)} has no PR on the forge`
+      const url = pr.prUrl
+      const known = new Set((t.comments ?? []).filter((c) => c.url === url).map((c) => c.id))
+      const fresh = e.comments.filter((c) => !known.has(c.id) && c.text.trim())
+      if (!fresh.length) return 'unchanged'
+      const by = triage(t, pr, url, fresh, env, out)
+      t.comments = [...(t.comments ?? []), ...fresh.map((c) => ({ ...c, pr: pr.index, url, at: env.now, status: 'open' as const, by }))]
+      log(t, env, pr.index, 'tring', `${fresh.length} new review comment(s) on its PR from ${[...new Set(fresh.map((c) => c.author))].join(', ')}: ` +
+        `${by === pr.index ? 'its agent triages them' : `${keyOf(t, by)} triages them (it merged before they came)`}`)
+      return null
+    }
+
+    case 'commentAnswered': {
+      const c = (t.comments ?? []).find((x) => x.id === e.id && x.by === e.pr)
+      if (!c) return `no review comment #${e.id} is ${keyOf(t, e.pr)}'s to answer`
+      if (c.status !== 'open') return `review comment #${e.id} is ${c.status === 'asked' ? 'waiting for the user' : `already ${c.status}`}`
+      const text = e.text.trim()
+      if (!text) return 'say what you did, or what the user should decide'
+      c.status = e.outcome === 'ask' ? 'asked' : e.outcome
+      if (e.outcome === 'ask') c.question = text
+      if (e.commit) c.commit = e.commit
+      const who = prOf(t, e.pr)
+      if (who) who.lastActivity = env.now
+      log(t, env, c.pr, 'coder', e.outcome === 'ask' ? `asks the user about ${c.author}'s comment #${c.id}: ${text}`
+        : `${e.outcome === 'fixed' ? `fixed ${c.author}'s comment #${c.id}${e.commit ? ` in ${e.commit.slice(0, 8)}` : ''}` : `replied to ${c.author}'s comment #${c.id}`}: ${text}`)
       return null
     }
 
@@ -885,6 +933,7 @@ function report(t: Ticket, e: Extract<EngineEvent, { type: 'report' }>, env: Eng
       if (pr.work !== 'pushing') return 'no push was asked for'
       pr.status = 'pushed'
       pr.prUrl = e.url
+      pr.commentsSince = env.now
       pr.pushAllowed = false
       pr.work = 'idle'
       pr.flags.repush = false
@@ -1215,6 +1264,36 @@ function act(t: Ticket, e: Extract<EngineEvent, { type: 'action' }>, env: Engine
       t.integration[card.repo!]!.conflict = null
       log(t, env, null, 'user', `run the ${card.repo} integration check again`)
       return null
+    case 'comment-fix':
+    case 'comment-reply':
+    case 'comment-leave': {
+      const c = (t.comments ?? []).find((x) => x.id === Number(arg) && x.status === 'asked')
+      if (!c) return 'that comment is already answered'
+      if (verb === 'comment-leave') {
+        c.status = 'left'
+        log(t, env, c.pr, 'user', `left ${c.author}'s comment #${c.id} as it is`)
+        landed(t, out)
+        return null
+      }
+      c.status = 'open'
+      const what = verb === 'comment-fix'
+        ? `The user says fix ${c.author}'s review comment #${c.id}. Make the change, commit, run the tests and report tests_passing, then ` +
+          `answer it with reply_review_comment (id ${c.id}, outcome "fixed", the commit and what changed).`
+        : `The user says answer ${c.author}'s review comment #${c.id} with: ${text}\nPost it with reply_review_comment (id ${c.id}, outcome "replied").`
+      log(t, env, c.pr, 'user', verb === 'comment-fix' ? `fix ${c.author}'s comment #${c.id}` : `answer ${c.author}'s comment #${c.id}: ${text}`)
+      const to = prOf(t, c.by)
+      if (to && to.status !== 'merged') {
+        to.lastActivity = env.now
+        out.push({ do: 'note', pr: to.index, note: { kind: 'tell', text: what } })
+        return null
+      }
+      // Its agent's PR merged since: a follow-up takes it on.
+      const lane = prOf(t, c.pr)!
+      c.by = triage(t, lane, c.url, [{ id: c.id, author: c.author, text: c.text, file: c.file, line: c.line }], env, out)
+      out.push({ do: 'note', pr: c.by, note: { kind: 'tell', text: what } })
+      return null
+    }
+
     case 'accept': {
       const i = t.integration[card.repo!]!
       i.status = 'passing'
@@ -1401,8 +1480,9 @@ function closeIdle(t: Ticket, env: EngineEnv, out: Command[]): void {
     if (!p.coder || p.work !== 'idle' || p.reviewing || p.restack || p.changes?.length || p.flags.blocked) continue
     if (p.status !== 'review-clean' && p.status !== 'pushed') continue
     if (fixRequestsFor(t, p.index).length || waitingOn(t, p.index) !== null) continue
-    // An owner with a request to answer stays up to answer it.
+    // An owner with a request to answer stays up to answer it; so does an agent triaging review comments.
     if (t.requests?.some((r) => r.to === p.index && r.status === 'open')) continue
+    if (t.comments?.some((c) => c.by === p.index && c.status === 'open')) continue
     if (env.now - p.lastActivity < IDLE_CLOSE_MS) continue
     out.push({ do: 'closeCoder', pr: p.index })
     log(t, env, p.index, 'tring', `closed its idle agent to free memory; it is resumed when it has work`)
@@ -1696,7 +1776,7 @@ export interface CardAction {
 
 export interface CardSpec {
   id: string
-  kind: 'plan' | 'finding' | 'review' | 'restack' | 'blocked' | 'push' | 'amendment' | 'feature' | 'integration' | 'ask' | 'built' | 'stalled' | 'pushed'
+  kind: 'plan' | 'finding' | 'review' | 'restack' | 'blocked' | 'push' | 'amendment' | 'feature' | 'integration' | 'ask' | 'built' | 'stalled' | 'pushed' | 'comment'
   prIndex?: number
   /** An ask card's planning question (InterviewQuestion.n). */
   question?: number
@@ -1854,6 +1934,22 @@ export function cardsFor(t: Ticket): CardSpec[] {
       })
     }
   }
+  for (const c of (t.comments ?? []).filter((x) => x.status === 'asked')) {
+    cards.push({
+      id: `${t.id}:comment:${c.id}`, kind: 'comment', prIndex: c.pr,
+      title: `${keyOf(t, c.pr)}: ${c.author}'s review comment needs your call`,
+      body: [
+        `${c.author}${c.file ? ` on ${c.file}${c.line ? `:${c.line}` : ''}` : ''} (${c.url}):`, '',
+        ...c.text.split('\n').map((l) => `> ${l}`), '',
+        `${keyOf(t, c.by)}'s agent asks: ${c.question ?? ''}`,
+      ].join('\n'),
+      actions: [
+        { id: `comment-fix:${c.id}`, label: 'Fix it', primary: true },
+        { id: `comment-reply:${c.id}`, label: 'Reply…', needsText: true },
+        { id: `comment-leave:${c.id}`, label: 'Leave it' },
+      ],
+    })
+  }
   for (const [repo, i] of Object.entries(t.integration)) {
     const units = unitsIn(t, repo)
     if (i.status === 'failing') {
@@ -1944,7 +2040,7 @@ function featureCard(t: Ticket): CardSpec {
     ...(t.stall?.reasons?.length ? ['Stalled: its card says why.'] : []),
     ...Object.entries(c).map(([k, v]) => `${v === true ? '✅' : v === false ? '⬜' : '❔'} ${k}`),
     ...t.prs.map((p) => `- ${t.localKey}-${p.index} ${plannedOf(t, p)?.title ?? ''}: ${p.status}${p.flags.needsRestack ? ' ⟳' : ''}` +
-      `${p.flags.blocked ? ' ⚠' : ''}${p.paused ? ' ⏸' : ''}`),
+      `${p.flags.blocked ? ' ⚠' : ''}${p.paused ? ' ⏸' : ''}${commentSummary(t, p.index) ? ` · ${commentSummary(t, p.index)}` : ''}`),
     ...(t.followUps.length
       ? ['', 'Follow-ups (already on the base; nothing holds for them):', ...t.followUps.map((f) => `- ${t.localKey}-${f.pr}: ${f.summary}`)]
       : []),
@@ -2252,6 +2348,8 @@ function builtBody(t: Ticket): string {
 /** Every unit merged, and every final PR: the ticket is done. */
 function landed(t: Ticket, out: Command[]): void {
   if (!t.prs.every((p) => p.status === 'merged')) return
+  // A review comment waiting for the user's call keeps it open: its card says what.
+  if (t.comments?.some((c) => c.status === 'asked')) return
   if (Object.values(t.combined).some((c) => c.status !== 'merged')) return
   t.phase = 'done'
   out.push({ do: 'closeAll' })
@@ -2355,6 +2453,40 @@ function findFinding(t: Ticket, id: string): { f: Finding; pr: StackPr } | undef
 function defaultBranch(t: Ticket, p: PlannedPr): string {
   const slug = p.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'pr'
   return `${t.branchKind ?? 'feature'}/${t.localKey}-${p.index}-${slug}`
+}
+
+/* ---------- reviewers' comments on the ticket's PRs ---------- */
+
+/**
+ * Hands new review comments on `pr`'s PR to an agent to triage: its own while
+ * it is open; once it has merged, the lane's open follow-up, or a new one (which
+ * reopens a done ticket). Returns the PR whose agent has them.
+ */
+function triage(t: Ticket, pr: StackPr, url: string, comments: PrCommentIn[], env: EngineEnv, out: Command[]): number {
+  let by = pr.index
+  if (pr.status === 'merged') {
+    const open = t.prs.filter((p) => p.followUp && p.status !== 'merged' && p.followUp.of === pr.index).pop()
+    if (open) by = open.index
+    else {
+      followUp(t, pr, `Triage the review comments on ${keyOf(t, pr.index)}'s PR that came after it merged\n\n` +
+        'They are in the message before this one: fix the real issues here, answer each with reply_review_comment.', env)
+      by = t.prs.at(-1)!.index
+    }
+  }
+  const to = prOf(t, by)!
+  to.lastActivity = env.now
+  out.push({ do: 'note', pr: by, note: { kind: 'reviewComments', url, on: pr.index, comments, merged: pr.status === 'merged' } })
+  return by
+}
+
+/** A PR's review comments in a few words, for its lane: "2 review comments: 1 fixed, 1 replied". */
+export function commentSummary(t: Ticket, index: number): string | null {
+  const cs = (t.comments ?? []).filter((c) => c.pr === index)
+  if (!cs.length) return null
+  const n = (st: string): number => cs.filter((c) => c.status === st).length
+  const parts = [[n('fixed'), 'fixed'], [n('replied'), 'replied'], [n('asked'), 'waiting on you'], [n('open'), 'being triaged'], [n('left'), 'left as is']]
+    .filter(([k]) => (k as number) > 0).map(([k, w]) => `${k} ${w}`)
+  return `${cs.length} review comment${cs.length === 1 ? '' : 's'}: ${parts.join(', ')}`
 }
 
 /* ---------- follow-ups: the user's words after a lane (or the ticket) is done ---------- */

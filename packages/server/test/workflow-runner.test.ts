@@ -1645,3 +1645,81 @@ describe('WorkflowRunner: follow-ups after the ticket is done', () => {
     await expect(r.runner.ticketAction({ ticket: 'CHV-9', action: 'tell' })).rejects.toThrow(/tell needs text/)
   })
 })
+
+describe('WorkflowRunner: reviewers\' comments', () => {
+  const URL = 'https://bitbucket.org/matogen/api/pull-requests/7'
+  async function withComments(contains = true) {
+    let reads = 0
+    const replies: Array<{ url: string; id: number; text: string; inline: boolean }> = []
+    let comments = [
+      { id: 5, author: 'Matthias', text: 'Missing null check', file: 'db/orders.sql', line: 3 },
+      { id: 6, author: 'Ruan', text: '🤖 tring: an earlier reply of tring\'s', file: null, line: null },
+    ]
+    const forge = {
+      pr: async () => null, open: async () => ({ error: 'no' }), retarget: async () => null,
+      comments: async () => { reads++; return comments },
+      reply: async (url: string, id: number, text: string, inline: boolean) => { replies.push({ url, id, text, inline }); return null },
+    }
+    const r = await rig(fakeGit({ contains: async () => contains, landed: async () => false }), forge as never)
+    await r.runner.startTicket({ key: 'CHV-9', title: 'Orders', text: 'show orders', source: 'goby', repos: [{ path: ROOT }] })
+    await new Promise((res) => setTimeout(res, 50))
+    await r.as('CHV-9 planner')('submit_plan', { plan })
+    await r.runner.act(r.ticket().id, cardsFor(r.ticket()).find((c) => c.kind === 'plan')!.id, 'approve')
+    await new Promise((res) => setTimeout(res, 50))
+    await r.store.update(r.ticket().id, (t) => { const p = t.prs[0]!; p.status = 'pushed'; p.prUrl = URL; p.pushedSha = 'a1'; p.commentsSince = 1_000_000 })
+    return { r, replies, reads: () => reads, set: (c: typeof comments) => { comments = c } }
+  }
+
+  it('reads a pushed PR\'s comments every minute at first, hands the new ones to its agent, and never its own replies', async () => {
+    const x = await withComments()
+    await x.r.runner.pump()
+    expect(x.reads()).toBe(1)
+    expect(x.r.ticket().comments).toEqual([expect.objectContaining({ id: 5, pr: 1, by: 1, status: 'open', author: 'Matthias' })])
+    // Queued for its agent, behind what it already had.
+    await new Promise((res) => setTimeout(res, 50))
+    const queued = [...(x.r.runner as unknown as { queues: Map<string, string[]> }).queues.values()].flat().join('\n')
+    expect(queued).toMatch(/A reviewer commented on CHV-9-1's PR \(https:\/\/bitbucket\.org\/matogen\/api\/pull-requests\/7\)[\s\S]*Triage each one critically[\s\S]*#5 by Matthias on db\/orders\.sql:3:\n {4}Missing null check/)
+    expect(queued).not.toContain('an earlier reply of tring')
+    // Not again within the minute; again after it, and nothing new is handed twice.
+    x.r.advance(30_000)
+    await x.r.runner.pump()
+    expect(x.reads()).toBe(1)
+    x.r.advance(40_000)
+    await x.r.runner.pump()
+    expect(x.reads()).toBe(2)
+    expect(x.r.ticket().comments).toHaveLength(1)
+    // Long after the push: no more reads until it is pushed again.
+    x.r.advance(4 * 60 * 60_000)
+    await x.r.runner.pump()
+    expect(x.reads()).toBe(2)
+  })
+
+  it('posts the agent\'s answers marked as tring\'s, checks a fix is on its branch, and puts a question to the user on a card', async () => {
+    const x = await withComments(false)
+    await x.r.runner.pump()
+    const coder = x.r.as('CHV-9-1')
+    await expect(coder('reply_review_comment', { id: 5, outcome: 'fixed', text: 'added it', commit: 'abc1234' })).rejects.toThrow(/abc1234 is not on your branch/)
+    await expect(coder('reply_review_comment', { id: 99, outcome: 'replied', text: 'x' })).rejects.toThrow(/no review comment #99 is yours to answer; yours: #5/)
+    expect(await coder('reply_review_comment', { id: 5, outcome: 'replied', text: 'The column is NOT NULL already.' })).toMatch(/Posted on the PR/)
+    expect(x.replies).toEqual([{ url: URL, id: 5, text: '🤖 tring: The column is NOT NULL already.', inline: true }])
+    expect(x.r.ticket().comments![0]!.status).toBe('replied')
+    expect(x.r.runner.ticketViews()[0]!.repos[0]!.prs[0]!.comments).toBe('1 review comment: 1 replied')
+    // A new one the agent cannot call: a card, nothing posted.
+    x.set([{ id: 8, author: 'Matthias', text: 'Split this table?', file: null, line: null }])
+    x.r.advance(5 * 60_000)
+    await x.r.runner.pump()
+    expect(await coder('reply_review_comment', { id: 8, outcome: 'ask_user', text: 'Split orders into two tables?' })).toMatch(/Asked the user/)
+    expect(x.replies).toHaveLength(1)
+    expect(cardsFor(x.r.ticket()).find((c) => c.kind === 'comment')).toMatchObject({ title: 'CHV-9-1: Matthias\'s review comment needs your call' })
+    expect(await x.r.runner.ticketAction({ ticket: 'CHV-9', action: 'comment-reply', comment: 8, text: 'No, keep one table' })).toMatch(/Done/)
+    expect(x.r.ticket().comments!.find((c) => c.id === 8)!.status).toBe('open')
+  })
+
+  it('says a fix is fixed in its commit, and that it goes up once reviewed', async () => {
+    const x = await withComments(true)
+    await x.r.runner.pump()
+    await x.r.as('CHV-9-1')('reply_review_comment', { id: 5, outcome: 'fixed', text: 'Added the null check.', commit: 'abc12345ff' })
+    expect(x.replies[0]!.text).toBe('🤖 tring: Fixed in abc12345, pushed once it is reviewed and tested. Added the null check.')
+    expect(x.r.ticket().comments![0]).toMatchObject({ status: 'fixed', commit: 'abc12345ff' })
+  })
+})
