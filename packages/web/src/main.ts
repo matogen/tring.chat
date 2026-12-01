@@ -683,6 +683,7 @@ function paintTile(tile: HTMLElement, s: SessionInfo | undefined): void {
  * deliberately spawns a plain shell — offers that command as a one-key re-run.
  */
 function respawnAction(s: SessionInfo): { label: string; title: string } | null {
+  if (s.parked) return { label: '\u263e', title: 'Parked to free memory: open it, or click here, and Claude Code comes back in the same conversation' }
   if (s.status === 'exited') {
     return {
       label: '\u21bb',

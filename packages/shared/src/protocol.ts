@@ -36,6 +36,8 @@ export interface SessionInfo {
   status: SessionStatus
   since: number
   exitCode: number | null
+  /** Its idle Claude Code was ended to free memory; looking at the tile brings it back (--resume). */
+  parked?: boolean
 }
 
 export interface ProjectInfo {

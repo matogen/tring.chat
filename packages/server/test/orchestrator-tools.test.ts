@@ -200,6 +200,17 @@ describe('send_prompt', () => {
     sessions[0]!.write = (d: string) => { wrote.push(d) }
     expect(await live.call('send_prompt', { session: 'a', text: 'again' })).toMatch(/did not show it took the prompt after three Enters/)
   })
+  it('brings a parked tile\'s Claude Code back, then types the prompt into it', async () => {
+    // Claude Code takes a few polls to come back.
+    let polls = 0
+    const s0 = sessions[0]! as typeof sessions[0] & { parked?: unknown; unpark?: () => boolean; agentUp?: () => boolean }
+    s0.parked = { id: 'conv', cwd: '/repo' }
+    s0.unpark = () => { s0.parked = null; return true }
+    s0.agentUp = () => ++polls > 2
+    await tools.call('send_prompt', { session: 'a', text: 'carry on' })
+    expect(s0.parked).toBeNull()
+    expect(sessions[0]!.typed).toEqual(['carry on'])
+  })
   it('refuses an exited tile', async () => {
     sessions[0]!.tracker.status = 'exited'
     await expect(tools.call('send_prompt', { session: 'a', text: 'x' })).rejects.toThrow(/exited/)

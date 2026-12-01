@@ -38,7 +38,8 @@ import { WorkflowSettingsStore } from './workflow/settings.ts'
 import { TicketStore } from './workflow/tickets.ts'
 import { StackGit } from './workflow/git.ts'
 import { Forge, bitbucketCreds, bitbucketCredsOrGit } from './workflow/forge.ts'
-import { Reaper } from './workflow/reaper.ts'
+import { claudeUnder, killTree, listProcesses, Reaper } from './workflow/reaper.ts'
+import { Parker } from './parking.ts'
 import { readMemory } from './workflow/memory.ts'
 import { WorkflowRunner } from './workflow/runner.ts'
 import type { Limit } from './usage.ts'
@@ -406,6 +407,20 @@ async function main(): Promise<void> {
   // is refused here never gets to send a `hello` at all.
   const wss = new WebSocketServer({ server, verifyClient: upgradeGuard(sameOrigin) })
   const hub = new Hub({ pm, token, inbox, auto, agent, workflow: runner })
+  // Idle Claude Code tiles parked to free memory, once a minute (parking.ts).
+  const parker = new Parker({
+    sessions: () => pm.list().flatMap((p) => p.sessions).map((i) => pm.findSession(i.id)).filter((x): x is NonNullable<typeof x> => !!x),
+    minutes: () => (workflow.get().parkIdleMinutes ?? 30),
+    waitsOnUser: (id) => inbox.list().some((i) => i.sessionId === id && i.kind !== 'reply'),
+    viewed: () => hub.viewed(),
+    driven: (id) => runner.drives(id),
+    claudePid: async (shell) => claudeUnder(await listProcesses(), shell),
+    kill: (pid) => killTree(pid),
+  })
+  setInterval(() => {
+    void parker.sweep().then((ids) => { if (ids.length) console.log(`tring: parked ${ids.length} idle Claude Code tile(s) to free memory`) },
+      (err: Error) => console.warn('tring: parking idle tiles:', err.message))
+  }, 60_000).unref()
   // A ticket's tiles hand back to the runner, so a reply card one of them
   // left (from before this build, or saved across a restart) is dropped.
   const dropDriven = (): void => { inbox.drop((i) => i.kind === 'reply' && runner.drives(i.sessionId)) }

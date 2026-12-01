@@ -1,6 +1,6 @@
 import type { InboxItem, ProjectInfo } from '@tring/shared/protocol'
 import {
-  AGENT_ROLES, EFFORTS, MAX_AGENTS, MIN_AGENTS, MAX_ACTIVE, MIN_ACTIVE, MAX_CHECKS, MIN_CHECKS, STRATEGY_NAMES, type AgentRole, type PrStatus, type RoleModel, type TicketView, type WorkflowSettings,
+  AGENT_ROLES, EFFORTS, MAX_AGENTS, MIN_AGENTS, MAX_ACTIVE, MIN_ACTIVE, MAX_CHECKS, MIN_CHECKS, MAX_PARK_MINUTES, STRATEGY_NAMES, type AgentRole, type PrStatus, type RoleModel, type TicketView, type WorkflowSettings,
 } from '@tring/shared/workflow'
 
 /** What Settings → Workflow shows: pure, so it is tested without a page (workflow-settings.ts draws it). */
@@ -33,6 +33,12 @@ export function workflowControls(s: WorkflowSettings): WorkflowControl[] {
     hint: '"Work on ticket X" opens a tab of agents that plan the ticket as small stacked PRs, ' +
       'build and test each in its own worktree, and have a fresh agent review each before it may push.',
   })]
+  // Any tile, workflow or not.
+  out.push(now({
+    key: 'parkIdleMinutes', kind: 'slider', value: s.parkIdleMinutes, min: 0, max: MAX_PARK_MINUTES, label: 'Park idle Claude tiles after (minutes)',
+    hint: 'An idle Claude Code tile nobody is looking at is ended after this long to free memory (about half a gigabyte each). ' +
+      'Looking at it, typing into it, or the orchestrator sending it a prompt brings it back in the same conversation. 0 never parks.',
+  }))
   if (!s.multiPr) return out
   out.push(
     now({

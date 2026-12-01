@@ -66,12 +66,15 @@ export interface WorkflowSettings {
   closeIdleAgents: boolean
   /** Child processes left behind by a ticket tile whose shell or agent has exited are killed (the process tree). */
   reapOrphans: boolean
+  /** Minutes an idle Claude Code tile (not a ticket's) waits before it is parked to free memory; 0 never. */
+  parkIdleMinutes: number
 }
 
 export const MIN_ACTIVE = 1
 export const MAX_ACTIVE = 32
 export const MIN_CHECKS = 1
 export const MAX_CHECKS = 8
+export const MAX_PARK_MINUTES = 240
 
 export const MIN_AGENTS = 4
 export const MAX_AGENTS = 16
@@ -95,6 +98,7 @@ export const DEFAULT_WORKFLOW: Readonly<WorkflowSettings> = Object.freeze({
   maxChecks: 2,
   closeIdleAgents: true,
   reapOrphans: true,
+  parkIdleMinutes: 30,
 })
 
 /** Whole agents, within the slider's range. */
@@ -134,6 +138,7 @@ export function mergeWorkflow(base: WorkflowSettings, patch: unknown): WorkflowS
     maxChecks: whole(p['maxChecks'], MIN_CHECKS, MAX_CHECKS, base.maxChecks ?? DEFAULT_WORKFLOW.maxChecks),
     closeIdleAgents: typeof p['closeIdleAgents'] === 'boolean' ? p['closeIdleAgents'] : base.closeIdleAgents ?? true,
     reapOrphans: typeof p['reapOrphans'] === 'boolean' ? p['reapOrphans'] : base.reapOrphans ?? true,
+    parkIdleMinutes: whole(p['parkIdleMinutes'], 0, MAX_PARK_MINUTES, base.parkIdleMinutes ?? DEFAULT_WORKFLOW.parkIdleMinutes),
   }
 }
 

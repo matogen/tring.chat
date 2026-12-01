@@ -172,7 +172,7 @@ describe('WorkflowRunner: start_ticket', () => {
     expect(r.pm.projects).toEqual([expect.objectContaining({ name: 'CHV-9 Orders', root: ROOT, active: false })])
     const planner = r.tile('CHV-9 planner')!
     expect(planner.slot).toBe(1)
-    expect(planner.command).toMatch(/^claude --permission-mode auto --settings "[^"]+settings\.json" --mcp-config "[^"]+mcp\.json"$/)
+    expect(planner.command).toMatch(/^claude --permission-mode auto --strict-mcp-config --settings "[^"]+settings\.json" --mcp-config "[^"]+mcp\.json"$/)
     const settings = JSON.parse(await readFile(/--settings "([^"]+)"/.exec(planner.command)![1]!, 'utf8'))
     expect(settings.permissions.deny).toEqual(['Edit', 'Write', 'NotebookEdit'])
     expect(settings.hooks.PreToolUse[0]).toMatchObject({ matcher: 'Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell' })
@@ -188,10 +188,10 @@ describe('WorkflowRunner: start_ticket', () => {
     r.settings.models = { ...r.settings.models, planner: { model: 'opus', effort: 'xhigh' }, coder: { model: 'sonnet', effort: null } }
     await r.runner.startTicket({ key: 'CHV-9', title: 'Orders', text: 'x', source: 'goby', repos: [{ path: ROOT }] })
     await new Promise((res) => setTimeout(res, 50))
-    expect(r.tile('CHV-9 planner')!.command).toMatch(/^claude --permission-mode auto --model opus --effort xhigh --settings /)
+    expect(r.tile('CHV-9 planner')!.command).toMatch(/^claude --permission-mode auto --strict-mcp-config --model opus --effort xhigh --settings /)
     await r.as('CHV-9 planner')('submit_plan', { plan })
     await r.runner.ticketAction({ ticket: 'CHV-9', action: 'approve' })
-    expect(r.tile('CHV-9-1')!.command).toMatch(/^claude --permission-mode auto --model sonnet --settings /)
+    expect(r.tile('CHV-9-1')!.command).toMatch(/^claude --permission-mode auto --strict-mcp-config --model sonnet --settings /)
     expect(r.tile('CHV-9-1')!.command).not.toContain('--effort')
   })
 

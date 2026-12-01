@@ -17,7 +17,7 @@ describe('workflow settings', () => {
   it('starts with the multi-PR workflow off, and its sub-options at their defaults', async () => {
     const { s } = await store()
     expect(s.get()).toEqual({
-      autoMerge: true, maxActiveAgents: 8, maxChecks: 2, closeIdleAgents: true, reapOrphans: true,
+      autoMerge: true, maxActiveAgents: 8, maxChecks: 2, closeIdleAgents: true, reapOrphans: true, parkIdleMinutes: 30,
       multiPr: false,
       requireFreshReview: true,
       autoRestack: 'auto',

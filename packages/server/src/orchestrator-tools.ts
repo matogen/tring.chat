@@ -52,6 +52,10 @@ export interface ToolSession {
   recentText(lines: number): string
   write(data: string): void
   prompted(): void
+  /** Parked to free memory (parking.ts): unpark brings its Claude Code back. */
+  parked?: unknown
+  unpark?(): boolean
+  agentUp?(): boolean
 }
 
 export interface ToolDeps {
@@ -841,6 +845,13 @@ export class OrchestratorTools {
   private async sendPrompt(s: ToolSession, raw: string): Promise<string> {
     const text = cleanPrompt(raw)
     if (!text) throw new ToolError('text is empty')
+    // A tile parked to free memory: its Claude Code comes back first, in its own conversation.
+    if (s.parked && s.unpark?.()) {
+      for (let waited = 0; waited < 60_000 && !(s.agentUp?.() ?? true); waited += 500) await this.sleep(500)
+      if (!(s.agentUp?.() ?? true)) throw new ToolError(`${this.label(s)} was parked to free memory; its Claude Code is coming back but is not up yet. Send it again in a moment.`)
+      // Claude Code draws its UI a moment after it is up.
+      await this.sleep(1500)
+    }
     const why = this.refusal(s)
     if (why) throw new ToolError(why)
     const busy = s.tracker.status === 'busy'

@@ -12,7 +12,7 @@ import { promisify } from 'node:util'
  * under a live tile whose agent is up is left alone, however it got there.
  */
 
-export interface Proc { pid: number; ppid: number; started: string }
+export interface Proc { pid: number; ppid: number; started: string; name?: string }
 
 const run = promisify(execFile)
 
@@ -20,7 +20,7 @@ const run = promisify(execFile)
 export async function listProcesses(platform: NodeJS.Platform = process.platform): Promise<Proc[]> {
   if (platform === 'win32') {
     const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-      'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.ToFileTimeUtc())" }'],
+      'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.ToFileTimeUtc()) $($_.Name)" }'],
     { timeout: 30_000, windowsHide: true, maxBuffer: 8 * 2 ** 20 })
     return parse(stdout)
   }
@@ -30,8 +30,8 @@ export async function listProcesses(platform: NodeJS.Platform = process.platform
 }
 
 function parse(out: string): Proc[] {
-  return out.split(/\r?\n/).map((l) => l.trim().split(/\s+/)).filter((w) => w.length === 3 && /^\d+$/.test(w[0]!) && /^\d+$/.test(w[1]!))
-    .map(([pid, ppid, started]) => ({ pid: Number(pid), ppid: Number(ppid), started: started! }))
+  return out.split(/\r?\n/).map((l) => l.trim().split(/\s+/)).filter((w) => w.length >= 3 && /^\d+$/.test(w[0]!) && /^\d+$/.test(w[1]!))
+    .map(([pid, ppid, started, ...name]) => ({ pid: Number(pid), ppid: Number(ppid), started: started!, ...(name.length ? { name: name.join(' ') } : {}) }))
 }
 
 /** The process and everything under it: taskkill /T on Windows, a signal elsewhere. */
@@ -124,4 +124,21 @@ export class Reaper {
     }
     return killed
   }
+}
+
+/**
+ * The Claude Code process under a shell: a descendant named claude, else the
+ * shell's own foreground child (a node running Claude Code's cli), never the
+ * console host. Null when nothing runs there.
+ */
+export function claudeUnder(procs: Proc[], shellPid: number): number | null {
+  const kids = new Map<number, Proc[]>()
+  for (const p of procs) if (p.pid !== p.ppid) kids.set(p.ppid, [...(kids.get(p.ppid) ?? []), p])
+  const host = /^(conhost|openconsole)(\.exe)?$/i
+  const under: Proc[] = []
+  for (let q = [...(kids.get(shellPid) ?? [])]; q.length;) { const p = q.shift()!; under.push(p); q.push(...(kids.get(p.pid) ?? [])) }
+  const named = under.find((p) => /^claude(\.exe)?$/i.test(p.name ?? ''))
+  if (named) return named.pid
+  const child = (kids.get(shellPid) ?? []).find((p) => !host.test(p.name ?? ''))
+  return child?.pid ?? null
 }

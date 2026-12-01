@@ -593,7 +593,8 @@ export class WorkflowRunner implements WorkflowTools {
       },
     }, null, 2) + '\n')
     await writeAtomic(path.join(dir, 'settings.json'), JSON.stringify(tileSettings(t, role, pr, this.d.hookCommand ?? 'tring-hook', repo), null, 2) + '\n')
-    const claudeArgs = `--permission-mode auto${modelFlags(this.d.settings.get().models?.[role])} --settings ${quoted(path.join(dir, 'settings.json'))} --mcp-config ${quoted(path.join(dir, 'mcp.json'))}`
+    // --strict-mcp-config: only tring-stack, none of the user's global MCP servers (a process each, per agent).
+    const claudeArgs = `--permission-mode auto --strict-mcp-config${modelFlags(this.d.settings.get().models?.[role])} --settings ${quoted(path.join(dir, 'settings.json'))} --mcp-config ${quoted(path.join(dir, 'mcp.json'))}`
     const name = role === 'planner' ? `${t.localKey} planner` : role === 'coder' ? localKeyOf(t, pr!)
       : role === 'integrator' ? `${t.localKey} ${repo} integration` : `${localKeyOf(t, pr!)} review`
     const s = this.d.pm.create(t.projectId, {

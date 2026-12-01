@@ -53,6 +53,11 @@ const PRESENCE_MS = 90_000
 
 export class Hub {
   private readonly clients = new Set<Client>()
+
+  /** The tiles some device is looking at now: never parked (parking.ts). */
+  viewed(): Set<string> {
+    return new Set([...this.clients].filter((c) => c.authed && c.focusedId).map((c) => c.focusedId!))
+  }
   private readonly timer: NodeJS.Timeout
   private update: UpdateInfo | null = null
   /** Which client each session's PTY is sized for. */
@@ -211,6 +216,8 @@ export class Hub {
         if (!msg.id) break
         const s = this.find(msg.id)
         if (!s) break
+        // Looking at a parked tile brings its Claude Code back (parking.ts).
+        s.unpark?.()
         // Focusing is using: this device takes the size. Its own replay comes
         // just below, after the resize, so it is drawn at the new size.
         this.take(c, s, false)
@@ -259,6 +266,8 @@ export class Hub {
         pm.findSession(msg.id)?.ack()
         break
       case 'respawn':
+        // A parked tile's button brings its Claude Code back; it is not dead.
+        if (pm.findSession(msg.id)?.unpark?.()) break
         pm.findManager(msg.id)?.respawn(msg.id)
         break
       case 'action': {

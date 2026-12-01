@@ -147,6 +147,8 @@ export class Session {
   private lastCwdPoll = 0
   private enforceTimer: NodeJS.Timeout | null = null
   private hasInput = false
+  /** Its idle Claude Code was ended to free memory (parking.ts); the conversation to bring back. */
+  parked: { id: string; cwd: string } | null = null
 
   /** Fires when the shell moves, so the new location gets persisted. */
   onCwdChange: (() => void) | null = null
@@ -267,6 +269,8 @@ export class Session {
 
   write(data: string): void {
     if (this.disposed) return
+    // A key in a parked tile wakes its Claude Code; the key itself is not for the shell.
+    if (this.parked) { this.unpark(); return }
     this.hasInput = true
     this.signal((t, now) => t.input(now, inputKind(data)))
     this.pty.write(data)
@@ -462,6 +466,29 @@ export class Session {
     this.pty.write(`${cd}claude ${this.claudeArgs ? `${this.claudeArgs} ` : ''}--resume ${conv.id}\r`)
   }
 
+  /** Marks it parked, before its Claude Code is ended (parking.ts). False when there is no conversation to bring back. */
+  park(): boolean {
+    if (this.disposed || !this.claude || this.parked) return false
+    this.parked = { ...this.claude }
+    this.onClaudeChange?.()
+    return true
+  }
+
+  /**
+   * Brings a parked tile's Claude Code back in its own conversation: the same
+   * command it ran, with --resume. True when it was parked.
+   */
+  unpark(): boolean {
+    const conv = this.parked
+    if (this.disposed || !conv) return false
+    this.parked = null
+    const posix = process.platform !== 'win32'
+    const cd = posix && conv.cwd && conv.cwd !== this.spawnCwd ? `cd -- ${shQuote(conv.cwd)} && ` : ''
+    this.pty.write(`${cd}claude ${this.claudeArgs ? `${this.claudeArgs} ` : ''}--resume ${conv.id}\r`)
+    this.onClaudeChange?.()
+    return true
+  }
+
   /** Runs once, only if the shell is not where it was asked to be. */
   private enforceCwd(): void {
     // Once the user has typed, the shell belongs to them — a corrective cd
@@ -518,6 +545,7 @@ export class Session {
       status: this.tracker.status,
       since: this.tracker.since,
       exitCode: this.tracker.exitCode,
+      ...(this.parked ? { parked: true } : {}),
     }
   }
 
