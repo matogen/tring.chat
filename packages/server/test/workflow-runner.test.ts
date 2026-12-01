@@ -766,6 +766,20 @@ describe('WorkflowRunner: the integration check', () => {
     expect(r.ticket().baseMoved['api']).toEqual({ commits: 0, conflict: false })
   })
 
+  it('rebases a lane with no recorded base from where it meets its new base, never from the new base itself', async () => {
+    const asked: string[][] = []
+    const r = await clean(fakeGit({ mergeBase: async (...a: string[]) => { asked.push(a); return 'f3f6eacf'.padEnd(40, '0') }, landed: async () => false }))
+    await r.as('CHV-9 api integration')('report_integration', { sha: 'm1', passed: true, evidence: 'ok' })
+    await r.store.update(r.ticket().id, (t) => { t.prs[0]!.baseSha = null })
+    await r.runner.run(r.ticket().id, { type: 'baseMoved', repo: 'api', commits: 2, conflict: false, units: [1], head: 'new-base' })
+    await new Promise((res) => setTimeout(res, 50))
+    await r.flush()
+    const old = 'f3f6eacf'.padEnd(40, '0')
+    expect(asked).toEqual([[r.ticket().prs[0]!.worktree, `refs/heads/${r.ticket().prs[0]!.branch}`, 'origin/develop']])
+    expect(r.tile('CHV-9-1')!.typed.join('\n')).toContain(`git rebase --onto origin/develop ${old}`)
+    expect(r.ticket().prs[0]!.restack).toMatchObject({ from: old })
+  })
+
   it('drops a pending restack where the branch already sits on what it would be rebased onto', async () => {
     const r = await clean(fakeGit({ contains: async () => true }))
     await r.store.update(r.ticket().id, (t) => { t.prs[0]!.restack = { from: 'old', approved: false, deferred: true } })

@@ -825,6 +825,52 @@ describe('stack engine: lanes, pushes and merges', () => {
     expect(r.t.integration['api']!.status).not.toBe('passing')
   })
 
+  it('restacks a lane once for a base move, and never again after its rebase turned out a no-op (CHV-2864-16)', () => {
+    // api has two lanes: 1 <- 2, and 5 on its own (like cypherview's 8 <- 9 … and 16).
+    const plan = ordersPlan()
+    plan.prs.push(planned({ index: 5, title: 'Translations', owns: ['i18n/**'] }))
+    const r = rig({ restack: 'auto', settleMs: 60_000, plan })
+    r.approve()
+    r.clean(1, 'a1'); r.clean(2, 'b1'); r.clean(5, 'e1'); r.clean(3, 'c1')
+    r.advance(60_001)
+    r.send({ type: 'tick' })
+    r.integrate('api')
+    r.integrate('web')
+    // The base moves under both lanes; 1's lane is busy, so its update waits for a safe point.
+    r.pr(2).work = 'coding'
+    const moved = r.send({ type: 'baseMoved', repo: 'api', commits: 2, conflict: false, units: [1, 5], head: 'base2' })
+    expect(jobs(moved.commands)).toEqual([{ pr: 5, job: 'restack' }])
+    expect(r.t.baseMoved['api']).toMatchObject({ commits: 2, units: [1] })
+    // PR 5's rebase is a no-op: same head, now recorded as sitting on the new base.
+    const head = r.pr(5).headSha!
+    r.send({ type: 'report', pr: 5, kind: 'restacked', sha: head, evidence: 'Current branch is up to date', git: { head, clean: true, diffChanged: false, base: 'base2' } })
+    expect(r.pr(5)).toMatchObject({ restack: null, baseSha: 'base2' })
+    // Watchdog and settle ticks while 1's lane is still busy: PR 5 is never sent round again.
+    const restacks: number[] = []
+    for (let i = 0; i < 8; i++) {
+      r.advance(Math.max(STALL_MS, 60_000) + 1)
+      for (const c of r.send({ type: 'tick' }).commands) if (c.do === 'work' && c.job.kind === 'restack') restacks.push(c.pr)
+    }
+    expect(restacks).toEqual([])
+    expect(r.t.log.filter((l) => l.pr === 5 && l.text.startsWith("api's base moved"))).toHaveLength(1)
+    // 1's lane gets its one restack once it is free, and only then is the record cleared.
+    r.pr(2).work = 'idle'
+    expect(jobs(r.send({ type: 'tick' }).commands)).toEqual([{ pr: 1, job: 'restack' }])
+    expect(r.t.baseMoved['api']).toEqual({ commits: 0, conflict: false })
+  })
+
+  it('does not restack a lane already recorded on the base it moved to, and rebases one with no recorded base from where it meets it', () => {
+    const r = allClean({ restack: 'auto' })
+    r.integrate('api')
+    r.integrate('web')
+    r.pr(1).baseSha = 'base2'
+    expect(jobs(r.send({ type: 'baseMoved', repo: 'api', commits: 2, conflict: false, units: [1], head: 'base2' }).commands)).toEqual([])
+    r.pr(3).baseSha = null
+    const res = r.send({ type: 'baseMoved', repo: 'web', commits: 2, conflict: false, units: [3], head: 'base3' })
+    // Not `--onto origin/develop origin/develop`: the runner works out the old base (git merge-base).
+    expect(res.commands).toContainEqual(expect.objectContaining({ do: 'work', pr: 3, job: { kind: 'restack', onto: 'origin/develop', from: '', retarget: 'develop' } }))
+  })
+
   it('records the base commit a lane was rebased onto, so the next base move is seen', () => {
     const r = allClean({ restack: 'auto' })
     r.integrate('api')

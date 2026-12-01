@@ -454,7 +454,11 @@ export interface Ticket {
   /** Interface changes a lower PR asked for, waiting for the user. */
   amendments: Array<{ id: string; pr: number; name: string; contract: string; why: string }>
   /** How far each repo's base branch moved on its remote since the lanes were based on it. */
-  baseMoved: Record<string, { commits: number; conflict: boolean; units?: number[] }>
+  /**
+   * `units`: the lanes (by root) still to be rebased onto it, each dropped once it is
+   * handed its restack; `head`: the base commit it moved to.
+   */
+  baseMoved: Record<string, { commits: number; conflict: boolean; units?: number[]; head?: string }>
   /** The planner's last errors, while it is revising. */
   planErrors: string[]
   /** Cleaned up: kept for the record (Recent tickets), no longer on any card. */

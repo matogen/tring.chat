@@ -293,13 +293,23 @@ export class WorkflowRunner implements WorkflowTools {
       }
       case 'work': {
         const pr = prOf(this.d.store.get(t.id)!, c.pr)!
+        let job = c.job
+        // A restack whose old base tring never recorded: from where the branch meets what it goes onto,
+        // never the new base itself (which would be `git rebase --onto X X`).
+        if (job.kind === 'restack' && !/^[0-9a-f]{40,64}$/.test(job.from) && pr.worktree) {
+          const from = await this.d.git.mergeBase(pr.worktree, `refs/heads/${pr.branch}`, job.onto)
+          if (from) {
+            job = { ...job, from }
+            await this.d.store.update(t.id, (x) => { const p = prOf(x, c.pr); if (p?.restack) p.restack.from = from })
+          }
+        }
         const open = this.recordFor(t.id, 'coder', c.pr)
         if (!open) {
           const fresh = this.d.store.get(t.id)!
           await this.spawn(fresh, 'coder', c.pr, pr.worktree!, pr.coderConversation)
           if (!pr.coderConversation) this.queue(t.id, 'coder', c.pr, coderBrief(fresh, prOf(fresh, c.pr)!))
         }
-        this.queue(t.id, 'coder', c.pr, jobText(t, pr, c.job))
+        this.queue(t.id, 'coder', c.pr, jobText(t, pr, job))
         return
       }
       case 'note':

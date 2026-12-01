@@ -311,23 +311,21 @@ function updateLanes(t: Ticket, repo: string, env: EngineEnv): void {
   const m = t.baseMoved[repo]!
   if (t.integration[repo]?.status === 'running') return
   // The roots the fetch found behind the base (and for independent units, those that would conflict).
-  const only = m.units
   const roots = t.prs.filter((p) => plannedOf(t, p)?.repo === repo && parentOf(t, p) === null && p.status !== 'merged' &&
-    p.worktree && !(only?.length && !only.includes(p.index)))
-  let later = false
-  const left: string[] = []
+    p.worktree && !(m.units?.length && !m.units.includes(p.index)))
+  // Each lane is handed its restack once. Only lanes still waiting for a safe point stay in
+  // the record: one already rebased (or found already on top) is never sent round again.
+  const pending: number[] = []
   for (const root of roots) {
-    if (root.restack?.approved) continue
+    if ((m.head && root.baseSha === m.head) || root.restack?.approved) continue
     const lane = t.prs.filter((p) => { for (let q: StackPr | null = p; q; q = parentOf(t, q)) if (q === root) return true; return false })
     // A paused lane is restacked too: work handed to it resumes it (housekeep).
-    if (lane.some((p) => p.work !== 'idle' || p.reviewing || p.flags.blocked)) { later = true; continue }
-    // Without a recorded base, `git rebase --onto origin/<base> origin/<base>`: every commit not on the base.
-    root.restack = { from: root.baseSha ?? `origin/${repoOf(t, root)?.baseBranch ?? 'develop'}`, approved: true, deferred: false }
+    if (lane.some((p) => p.work !== 'idle' || p.reviewing || p.flags.blocked)) { pending.push(root.index); continue }
+    // Rebased from the base it was recorded on; without one the runner works it out (git merge-base).
+    root.restack = { from: root.baseSha ?? '', approved: true, deferred: false }
     log(t, env, root.index, 'tring', `${repo}'s base moved (${m.commits} new): restacking ${keyOf(t, root.index)}${lane.length > 1 ? ' and the lane on it' : ''} onto it`)
   }
-  if (later) return
-  if (left.length) log(t, env, null, 'tring', `${repo}'s base moved: left ${left.join(', ')} as pushed; rebasing would need a force-push`)
-  t.baseMoved[repo] = { commits: 0, conflict: false }
+  t.baseMoved[repo] = pending.length ? { ...m, units: pending } : { commits: 0, conflict: false }
 }
 
 /** A paused PR is not stuck: a stall tring flagged on it goes (its card with it). */
@@ -616,7 +614,7 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
     }
 
     case 'baseMoved': {
-      t.baseMoved[e.repo] = { commits: e.commits, conflict: e.conflict, ...(e.units?.length ? { units: e.units } : {}) }
+      t.baseMoved[e.repo] = { commits: e.commits, conflict: e.conflict, ...(e.units?.length ? { units: e.units } : {}), ...(e.head ? { head: e.head } : {}) }
       // What was tested together no longer sits on the base as it is: test it again.
       const i = t.integration[e.repo]
       if (e.commits > 0 && i && i.status !== 'running' && !(e.head && i.base === e.head)) i.status = 'waiting'

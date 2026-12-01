@@ -162,6 +162,13 @@ export class StackGit {
     return r.ok ? null : lastLines(r.err) || 'git merge --ff-only failed'
   }
 
+  /** Where two histories meet (git merge-base), or null. */
+  async mergeBase(dir: string, a: string, b: string): Promise<string | null> {
+    if (a.startsWith('-') || b.startsWith('-')) return null
+    const r = await git(dir, ['merge-base', a, b])
+    return r.ok && r.out.trim() ? r.out.trim() : null
+  }
+
   /** The commit `ref` names now, or null. */
   async resolve(dir: string, ref: string): Promise<string | null> {
     if (ref.startsWith('-')) return null
