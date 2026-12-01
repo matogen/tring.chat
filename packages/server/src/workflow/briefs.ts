@@ -198,7 +198,8 @@ The coder's own calls where the plan was silent are in its local ticket (\`stack
 building"). A reasonable one consistent with the plan is not a finding: the user checks those themselves. Never ask
 the user anything; where you are unsure, judge against the plan and say what you assumed in your evidence.
 Submit with \`submit_review\`: every finding with severity, file, line, a summary the coder can act on and its
-proof, whether the tests passed, and their summary lines as evidence. Then you are done; this tile closes.`
+proof, whether the tests passed, and their summary lines as evidence. If you could not run them at all (your
+read-only tile, the environment), say tests_ran false and why: that is not a failure. Then you are done; this tile closes.`
 }
 
 /**
@@ -224,7 +225,7 @@ ${list(p?.tests.run ?? [])}
 A high or medium finding holds only with proof: a command that fails and its output, or the changed line that is
 wrong. Raise nothing about code the rebase did not change. Never ask the user anything.
 Submit with \`submit_review\`: your findings (often none), whether the tests passed, and their summary lines as
-evidence. Then you are done; this tile closes.`
+evidence; tests_ran false, saying why, if you could not run them at all (not a failure). Then you are done; this tile closes.`
 }
 
 /** A piece of work for a coder whose tile is already open (or the second half of a new tile's brief). */

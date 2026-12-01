@@ -197,6 +197,7 @@ const REVIEWER: ToolDef[] = [{
         },
       },
       tests_passed: { type: 'boolean' },
+      tests_ran: { type: 'boolean', description: 'false when you could not run the tests at all (your read-only tile, the environment): say why in evidence. Not a failure; it holds nothing.' },
       evidence: { type: 'string' },
     },
     required: ['findings', 'tests_passed', 'evidence'],

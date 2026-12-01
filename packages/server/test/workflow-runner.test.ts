@@ -521,6 +521,25 @@ describe('WorkflowRunner: the orchestrator\'s ticket tools', () => {
     expect(back.command).toContain(`--resume ${conversation}`)
   })
 
+  it('asks git whether a rebase changed the PR\'s own patch from the head it had before the rebase', async () => {
+    const asked: unknown[] = []
+    const r = await rig(fakeGit({
+      check: async () => ({ head: 'b9', clean: true }),
+      diffChanged: async (...a: unknown[]) => { asked.push(a.slice(1)); return false },
+    }))
+    await r.runner.startTicket({ key: 'CHV-9', title: 'Orders', text: 'x', source: 'goby', repos: [{ path: ROOT }] })
+    await new Promise((res) => setTimeout(res, 50))
+    await r.as('CHV-9 planner')('submit_plan', { plan })
+    await r.runner.ticketAction({ ticket: 'CHV-9', action: 'approve' })
+    await new Promise((res) => setTimeout(res, 50))
+    // Being rebased; the head watcher has already moved its head to the rebased commit.
+    await r.store.update(r.ticket().id, (t) => {
+      Object.assign(t.prs[0]!, { status: 'review-clean', work: 'restacking', headSha: 'b9', restack: { from: 'a0', approved: true, deferred: false, head: 'b1' } })
+    })
+    await r.as('CHV-9-1')('report', { kind: 'restacked', sha: 'b9', evidence: 'ok' })
+    expect(asked[0]).toEqual([{ base: 'a0', head: 'b1' }, { base: expect.any(String), head: 'b9' }])
+  })
+
   it('answers a ticket it does not know with the ones it does', () => {
     return rig().then((r) => expect(() => r.runner.ticketStatus('CHV-1')).toThrow(ToolError))
   })

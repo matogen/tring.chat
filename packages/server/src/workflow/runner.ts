@@ -1439,7 +1439,7 @@ export class WorkflowRunner implements WorkflowTools {
         }))
         const pr = prOf(t, r.pr!)!
         const notice = await this.run(t.id, {
-          type: 'review', pr: r.pr!, findings, testsPassed: args['tests_passed'] === true, evidence: str('evidence'),
+          type: 'review', pr: r.pr!, findings, testsPassed: args['tests_passed'] === true, ...(args['tests_ran'] === false ? { testsRan: false } : {}), evidence: str('evidence'),
           range: r.range ?? { base: pr.baseSha ?? '', head: pr.headSha ?? '' },
         })
         if (notice) throw new ToolError(notice)
@@ -1472,11 +1472,12 @@ export class WorkflowRunner implements WorkflowTools {
         if (!git.clean) throw new ToolError('the worktree has uncommitted changes: commit them, run the tests again and report on that commit')
         if (git.head !== sha) throw new ToolError(`you reported on ${sha.slice(0, 8)}, but HEAD is ${git.head.slice(0, 8)}: run the tests on HEAD and report that`)
         let diffChanged: boolean | undefined
-        if (kind === 'restacked' && pr.restack && pr.headSha) {
+        const before = pr.restack?.head ?? pr.headSha
+        if (kind === 'restacked' && pr.restack && before) {
           const parent = t.plan?.prs.find((x) => x.index === pr.index)?.below
           const parentPr = parent != null ? prOf(t, parent) : undefined
           const onto = parentPr && parentPr.status !== 'merged' ? parentPr.branch : `origin/${this.repoOf(t, pr)!.baseBranch}`
-          diffChanged = await this.d.git.diffChanged(pr.worktree!, { base: pr.restack.from, head: pr.headSha }, { base: onto, head: git.head })
+          diffChanged = await this.d.git.diffChanged(pr.worktree!, { base: pr.restack.from, head: before }, { base: onto, head: git.head })
         }
         let base: string | null = null
         if (kind === 'restacked' && pr.restack) {

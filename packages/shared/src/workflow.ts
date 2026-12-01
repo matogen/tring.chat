@@ -339,7 +339,8 @@ export interface StackPr {
   paused: boolean
   /** The PR below moved: rebase onto its new head from `from` (its old head) once approved. */
   /** `at`: when it was put off (Later); tring does it itself STALL_MS after. */
-  restack: { from: string; approved: boolean; deferred: boolean; at?: number } | null
+  /** `head`: its head when the rebase was sent, to tell whether its own change came out the same. */
+  restack: { from: string; approved: boolean; deferred: boolean; at?: number; head?: string } | null
   /** The user clicked Push: its push hook lets one push through. */
   pushAllowed: boolean
   /** The last hook or report from its agents, for spotting a stuck one. */

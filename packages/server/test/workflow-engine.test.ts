@@ -539,6 +539,29 @@ describe('stack engine: restacks', () => {
     expect(r.pr(2)).toMatchObject({ status: 'review-clean', restackReview: null, review: expect.objectContaining({ round: 2 }) })
   })
 
+  it('compares a rebased PR with its head from before the rebase, though the head watcher saw the new one first (CHV-2864-14)', () => {
+    const r = stacked({ restack: 'auto' })
+    r.clean(2, 'b1')
+    const before = { base: r.pr(2).baseSha!, head: 'b1' }
+    r.send({ type: 'headMoved', pr: 1, sha: 'a9' })
+    expect(r.pr(2)).toMatchObject({ work: 'restacking', restack: expect.objectContaining({ head: 'b1' }) })
+    // The rebase lands; the watcher reports the new head before the agent reports.
+    r.send({ type: 'headMoved', pr: 2, sha: 'b9' })
+    const res = r.send({ type: 'report', pr: 2, kind: 'restacked', sha: 'b9', evidence: 'ok', git: { head: 'b9', clean: true, diffChanged: true } })
+    expect(res.commands).toContainEqual(expect.objectContaining({ do: 'review', restack: { before, after: { base: 'a9', head: 'b9' } } }))
+  })
+
+  it('holds nothing when a reviewer could not run the tests at all, and says so', () => {
+    const r = rig()
+    r.approve()
+    r.send({ type: 'report', pr: 1, kind: 'interface_ready' })
+    r.pass(1, 'a1')
+    const p = r.pr(1)
+    r.send({ type: 'review', pr: 1, findings: [], testsPassed: false, testsRan: false, evidence: 'ng test needs a tsconfig this read-only tile cannot write', range: { base: p.baseSha ?? '', head: 'a1' } })
+    expect(r.pr(1).status).toBe('review-clean')
+    expect(r.pr(1).review!.findings).toEqual([expect.objectContaining({ id: '1.1.tests', severity: 'low', holds: false, summary: expect.stringMatching(/could not run the PR's tests/) })])
+  })
+
   it('restacks a lane onto the PR below once its agent is done with it, not after every commit', () => {
     const r = rig({ restack: 'auto' })
     r.approve()

@@ -63,7 +63,8 @@ export type EngineEvent =
   | { type: 'report'; pr: number; kind: 'pushed'; url: string; byHand?: boolean }
   | { type: 'blocked'; pr: number; reason: string }
   | { type: 'resolveFinding'; pr: number; finding: string; outcome: 'fixed' | 'declined'; note: string }
-  | { type: 'review'; pr: number; findings: ReviewFinding[]; testsPassed: boolean; evidence: string; range: { base: string; head: string } }
+  /** testsRan false: the reviewer could not run them (its tile, the environment): said, not held; the integration check runs them. */
+  | { type: 'review'; pr: number; findings: ReviewFinding[]; testsPassed: boolean; testsRan?: boolean; evidence: string; range: { base: string; head: string } }
   /**
    * A PR asks the PR that owns files it needs (request_change). `files`: what a
    * lease would cover. `ownerAway`: the owner's agent is not at work (paused,
@@ -836,7 +837,7 @@ function report(t: Ticket, e: Extract<EngineEvent, { type: 'report' }>, env: Eng
       const why = verified(e)
       if (why) return reject(why)
       const parent = parentOf(t, pr)
-      const before = { base: pr.restack.from, head: pr.headSha ?? '' }
+      const before = { base: pr.restack.from, head: pr.restack.head ?? pr.headSha ?? '' }
       // What it sits on now: the PR below's head, or the base commit it was rebased onto.
       pr.baseSha = parent ? parent.headSha : e.git.base ?? null
       pr.restack = null
@@ -898,7 +899,12 @@ function review(t: Ticket, e: Extract<EngineEvent, { type: 'review' }>, env: Eng
   for (const f of fresh.filter((x) => x.preExisting)) {
     t.followUps.push({ pr: pr.index, summary: `${f.file ? `${f.file}: ` : ''}${f.summary}` })
   }
-  if (!e.testsPassed) {
+  if (e.testsRan === false) {
+    fresh.push({
+      id: `${pr.index}.${round}.tests`, severity: 'low', file: null, line: null,
+      summary: `The reviewer could not run the PR's tests (not a failure; the integration check runs them): ${e.evidence}`, holds: false, resolution: 'open', routedTo: null,
+    })
+  } else if (!e.testsPassed) {
     fresh.push({
       id: `${pr.index}.${round}.tests`, severity: 'high', file: null, line: null,
       summary: `The PR's tests fail when the reviewer runs them: ${e.evidence}`, holds: true, resolution: 'open', routedTo: null,
@@ -1535,6 +1541,8 @@ function schedule(t: Ticket, env: EngineEnv, out: Command[]): void {
     const repo = repoOf(t, p)!
     const onto = parent ? parent.branch : `origin/${repo.baseBranch}`
     const retarget = parent ? null : (p.prUrl ? repo.baseBranch : null)
+    // Its head as it is now: the head watcher moves headSha to the rebased commit before the agent reports.
+    if (p.headSha) p.restack = { ...p.restack, head: p.headSha }
     work(p, 'restacking', { kind: 'restack', onto, from: p.restack.from, retarget })
   }
 
