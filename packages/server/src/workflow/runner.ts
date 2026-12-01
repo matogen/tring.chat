@@ -147,6 +147,8 @@ const MAX_REMINDERS = 2
 /** The phases in which a ticket's agents are at work. */
 const AT_WORK = new Set(['planning', 'building', 'integrating'])
 const FORGE_MS = 2 * 60_000
+/** PR statuses in order, for a ticket's percentage. */
+const RANKS = ['planned', 'coding', 'tests-passing', 'in-review', 'review-clean', 'pushed', 'merged']
 /**
  * How long a repo's tips must hold still, nothing restacking, coding or under
  * review there, before its integration check runs: a burst of restacks is
@@ -1521,8 +1523,16 @@ export class WorkflowRunner implements WorkflowTools {
     }).join('\n')
   }
 
-  ticketStatus(ref: string): string {
+  /**
+   * One ticket for the orchestrator. By default a compact summary it can read
+   * whole (a 16-PR ticket in full ran to 90k characters): its phase, one line per
+   * PR, the checks, the checklist, what waits on the user and the last log lines.
+   * `pr`: one PR in full (its findings, decisions and log); `detail: 'full'`: everything.
+   */
+  ticketStatus(ref: string, opts: { detail?: 'summary' | 'full'; pr?: number } = {}): string {
     const t = this.find(ref)
+    if (opts.pr !== undefined) return this.prStatus(t, opts.pr)
+    if (opts.detail !== 'full') return this.ticketSummary(t)
     const lines = [
       `${t.localKey} ${t.title} — ${t.phase}; agents ${t.maxAgents}; repos ${t.repos.map((r) => `${r.id} (${r.root}, on ${r.baseBranch})`).join(', ')}`,
       ...(t.planErrors.length ? ['The planner is fixing:', ...t.planErrors.map((e) => `- ${e}`)] : []),
@@ -1549,6 +1559,62 @@ export class WorkflowRunner implements WorkflowTools {
       ...t.log.slice(-12).map((e) => `- ${e.pr !== null ? `${localKeyOf(t, e.pr)} ` : ''}${e.who}: ${e.text}`),
     ]
     return lines.join('\n')
+  }
+
+  private ticketSummary(t: Ticket): string {
+    const cut = (x: string, n: number): string => { const one = x.replace(/\s+/g, ' ').trim(); return one.length > n ? `${one.slice(0, n - 1)}…` : one }
+    const cards = cardsFor(t).filter((c) => c.kind !== 'feature')
+    const pct = t.prs.length ? Math.round(t.prs.reduce((n, p) => n + RANKS.indexOf(p.status), 0) / (t.prs.length * (RANKS.length - 1)) * 100) : 0
+    const lines = [
+      `${t.localKey} ${t.title} — ${t.phase} · ${pct} %${t.strategy ? ` · ${t.strategy}` : ''} · agents ${t.maxAgents}`,
+      ...(t.phase === 'planning' && t.planErrors.length ? [`The planner is fixing ${t.planErrors.length} plan problem(s).`] : []),
+      ...(built(t) ? ['Ready to push: every lane is reviewed and tested together.'] : []),
+      ...(t.stall?.reasons?.length ? [`Stalled: ${cut(t.stall.reasons.join(' '), 300)}`] : []),
+      ...(t.prs.length ? ['PRs (n title — status · head · flags · findings open/held · PR):'] : []),
+      ...t.prs.map((p) => {
+        const f = p.review?.findings ?? []
+        const open = f.filter((x) => x.resolution === 'open' || x.resolution === 'fix-requested')
+        const flags = [
+          p.work !== 'idle' && p.work, p.reviewing && 'reviewing', p.flags.needsRestack && 'needs restack', p.paused && 'paused',
+          p.flags.failing && 'failing', p.flags.baseFailing && 'base failing', p.flags.blocked && `blocked: ${cut(p.flags.blocked, 80)}`,
+          waitingOn(t, p.index) !== null && `waits on ${localKeyOf(t, waitingOn(t, p.index)!)}`,
+        ].filter(Boolean).join(', ')
+        const title = cut(t.plan?.prs.find((x) => x.index === p.index)?.title ?? '', 48)
+        return `${p.index} ${title} — ${p.status} · ${(p.headSha ?? '-').slice(0, 8)}${flags ? ` · ${flags}` : ''}` +
+          ` · ${open.length}/${open.filter((x) => x.holds).length}${p.prUrl ? ` · ${p.prUrl}` : ''}`
+      }),
+      ...Object.entries(t.integration).map(([repo, i]) => `Check ${repo}: ${i.status}${i.sha ? ` on ${i.sha.slice(0, 8)}` : ''}` +
+        `${i.conflict ? ` (${i.conflict.units.map((u) => localKeyOf(t, u)).join(' and ')} conflict)` : ''}${i.evidence && i.status !== 'passing' ? `: ${cut(i.evidence, 160)}` : ''}`),
+      `Checklist: ${Object.entries(checklist(t)).map(([k, v]) => `${k} ${v === true ? 'yes' : v === false ? 'no' : '?'}`).join(', ')}`,
+      ...(cards.length ? ['Waiting on the user:', ...cards.map((c) => `- ${cut(c.title, 120)} [${c.actions.map((a) => a.id).join(', ')}]`)] : ['Nothing waits on the user.']),
+      'Last log:',
+      ...t.log.slice(-10).map((e) => `- ${e.pr !== null ? `${localKeyOf(t, e.pr)} ` : ''}${e.who}: ${cut(e.text, 200)}`),
+      `One PR in full: ticket_status with pr (e.g. pr ${t.prs[0]?.index ?? 1}); everything: detail "full".`,
+    ]
+    return lines.join('\n')
+  }
+
+  /** One PR in full: what it is, where it stands, its findings, the calls made on it and its log. */
+  private prStatus(t: Ticket, index: number): string {
+    const p = prOf(t, index)
+    if (!p) throw new ToolError(`${t.localKey} has no PR ${index}; its PRs: ${t.prs.map((x) => x.index).join(', ') || 'none yet'}`)
+    const planned = t.plan?.prs.find((x) => x.index === index)
+    const below = planned?.below != null ? localKeyOf(t, planned.below) : t.repos.find((r) => r.id === planned?.repo)?.baseBranch
+    const findings = p.review?.findings ?? []
+    return [
+      `${localKeyOf(t, index)} ${planned?.title ?? ''} — ${p.status}${p.work !== 'idle' ? ` (${p.work})` : ''}${p.reviewing ? ' (being reviewed)' : ''}${p.paused ? ' (paused)' : ''}`,
+      `Repo ${planned?.repo ?? '?'} · branch ${p.branch} · on ${below ?? '?'} · base ${(p.baseSha ?? '-').slice(0, 8)} · head ${(p.headSha ?? '-').slice(0, 8)}${p.pushedSha ? ` · pushed ${p.pushedSha.slice(0, 8)}` : ''}`,
+      ...(p.worktree ? [`Worktree: ${p.worktree}`] : []),
+      ...(p.prUrl ? [`PR: ${p.prUrl}`] : []),
+      ...(p.flags.blocked ? [`Blocked: ${p.flags.blocked}`] : []),
+      ...(p.restack ? [`Restack: from ${p.restack.from.slice(0, 8) || '(where it meets its base)'}, ${p.restack.approved ? 'on its way' : p.restack.deferred ? 'put off' : 'waiting for the user'}`] : []),
+      ...(planned ? [`Scope: ${planned.scope}`, `Owns: ${planned.owns.join(', ')}`, `Tests: ${planned.tests.run.join('; ')}`] : []),
+      ...(findings.length ? [`Findings (review round ${p.review!.round}):`, ...findings.map((f) =>
+        `- ${f.id} [${f.severity}${f.holds ? ', holds' : ''}]${f.file ? ` ${f.file}${f.line ? `:${f.line}` : ''}` : ''} ${f.summary} — ${typeof f.resolution === 'string' ? f.resolution : JSON.stringify(f.resolution)}`)] : ['No findings.']),
+      ...t.decisions.filter((d) => d.pr === index).map((d) => `Decided: ${d.decision} (${d.why})`),
+      'Log:',
+      ...t.log.filter((e) => e.pr === index).slice(-40).map((e) => `- ${new Date(e.at).toISOString().slice(0, 16).replace('T', ' ')} ${e.who}: ${e.text}`),
+    ].join('\n')
   }
 
   async ticketAction(args: Record<string, unknown>): Promise<string> {

@@ -439,13 +439,46 @@ describe('WorkflowRunner: the orchestrator\'s ticket tools', () => {
     const r = await started()
     await r.as('CHV-9 planner')('submit_plan', { plan })
     expect(r.runner.listTickets()).toMatch(/CHV-9 Orders — awaiting-approval; 1 card\(s\) waiting/)
-    expect(r.runner.ticketStatus('chv-9')).toMatch(/Plan v1: two PRs/)
+    expect(r.runner.ticketStatus('chv-9', { detail: 'full' })).toMatch(/Plan v1: two PRs/)
     await expect(r.runner.ticketAction({ ticket: 'CHV-9', action: 'push', pr: 1 })).rejects.toThrow(/nothing to push/)
     expect(await r.runner.ticketAction({ ticket: 'CHV-9', action: 'approve' })).toMatch(/Done: approve/)
     expect(r.ticket().phase).toBe('building')
     expect(await r.runner.ticketAction({ ticket: 'CHV-9', action: 'tell', pr: 1, text: 'use snake_case' })).toMatch(/Passed to CHV-9-1/)
     await r.flush()
     expect(r.tile('CHV-9-1')!.typed.join('\n')).toContain('The user says: use snake_case')
+  })
+
+  it('sums a big ticket up compactly by default, and gives one PR or everything on request', async () => {
+    const r = await approved()
+    const long = 'x'.repeat(5000)
+    await r.store.update(r.ticket().id, (t) => {
+      // A ticket that has been at it all day: a long log, long findings on every PR.
+      for (let i = 0; i < 400; i++) t.log.push({ at: 1_000_000 + i, pr: (i % 2) + 1, who: 'coder', text: `step ${i}: ${long}` })
+      for (const p of t.prs) {
+        p.review = { round: 2, reviewer: null, range: { base: 'a', head: 'b' }, findings: Array.from({ length: 20 }, (_, n) => ({
+          id: `${p.index}.2.${n + 1}`, severity: n === 0 ? 'high' : 'low', file: 'db/x.sql', line: n, summary: `finding ${n} ${long}`,
+          holds: n === 0, resolution: n < 2 ? 'open' : 'verified', routedTo: null,
+        })) }
+      }
+      t.prs[0]!.headSha = 'abcdef1234567890'
+    })
+    const full = r.runner.ticketStatus('CHV-9', { detail: 'full' })
+    const sum = r.runner.ticketStatus('CHV-9')
+    expect(full.length).toBeGreaterThan(100_000)
+    expect(sum.length).toBeLessThan(4_000)
+    expect(sum.split('\n')[0]).toMatch(/^CHV-9 Orders — building · \d+ % · stacked · agents \d+$/)
+    expect(sum).toContain('1 Table — coding · abcdef12 · coding · 2/1')
+    expect(sum).toMatch(/^Checklist: /m)
+    const log = sum.slice(sum.indexOf('Last log:')).split('\n').filter((l) => l.startsWith('- '))
+    expect(log).toHaveLength(10)
+    for (const l of log) expect(l.length).toBeLessThanOrEqual(220)
+    // One PR in full: all its findings and its own log.
+    const one = r.runner.ticketStatus('CHV-9', { pr: 2 })
+    expect(one).toMatch(/^CHV-9-2 API — /)
+    expect(one.match(/^- 2\.2\.\d+ /gm)).toHaveLength(20)
+    expect(one).not.toContain('step 0:')
+    expect(one).toContain('step 399:')
+    expect(() => r.runner.ticketStatus('CHV-9', { pr: 7 })).toThrow(/has no PR 7; its PRs: 1, 2/)
   })
 
   it('answers a ticket it does not know with the ones it does', () => {
@@ -1488,7 +1521,7 @@ describe('WorkflowRunner: questions up front, decisions during the build, the us
     expect(coder.typed.join('\n')).toContain('you never ask the user anything')
     expect(await r.as('CHV-9-1')('record_decision', { decision: 'deleted_at is a timestamptz', why: 'the other timestamps are' })).toMatch(/Recorded/)
     expect(r.ticket().decisions).toEqual([expect.objectContaining({ pr: 1, decision: 'deleted_at is a timestamptz' })])
-    expect(await r.runner.ticketStatus('CHV-9')).toContain('Decided while building, CHV-9-1: deleted_at is a timestamptz (the other timestamps are)')
+    expect(await r.runner.ticketStatus('CHV-9', { detail: 'full' })).toContain('Decided while building, CHV-9-1: deleted_at is a timestamptz (the other timestamps are)')
   })
 
   it('sends a change the user asks for after the review to the PR\'s coder, with what to do next', async () => {

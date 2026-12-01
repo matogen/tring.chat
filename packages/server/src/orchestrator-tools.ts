@@ -115,7 +115,7 @@ export interface WorkflowTools {
   projectOf(ref: string): string | null
   startTicket(args: Record<string, unknown>): Promise<string>
   listTickets(): string
-  ticketStatus(ref: string): string
+  ticketStatus(ref: string, opts?: { detail?: 'summary' | 'full'; pr?: number }): string
   ticketAction(args: Record<string, unknown>): Promise<string>
 }
 
@@ -286,10 +286,14 @@ export const TICKET_TOOLS: ToolDef[] = [
   },
   {
     name: 'ticket_status',
-    description: 'One ticket in full: its plan, each PR (status, branch, worktree, flags, findings), the checklist and the work log.',
+    description: 'One ticket, compactly: its phase and percentage, one line per PR (status, head, flags, open/held findings, PR link), each repo\'s integration check, the checklist, what waits on the user and the last 10 log lines. With pr: that PR in full (findings, decisions, its log). With detail "full": everything, which for a big ticket is very long.',
     inputSchema: {
       type: 'object',
-      properties: { ticket: { type: 'string', description: 'Its key (CHV-3193, TRING-2) or title.' } },
+      properties: {
+        ticket: { type: 'string', description: 'Its key (CHV-3193, TRING-2) or title.' },
+        pr: { type: 'integer', minimum: 1, description: 'One PR in full: the n in <KEY>-n.' },
+        detail: { type: 'string', enum: ['summary', 'full'], description: 'summary (the default) or full.' },
+      },
       required: ['ticket'], additionalProperties: false,
     },
   },
@@ -375,7 +379,10 @@ export class OrchestratorTools {
       switch (name) {
         case 'start_ticket': return wf.startTicket(args)
         case 'list_tickets': return wf.listTickets()
-        case 'ticket_status': return wf.ticketStatus(String(args['ticket'] ?? ''))
+        case 'ticket_status': return wf.ticketStatus(String(args['ticket'] ?? ''), {
+          ...(args['detail'] === 'full' ? { detail: 'full' as const } : {}),
+          ...(typeof args['pr'] === 'number' ? { pr: args['pr'] } : {}),
+        })
         case 'ticket_action': return wf.ticketAction(args)
       }
     }
