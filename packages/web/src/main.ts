@@ -30,12 +30,13 @@ import {
   applyRing, fitRing, placeInGrid, ringSize, setRingSize, type RingSize,
 } from './ring-layout.ts'
 import { renderBar } from './project-bar.ts'
-import { renderSwitcher } from './switcher.ts'
+import { paintSwitcherLabel, renderSwitcher } from './switcher.ts'
+import { barSignature, stackSignature, switcherSignature } from './repaint.ts'
 import { applyUpright, phoneQuery, readUpright, uprightSection } from './orientation.ts'
 import * as usage from './usage-panel.ts'
 import * as ui from './overlay.ts'
 import { detectPhone, dropDesktopSubscription, notificationsSection } from './notifications.ts'
-import { tring } from './sound.ts'
+import { isEnabled as soundOn, tring } from './sound.ts'
 
 const barEl = document.getElementById('bar') as HTMLElement
 const switcherEl = document.getElementById('switcher') as HTMLElement
@@ -397,9 +398,19 @@ const barCallbacks = () => ({
   onInbox: () => toggleInbox(),
 })
 
-const paintBar = (): void =>
-  renderBar(barEl, projects, viewedId, barCallbacks(), update, viewMode === 'usage',
-    { open: inboxPanel.isOpen, count: inboxPanel.count }, tabBadges(tickets), freshTabs)
+/** Rebuilt only when what it shows changes: a finger may be on a tab (repaint.ts). */
+let barSig = ''
+function paintBar(): void {
+  const inbox = { open: inboxPanel.isOpen, count: inboxPanel.count }
+  const badges = tabBadges(tickets)
+  const usageActive = viewMode === 'usage'
+  const sig = barSignature({
+    projects, viewedId, update, usageActive, inbox, tickets: badges, fresh: freshTabs, sound: soundOn(), usage: usage.isEnabled(),
+  })
+  if (sig === barSig) return
+  barSig = sig
+  renderBar(barEl, projects, viewedId, barCallbacks(), update, usageActive, inbox, badges, freshTabs)
+}
 
 /** Which projects the last state had, to tell a tab that has just opened (arrivedTabs). */
 let knownProjects: Set<string> | null = null
@@ -422,6 +433,7 @@ function revealTab(id: string): void {
  * opens it again. A tap on a PR, or a tile picked, closes it.
  */
 let stackOpen = true
+let stackSig = ''
 
 function setStackOpen(open: boolean): void {
   if (stackOpen === open) return
@@ -439,7 +451,11 @@ function paintStack(): void {
   const t = tickets.find((x) => x.projectId === viewedId)
   stackEl.hidden = !t || viewMode === 'usage'
   stackEl.classList.toggle('open', stackOpen)
-  if (!t) { stackEl.replaceChildren(); return }
+  if (!t) { stackEl.replaceChildren(); stackSig = ''; return }
+  // Rebuilt only when what it shows changes: a finger may be on a chip (repaint.ts).
+  const sig = stackSignature(t, stackOpen)
+  if (sig === stackSig) return
+  stackSig = sig
   const open = (slot: number): void => { focusSlot(slot); setStackOpen(false) }
   // The phone's way back to the overview, and away from it (hidden on desktop).
   const toggle = document.createElement('button')
@@ -714,11 +730,11 @@ function paintStatuses(): void {
  * thing that says which session is in the centre and how many have finished.
  * The count is this project's: "next finished" walks this project's slots.
  */
-let switcherSig = ''
+let switcherSig = { shape: '', label: '' }
 function paintSwitcher(): void {
   switcherEl.hidden = !mobile.matches || viewMode !== 'ring'
   if (switcherEl.hidden) {
-    switcherSig = ''
+    switcherSig = { shape: '', label: '' }
     // The bar holds the only button that stops the mic, so the mic goes with it.
     dictation?.cancel()
     return
@@ -728,13 +744,17 @@ function paintSwitcher(): void {
   const listening = dictation?.listening ?? false
   const inbox = { open: inboxPanel.isOpen, count: inboxPanel.count }
   const override = agentView() ? { key: '\u25c6', name: 'Orchestrator', status: agent.status ?? 'idle' } : null
-  // Rebuilt only when what it shows changes. Every status message repaints,
-  // and a button replaced between finger-down and finger-up is a lost tap.
-  const sig = `${focused?.id}|${focused?.status}|${focused?.name}|${focused?.title}|${done}|${listening}` +
-    `|${inbox.open}|${inbox.count}|${override?.status}`
-  if (sig === switcherSig) return
+  const state = { focused, done, listening, inbox, override }
+  // Rebuilt only when its buttons change; a name or status that moved on is
+  // rewritten in place (repaint.ts: every title change sends a status).
+  const sig = switcherSignature(state)
+  if (sig.shape === switcherSig.shape) {
+    if (sig.label !== switcherSig.label) paintSwitcherLabel(switcherEl, state)
+    switcherSig = sig
+    return
+  }
   switcherSig = sig
-  renderSwitcher(switcherEl, { focused, done, listening, inbox, override }, {
+  renderSwitcher(switcherEl, state, {
     onOpen: openPicker, onNext: nextDone, onEsc: escFromButton,
     onPaste: pasteFromButton, onAttach: pickFiles, onCopy: copyFromButton,
     onMic: dictation ? () => dictation.toggle() : undefined,
