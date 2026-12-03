@@ -37,6 +37,7 @@ import * as usage from './usage-panel.ts'
 import * as ui from './overlay.ts'
 import { detectPhone, dropDesktopSubscription, notificationsSection } from './notifications.ts'
 import { isEnabled as soundOn, tring } from './sound.ts'
+import { Chimes, ticketTabs } from './chime.ts'
 
 const barEl = document.getElementById('bar') as HTMLElement
 const switcherEl = document.getElementById('switcher') as HTMLElement
@@ -124,6 +125,8 @@ const inboxPanel = new InboxPanel(focusCell, {
 })
 /** The first `inbox` after connecting is the backlog, not news worth a chime. */
 let inboxSeen = false
+/** When the tring sounds: not for a ticket's tiles, once for cards arriving together (chime.ts). */
+const chimes = new Chimes(tring)
 
 /**
  * The orchestrator agent (off unless switched on in the inbox). While
@@ -334,8 +337,9 @@ function handleMessage(msg: ServerMessage): void {
       // Only on the transition, and only from a live `status` message — the
       // `state` sent on connect is full of already-finished sessions, and
       // chiming for those would ring on every page load. `notable` filters out
-      // an app that merely finished starting up.
-      if (msg.status === 'done' && was !== 'done' && msg.notable) tring()
+      // an app that merely finished starting up. A ticket's tile never rings:
+      // its orchestrator cards do (chime.ts).
+      chimes.status(s, was, msg, ticketTabs(tickets))
       paintStatuses()
       break
     }
@@ -377,7 +381,7 @@ function handleMessage(msg: ServerMessage): void {
     case 'inbox': {
       inboxItems = msg.items
       const fresh = inboxPanel.setItems(msg.items)
-      if (inboxSeen && fresh.length > 0) tring()
+      if (inboxSeen) chimes.cards(fresh)
       inboxSeen = true
       paintStatuses()
       break
