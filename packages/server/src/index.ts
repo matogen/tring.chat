@@ -38,11 +38,16 @@ import { WorkflowSettingsStore } from './workflow/settings.ts'
 import { TicketStore } from './workflow/tickets.ts'
 import { StackGit } from './workflow/git.ts'
 import { Forge, bitbucketCreds, bitbucketCredsOrGit } from './workflow/forge.ts'
-import { claudeUnder, killTree, listProcesses, Reaper } from './workflow/reaper.ts'
+import { killTree, listProcesses, Reaper } from './workflow/reaper.ts'
 import { Parker } from './parking.ts'
+import type { Session } from './session.ts'
+import { Waker } from './waking.ts'
 import { readMemory } from './workflow/memory.ts'
 import { WorkflowRunner } from './workflow/runner.ts'
 import type { Limit } from './usage.ts'
+
+/** Below this much free memory no sleeping tile's Claude Code is brought back (waking.ts). */
+const WAKE_MIN_FREE_BYTES = 4 * 2 ** 30
 
 interface Auth {
   token: string | null
@@ -407,20 +412,39 @@ async function main(): Promise<void> {
   // is refused here never gets to send a `hello` at all.
   const wss = new WebSocketServer({ server, verifyClient: upgradeGuard(sameOrigin) })
   const hub = new Hub({ pm, token, inbox, auto, agent, workflow: runner })
-  // Idle Claude Code tiles parked to free memory, once a minute (parking.ts).
+  const allSessions = (): Session[] =>
+    pm.list().flatMap((p) => p.sessions).map((i) => pm.findSession(i.id)).filter((x): x is NonNullable<typeof x> => !!x)
+  // Idle Claude Code tiles parked to free memory, once a minute (parking.ts):
+  // sooner on a tab nobody has open.
   const parker = new Parker({
-    sessions: () => pm.list().flatMap((p) => p.sessions).map((i) => pm.findSession(i.id)).filter((x): x is NonNullable<typeof x> => !!x),
+    sessions: allSessions,
     minutes: () => (workflow.get().parkIdleMinutes ?? 30),
+    awayMinutes: () => (workflow.get().parkAwayMinutes ?? 10),
     waitsOnUser: (id) => inbox.list().some((i) => i.sessionId === id && i.kind !== 'reply'),
     viewed: () => hub.viewed(),
+    viewedProjects: () => hub.viewedProjects(),
     driven: (id) => runner.drives(id),
-    claudePid: async (shell) => claudeUnder(await listProcesses(), shell),
+    processes: () => listProcesses(),
     kill: (pid) => killTree(pid),
   })
   setInterval(() => {
     void parker.sweep().then((ids) => { if (ids.length) console.log(`tring: parked ${ids.length} idle Claude Code tile(s) to free memory`) },
       (err: Error) => console.warn('tring: parking idle tiles:', err.message))
   }, 60_000).unref()
+  // Sleeping tiles on an open tab (restored, or parked while it was not open)
+  // brought back a few at a time (waking.ts).
+  const waker = new Waker({
+    sessions: allSessions,
+    viewedProjects: () => hub.viewedProjects(),
+    viewed: () => hub.viewed(),
+    driven: (id) => runner.drives(id),
+    atOnce: () => (workflow.get().wakeAtOnce ?? 2),
+    memory: () => readMemory(),
+    minFree: WAKE_MIN_FREE_BYTES,
+  })
+  setInterval(() => {
+    void waker.tick().catch((err: Error) => console.warn('tring: bringing back sleeping tiles:', err.message))
+  }, 1000).unref()
   // A ticket's tiles hand back to the runner, so a reply card one of them
   // left (from before this build, or saved across a restart) is dropped.
   const dropDriven = (): void => { inbox.drop((i) => i.kind === 'reply' && runner.drives(i.sessionId)) }

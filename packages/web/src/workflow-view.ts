@@ -1,6 +1,6 @@
 import type { InboxItem, ProjectInfo } from '@tring/shared/protocol'
 import {
-  AGENT_ROLES, EFFORTS, MAX_AGENTS, MIN_AGENTS, MAX_ACTIVE, MIN_ACTIVE, MAX_CHECKS, MIN_CHECKS, MAX_PARK_MINUTES, STRATEGY_NAMES, type AgentRole, type PrStatus, type RoleModel, type TicketView, type WorkflowSettings,
+  AGENT_ROLES, EFFORTS, MAX_AGENTS, MIN_AGENTS, MAX_ACTIVE, MIN_ACTIVE, MAX_CHECKS, MIN_CHECKS, MAX_PARK_MINUTES, MAX_WAKE, MIN_WAKE, STRATEGY_NAMES, type AgentRole, type PrStatus, type RoleModel, type TicketView, type WorkflowSettings,
 } from '@tring/shared/workflow'
 
 /** What Settings → Workflow shows: pure, so it is tested without a page (workflow-settings.ts draws it). */
@@ -38,6 +38,16 @@ export function workflowControls(s: WorkflowSettings): WorkflowControl[] {
     key: 'parkIdleMinutes', kind: 'slider', value: s.parkIdleMinutes, min: 0, max: MAX_PARK_MINUTES, label: 'Park idle Claude tiles after (minutes)',
     hint: 'An idle Claude Code tile nobody is looking at is ended after this long to free memory (about half a gigabyte each). ' +
       'Looking at it, typing into it, or the orchestrator sending it a prompt brings it back in the same conversation. 0 never parks.',
+  }))
+  out.push(now({
+    key: 'parkAwayMinutes', kind: 'slider', value: s.parkAwayMinutes, min: 0, max: MAX_PARK_MINUTES, label: 'Park idle Claude tiles on other tabs after (minutes)',
+    hint: 'Only the tab you have open keeps its Claude Code running. An idle one on another tab is ended after this long, ' +
+      'and comes back when you open its tab again. 0 never parks them.',
+  }))
+  out.push(now({
+    key: 'wakeAtOnce', kind: 'slider', value: s.wakeAtOnce, min: MIN_WAKE, max: MAX_WAKE, label: 'Claude tiles started at once',
+    hint: 'After a restart, or on opening a tab, its tiles\' Claude Code comes back this many at a time, the next once one is up, ' +
+      'and none while the machine has under 4 GB free.',
   }))
   if (!s.multiPr) return out
   out.push(

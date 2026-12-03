@@ -23,6 +23,13 @@ const { SerializeAddon } = require('@xterm/addon-serialize') as typeof import('@
 const CWD_POLL_MS = 2000
 /** Grace period for rc files to finish before checking where we landed. */
 const CWD_ENFORCE_MS = 400
+/** Claude Code draws its input box a moment after its first hook: what waited to be typed goes in after this. */
+const UP_SETTLE_MS = 1500
+/** A brought-back Claude Code that has not reported in by now is not coming: what waited is dropped, never typed into a shell. */
+const WAKE_GIVE_UP_MS = 90_000
+
+/** Why a tile's Claude Code is not running: see Session.parked. */
+export type ParkReason = 'idle' | 'away' | 'restore'
 
 /** The Claude Code conversation a tile was running, from its SessionStart hook. */
 export interface ClaudeConversation {
@@ -87,6 +94,12 @@ export interface SessionOptions {
    */
   resume?: ClaudeConversation | null
   /**
+   * Restored from disk: `resume` is not typed in, the tile starts parked
+   * ('restore') and the waker brings its Claude Code back when its tab is open
+   * (waking.ts), a few tiles at a time rather than every tile at once.
+   */
+  asleep?: boolean
+  /**
    * Options typed in front of `--resume` when that conversation is reopened
    * (a multi-PR workflow tile's settings, tools and permission mode). Built by
    * tring, never from user input; kept so a restart reopens the tile as it was.
@@ -147,8 +160,27 @@ export class Session {
   private lastCwdPoll = 0
   private enforceTimer: NodeJS.Timeout | null = null
   private hasInput = false
-  /** Its idle Claude Code was ended to free memory (parking.ts); the conversation to bring back. */
-  parked: { id: string; cwd: string } | null = null
+  /**
+   * Its Claude Code is not running, to save memory; the conversation to bring
+   * back, and why: idle on the tab you have open, idle on a tab nobody has
+   * open (parking.ts), or restored and not brought back yet (waking.ts).
+   */
+  parked: { id: string; cwd: string; why: ParkReason } | null = null
+  /** When it was last brought back, typed into or looked at: parking counts idle from here too. */
+  wokeAt = 0
+  /** Brought back, and its Claude Code has not reported in yet: what waits to be typed until it has. */
+  private wakeQueue: (() => void)[] | null = null
+  private wakeTimer: NodeJS.Timeout | null = null
+
+  /** A device is looking at it now (ws.ts focus). */
+  looked(): void {
+    this.wokeAt = Date.now()
+  }
+
+  /** Brought back and still starting: its Claude Code has not reported in yet. */
+  get waking(): boolean {
+    return this.wakeQueue !== null
+  }
 
   /** Fires when the shell moves, so the new location gets persisted. */
   onCwdChange: (() => void) | null = null
@@ -252,11 +284,14 @@ export class Session {
     const interactive = !(this.command && autorun)
     const resume = interactive ? claudeConversation(opts.resume) : null
     this.claude = resume
+    // Restored: its conversation waits, parked, for the waker (waking.ts).
+    const sleeping = !!(resume && opts.asleep)
+    if (sleeping) this.parked = { ...resume!, why: 'restore' }
     const posix = usesPosixCd(shell)
-    if (interactive && (posix || resume)) {
+    if (interactive && (posix || (resume && !sleeping))) {
       this.enforceTimer = setTimeout(() => {
         if (posix) this.enforceCwd()
-        if (resume) this.typeResume(resume, posix)
+        if (resume && !sleeping) this.typeResume(resume, posix)
       }, CWD_ENFORCE_MS)
       this.enforceTimer.unref?.()
     }
@@ -271,9 +306,22 @@ export class Session {
     if (this.disposed) return
     // A key in a parked tile wakes its Claude Code; the key itself is not for the shell.
     if (this.parked) { this.unpark(); return }
+    this.wokeAt = Date.now()
     this.hasInput = true
     this.signal((t, now) => t.input(now, inputKind(data)))
     this.pty.write(data)
+  }
+
+  /**
+   * Runs `type` once Claude Code is up here: now if it is, else once a parked
+   * tile has been brought back and reported in. A prompt or reply typed into a
+   * tile while it sleeps would otherwise be lost, or land in the bare shell.
+   */
+  whenUp(type: () => void): void {
+    if (this.disposed) return
+    if (this.parked) this.unpark()
+    if (this.wakeQueue) this.wakeQueue.push(type)
+    else type()
   }
 
   /** The PTY's size now: whichever client owns it (see size-owner.ts). */
@@ -397,6 +445,20 @@ export class Session {
   /** The agent reported where it is; null when it has ended. See `agentCwd`. */
   agentAt(dir: string | null): void {
     this.agentCwd = dir && path.isAbsolute(dir) ? dir : null
+    // A brought-back Claude Code has reported in: what waited is typed once it has drawn its input box.
+    if (this.agentCwd && this.wakeQueue) {
+      if (this.wakeTimer) clearTimeout(this.wakeTimer)
+      this.wakeTimer = setTimeout(() => this.woke(), UP_SETTLE_MS)
+      this.wakeTimer.unref?.()
+    }
+  }
+
+  private woke(): void {
+    const queue = this.wakeQueue ?? []
+    this.wakeQueue = null
+    this.wakeTimer = null
+    if (this.disposed) return
+    for (const type of queue) type()
   }
 
   /** Where the running conversation is recorded. Only an absolute .jsonl is kept. */
@@ -467,9 +529,9 @@ export class Session {
   }
 
   /** Marks it parked, before its Claude Code is ended (parking.ts). False when there is no conversation to bring back. */
-  park(): boolean {
-    if (this.disposed || !this.claude || this.parked) return false
-    this.parked = { ...this.claude }
+  park(why: Exclude<ParkReason, 'restore'> = 'idle'): boolean {
+    if (this.disposed || !this.claude || this.parked || this.wakeQueue) return false
+    this.parked = { id: this.claude.id, cwd: this.claude.cwd, why }
     this.onClaudeChange?.()
     return true
   }
@@ -482,6 +544,18 @@ export class Session {
     const conv = this.parked
     if (this.disposed || !conv) return false
     this.parked = null
+    this.wokeAt = Date.now()
+    // Its last Claude Code was ended without a SessionEnd: not up until the new one reports in.
+    this.agentCwd = null
+    this.wakeQueue = []
+    if (this.wakeTimer) clearTimeout(this.wakeTimer)
+    this.wakeTimer = setTimeout(() => {
+      // Never came up (a resume that failed): what waited is dropped rather than typed into the shell.
+      if (this.wakeQueue?.length) console.warn(`tring: ${this.name ?? this.id}: Claude Code did not come back; ${this.wakeQueue.length} prompt(s) not typed`)
+      this.wakeQueue = null
+      this.wakeTimer = null
+    }, WAKE_GIVE_UP_MS)
+    this.wakeTimer.unref?.()
     const posix = process.platform !== 'win32'
     const cd = posix && conv.cwd && conv.cwd !== this.spawnCwd ? `cd -- ${shQuote(conv.cwd)} && ` : ''
     this.pty.write(`${cd}claude ${this.claudeArgs ? `${this.claudeArgs} ` : ''}--resume ${conv.id}\r`)
@@ -528,6 +602,9 @@ export class Session {
     this.disposed = true
     if (this.enforceTimer) clearTimeout(this.enforceTimer)
     this.enforceTimer = null
+    if (this.wakeTimer) clearTimeout(this.wakeTimer)
+    this.wakeTimer = null
+    this.wakeQueue = null
     this.kill()
     this.term.dispose()
   }

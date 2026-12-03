@@ -68,6 +68,10 @@ export interface WorkflowSettings {
   reapOrphans: boolean
   /** Minutes an idle Claude Code tile (not a ticket's) waits before it is parked to free memory; 0 never. */
   parkIdleMinutes: number
+  /** Minutes an idle Claude Code tile on a tab nobody has open waits before it is parked; 0 never. */
+  parkAwayMinutes: number
+  /** Tiles whose Claude Code is brought back at once (on opening a tab, after a restart); the rest wait their turn. */
+  wakeAtOnce: number
 }
 
 export const MIN_ACTIVE = 1
@@ -75,6 +79,8 @@ export const MAX_ACTIVE = 32
 export const MIN_CHECKS = 1
 export const MAX_CHECKS = 8
 export const MAX_PARK_MINUTES = 240
+export const MIN_WAKE = 1
+export const MAX_WAKE = 8
 
 export const MIN_AGENTS = 4
 export const MAX_AGENTS = 16
@@ -99,6 +105,8 @@ export const DEFAULT_WORKFLOW: Readonly<WorkflowSettings> = Object.freeze({
   closeIdleAgents: true,
   reapOrphans: true,
   parkIdleMinutes: 30,
+  parkAwayMinutes: 10,
+  wakeAtOnce: 2,
 })
 
 /** Whole agents, within the slider's range. */
@@ -139,6 +147,8 @@ export function mergeWorkflow(base: WorkflowSettings, patch: unknown): WorkflowS
     closeIdleAgents: typeof p['closeIdleAgents'] === 'boolean' ? p['closeIdleAgents'] : base.closeIdleAgents ?? true,
     reapOrphans: typeof p['reapOrphans'] === 'boolean' ? p['reapOrphans'] : base.reapOrphans ?? true,
     parkIdleMinutes: whole(p['parkIdleMinutes'], 0, MAX_PARK_MINUTES, base.parkIdleMinutes ?? DEFAULT_WORKFLOW.parkIdleMinutes),
+    parkAwayMinutes: whole(p['parkAwayMinutes'], 0, MAX_PARK_MINUTES, base.parkAwayMinutes ?? DEFAULT_WORKFLOW.parkAwayMinutes),
+    wakeAtOnce: whole(p['wakeAtOnce'], MIN_WAKE, MAX_WAKE, base.wakeAtOnce ?? DEFAULT_WORKFLOW.wakeAtOnce),
   }
 }
 

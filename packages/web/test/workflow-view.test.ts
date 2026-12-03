@@ -7,14 +7,14 @@ const on = { ...DEFAULT_WORKFLOW, multiPr: true }
 describe('Settings → Workflow', () => {
   it('shows only the switch while the workflow is off', () => {
     const controls = workflowControls(DEFAULT_WORKFLOW)
-    expect(controls.map((c) => c.key)).toEqual(['multiPr', 'parkIdleMinutes'])
+    expect(controls.map((c) => c.key)).toEqual(['multiPr', 'parkIdleMinutes', 'parkAwayMinutes', 'wakeAtOnce'])
     expect(controls[0]).toMatchObject({ kind: 'toggle', value: false, disabled: false, label: 'Multi-PR workflow' })
   })
 
   it('shows its options once it is on, the later ones greyed', () => {
     const controls = workflowControls(on)
     expect(controls.map((c) => c.key)).toEqual([
-      'multiPr', 'parkIdleMinutes', 'defaultStrategy', 'combinedPr', 'requireFreshReview', 'autoRestack', 'maxAgents', 'integrationCheck', 'maxActiveAgents', 'maxChecks', 'closeIdleAgents', 'reapOrphans', 'autoMerge',
+      'multiPr', 'parkIdleMinutes', 'parkAwayMinutes', 'wakeAtOnce', 'defaultStrategy', 'combinedPr', 'requireFreshReview', 'autoRestack', 'maxAgents', 'integrationCheck', 'maxActiveAgents', 'maxChecks', 'closeIdleAgents', 'reapOrphans', 'autoMerge',
       'models', 'models', 'models', 'models', 'maxPrLines', 'testFirst',
     ])
     const later = controls.filter((c) => c.later).map((c) => c.key)

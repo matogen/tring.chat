@@ -21,9 +21,17 @@ export function cleanPrompt(text: string): string {
     .trimEnd()
 }
 
-export function typePrompt(target: { write(data: string): void }, text: string): void {
-  target.write(`\x1b[200~${text}\x1b[201~`)
-  setTimeout(() => target.write('\r'), PASTE_SETTLE_MS).unref?.()
+/**
+ * A tile whose Claude Code sleeps (Session.whenUp) is brought back first, and
+ * the prompt typed once it is up: into a sleeping tile it would be lost.
+ */
+export function typePrompt(target: { write(data: string): void; whenUp?(type: () => void): void }, text: string): void {
+  const type = (): void => {
+    target.write(`\x1b[200~${text}\x1b[201~`)
+    setTimeout(() => target.write('\r'), PASTE_SETTLE_MS).unref?.()
+  }
+  if (target.whenUp) target.whenUp(type)
+  else type()
 }
 
 /** How long to give a paste of `length` characters before its Enter: a long multi-line one takes Claude Code a while. */

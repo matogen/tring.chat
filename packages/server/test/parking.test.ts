@@ -4,30 +4,42 @@ import { claudeUnder } from '../src/workflow/reaper.ts'
 
 const MIN = 60_000
 
-function tile(id: string, over: Partial<ParkableSession> = {}): ParkableSession & { parkedCalls: number } {
-  const t = {
-    id, claude: { id: `conv-${id}`, cwd: '/repo' }, tracker: { status: 'done', since: 0 }, pid: 100, parked: null as unknown,
+type Tile = ParkableSession & { parkedCalls: number; why?: string }
+
+/** A tile on tab 'p', which is open unless a test says otherwise. */
+function tile(id: string, over: Partial<ParkableSession> = {}): Tile {
+  const t: Tile = {
+    id, projectId: 'p', claude: { id: `conv-${id}`, cwd: '/repo' }, tracker: { status: 'done', since: 0 }, pid: 100, parked: null as unknown, wokeAt: 0,
     parkedCalls: 0,
     agentUp: () => true,
-    park() { if (this.parked) return false; this.parked = { ...this.claude }; this.parkedCalls++; return true },
+    park(why) { if (this.parked) return false; this.parked = { ...this.claude }; this.why = why; this.parkedCalls++; return true },
     ...over,
   }
   return t
 }
 
-function parker(sessions: ParkableSession[], o: { minutes?: number; viewed?: string[]; driven?: string[]; waiting?: string[]; now?: number } = {}) {
+function parker(sessions: ParkableSession[], o: {
+  minutes?: number; away?: number; viewed?: Set<string>; tabs?: Set<string>; driven?: string[]; waiting?: string[]; now?: () => number
+} = {}) {
   const killed: number[] = []
+  const lists = { n: 0 }
   const p = new Parker({
     sessions: () => sessions,
     minutes: () => o.minutes ?? 30,
+    awayMinutes: () => o.away ?? 10,
     waitsOnUser: (id) => (o.waiting ?? []).includes(id),
-    viewed: () => new Set(o.viewed ?? []),
+    viewed: () => o.viewed ?? new Set(),
+    viewedProjects: () => o.tabs ?? new Set(['p']),
     driven: (id) => (o.driven ?? []).includes(id),
-    claudePid: async (shell) => shell + 1,
+    // Each tile's shell is its pid, with its Claude Code at pid + 1.
+    processes: async () => {
+      lists.n++
+      return sessions.flatMap((s) => [{ pid: s.pid!, ppid: 1, started: 'a', name: 'pwsh.exe' }, { pid: s.pid! + 1, ppid: s.pid!, started: 'b', name: 'claude.exe' }])
+    },
     kill: async (pid) => { killed.push(pid) },
-    now: () => o.now ?? 60 * MIN,
+    now: o.now ?? (() => 60 * MIN),
   })
-  return { p, killed }
+  return { p, killed, lists }
 }
 
 describe('parking idle Claude Code tiles to free memory', () => {
@@ -49,13 +61,93 @@ describe('parking idle Claude Code tiles to free memory', () => {
       tile('shell', { claude: null }),
       tile('down', { agentUp: () => false }),
     ]
-    const { p, killed } = parker(tiles, { viewed: ['viewed'], driven: ['ticket'], waiting: ['asks'] })
+    const { p, killed } = parker(tiles, { viewed: new Set(['viewed']), driven: ['ticket'], waiting: ['asks'] })
     expect(await p.sweep()).toEqual([])
     expect(killed).toEqual([])
   })
 
+  it('counts idle from when its Claude Code was brought back or typed into, not from when it went done', async () => {
+    // Done for an hour, brought back (looked at, typed into) a minute ago.
+    const a = tile('a', { wokeAt: 59 * MIN })
+    const { p, killed } = parker([a])
+    expect(await p.sweep()).toEqual([])
+    expect(killed).toEqual([])
+  })
+
+  it('counts idle from when the user last looked at it, so it is not parked the moment they look away', async () => {
+    const a = tile('a')
+    let now = 60 * MIN
+    const viewed = new Set(['a'])
+    const { p } = parker([a], { viewed, now: () => now })
+    expect(await p.sweep()).toEqual([])
+    viewed.clear()
+    now += MIN
+    expect(await p.sweep()).toEqual([])
+    now += 30 * MIN
+    expect(await p.sweep()).toEqual(['a'])
+  })
+
+  it('reads the process list once a sweep, however many tiles it parks', async () => {
+    const tiles = Array.from({ length: 30 }, (_, i) => tile(`t${i}`, { pid: 100 + i * 10 }))
+    const { p, killed, lists } = parker(tiles)
+    expect(await p.sweep()).toHaveLength(30)
+    expect(lists.n).toBe(1)
+    expect(killed).toHaveLength(30)
+  })
+
+  it('does not read the process list when nothing qualifies', async () => {
+    const { p, lists } = parker([tile('a', { tracker: { status: 'busy', since: 0 } })])
+    await p.sweep()
+    expect(lists.n).toBe(0)
+  })
+
+  it('never runs two sweeps at once: a slow sweep is not joined by the next', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    const a = tile('a')
+    const { p, killed } = parker([a])
+    const kill = (p as unknown as { d: { kill: (pid: number) => Promise<void> } }).d
+    const first = kill.kill
+    kill.kill = async (pid) => { await gate; await first(pid) }
+    const one = p.sweep()
+    expect(await p.sweep()).toEqual([])
+    release()
+    expect(await one).toEqual(['a'])
+    expect(killed).toEqual([101])
+  })
+
   it('parks nothing when the setting is 0', async () => {
     const { p } = parker([tile('a')], { minutes: 0 })
+    expect(await p.sweep()).toEqual([])
+  })
+
+  it('parks a tile on a tab nobody has open sooner, as away, so its tab brings it back', async () => {
+    // Done 15 minutes ago: under the 30 of an open tab, over the 10 of a closed one.
+    const open = tile('open', { tracker: { status: 'done', since: 45 * MIN } })
+    const closed = tile('closed', { projectId: 'q', tracker: { status: 'done', since: 45 * MIN } })
+    const { p } = parker([open, closed])
+    expect(await p.sweep()).toEqual(['closed'])
+    expect((closed as Tile).why).toBe('away')
+    const idle = tile('idle')
+    await parker([idle]).p.sweep()
+    expect((idle as Tile).why).toBe('idle')
+  })
+
+  it('counts a closed tab\'s idle from when it was last open', async () => {
+    const a = tile('a')
+    let now = 60 * MIN
+    const tabs = new Set(['p'])
+    const { p } = parker([a], { minutes: 0, tabs, now: () => now })
+    expect(await p.sweep()).toEqual([])
+    tabs.clear()
+    now += 5 * MIN
+    expect(await p.sweep()).toEqual([])
+    now += 6 * MIN
+    expect(await p.sweep()).toEqual(['a'])
+  })
+
+  it('never parks on a closed tab when that setting is 0', async () => {
+    const { p } = parker([tile('a', { projectId: 'q' })], { away: 0 })
     expect(await p.sweep()).toEqual([])
   })
 })

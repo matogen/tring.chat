@@ -60,6 +60,11 @@ export class Hub {
   viewed(): Set<string> {
     return new Set([...this.clients].filter((c) => c.authed && c.focusedId).map((c) => c.focusedId!))
   }
+
+  /** The tabs some device has open now: only theirs keep Claude Code running (parking.ts, waking.ts). */
+  viewedProjects(): Set<string> {
+    return new Set([...this.clients].filter((c) => c.authed && c.projectId).map((c) => c.projectId!))
+  }
   private readonly timer: NodeJS.Timeout
   private update: UpdateInfo | null = null
   /** Which client each session's PTY is sized for. */
@@ -218,7 +223,9 @@ export class Hub {
         if (!msg.id) break
         const s = this.find(msg.id)
         if (!s) break
-        // Looking at a parked tile brings its Claude Code back (parking.ts).
+        // Looking at a parked tile brings its Claude Code back (parking.ts),
+        // and restarts the idle time before any tile is parked.
+        s.looked?.()
         s.unpark?.()
         // Focusing is using: this device takes the size. Its own replay comes
         // just below, after the resize, so it is drawn at the new size.
