@@ -17,9 +17,10 @@ describe('workflow settings', () => {
   it('starts with the multi-PR workflow off, and its sub-options at their defaults', async () => {
     const { s } = await store()
     expect(s.get()).toEqual({
+      autoMerge: true, maxActiveAgents: 8, maxChecks: 2, closeIdleAgents: true, reapOrphans: true, parkIdleMinutes: 30, parkAwayMinutes: 10, wakeAtOnce: 2,
       multiPr: false,
       requireFreshReview: true,
-      autoRestack: 'offer',
+      autoRestack: 'auto',
       maxAgents: 4,
       maxPrLines: null,
       testFirst: false,
@@ -58,12 +59,19 @@ describe('workflow settings', () => {
     expect((await s.update({ maxAgents: 7.6 })).maxAgents).toBe(8)
   })
 
+  it('keeps the limits across tickets within range, in whole numbers', async () => {
+    const { s } = await store()
+    expect(await s.update({ maxActiveAgents: 0, maxChecks: 99 })).toMatchObject({ maxActiveAgents: 1, maxChecks: 8 })
+    expect(await s.update({ maxActiveAgents: 5.4, maxChecks: 'two' })).toMatchObject({ maxActiveAgents: 5, maxChecks: 8 })
+    expect(await s.update({ closeIdleAgents: false, reapOrphans: 'no' })).toMatchObject({ closeIdleAgents: false, reapOrphans: true })
+  })
+
   it('ignores values of the wrong kind and keys it does not know', async () => {
     const { s } = await store()
     const next = await s.update({ multiPr: 'yes', autoRestack: 'sometimes', maxAgents: 'many', shell: 'rm -rf /' })
     expect(next).toEqual(s.get())
     expect(next.multiPr).toBe(false)
-    expect(next.autoRestack).toBe('offer')
+    expect(next.autoRestack).toBe('auto')
     expect(next.maxAgents).toBe(4)
     expect('shell' in next).toBe(false)
   })
@@ -72,7 +80,7 @@ describe('workflow settings', () => {
     expect((await store('not json')).s.get().multiPr).toBe(false)
     expect((await store('[1,2]')).s.get().maxAgents).toBe(4)
     const partial = (await store(JSON.stringify({ multiPr: true, maxAgents: 99, autoRestack: 7 }))).s.get()
-    expect(partial).toMatchObject({ multiPr: true, maxAgents: 16, autoRestack: 'offer' })
+    expect(partial).toMatchObject({ multiPr: true, maxAgents: 16, autoRestack: 'auto' })
   })
 })
 

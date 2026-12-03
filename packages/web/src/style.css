@@ -944,6 +944,22 @@ body.tile-dragging, body.tile-dragging .tile { cursor: grabbing; }
 .card-where { color: var(--dim); font-size: 12px; }
 .card-heading { color: var(--muted); font-size: 12px; }
 .card-age { margin-left: auto; color: var(--dim); font: 11px var(--mono); }
+/* Every card's ×: it asks first (dismiss.ts). */
+.card-dismiss {
+  flex: none;
+  margin: -4px -6px -4px 4px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--dim);
+  font: 16px/1 var(--sans, inherit);
+  cursor: pointer;
+}
+.card-dismiss:hover, .card-dismiss:focus-visible { color: var(--text, inherit); background: rgba(255, 255, 255, 0.06); }
+@media (max-width: 720px) {
+  .card-dismiss { min-width: 44px; min-height: 44px; margin: -12px -6px -12px 0; font-size: 20px; }
+}
 .card-note { margin: 0 0 6px; color: var(--muted); }
 .card-body, .card-message {
   margin: 0;
@@ -960,6 +976,11 @@ pre.card-body {
 }
 .card-tool { margin-top: 4px; font: 11px var(--mono); color: var(--dim); }
 .card-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.card-manual { flex-basis: 100%; }
+.card-manual > summary { cursor: pointer; color: var(--dim); font-size: 12px; width: max-content; }
+.card-manual[open] { display: flex; flex-wrap: wrap; gap: 8px; }
+.card-manual[open] > summary { flex-basis: 100%; }
+.card-warning { white-space: pre-line; margin: 0 0 8px; color: var(--red); font-size: 13px; }
 .card-reason, .card-other, .card-reply {
   width: 100%;
   box-sizing: border-box;
@@ -1468,6 +1489,22 @@ body.card-full-open .term-voice { display: none; }
 .stack-integration.failing, .stack-integration.conflict { border-style: solid; border-color: var(--red, #d33); color: var(--text); }
 .stack-integration.running { border-color: var(--amber, #d9a400); }
 .stack-final { color: var(--muted); font-size: 11px; }
+button.stack-integration { font: inherit; background: none; cursor: pointer; }
+/* The phone's way between a ticket's overview and its tiles; the desktop shows both at once. */
+.stack-toggle { display: none; }
+@media (max-width: 720px) {
+  #stack { align-content: flex-start; }
+  .stack-toggle {
+    display: block; width: 100%; min-height: 44px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px;
+    background: none; color: var(--text); font: inherit; font-size: 14px; text-align: left; cursor: pointer;
+  }
+  /* Open, the overview is the screen (and scrolls); closed, it is the one bar that opens it again. */
+  #stack.open { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+  #stack.open ~ #ring { display: none; }
+  #stack:not(.open) > :not(.stack-toggle) { display: none; }
+  #stack.open .stack-row { width: 100%; }
+  #stack.open .stack-chip, #stack.open button.stack-integration { min-height: 44px; }
+}
 
 /* A tab opened without you (a ticket's): a mint underline until it is opened. */
 .tab.fresh:not(.active) { color: var(--text); border-bottom-color: var(--mint); animation: tab-fresh 1.2s ease-in-out 3; }

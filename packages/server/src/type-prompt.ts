@@ -21,7 +21,56 @@ export function cleanPrompt(text: string): string {
     .trimEnd()
 }
 
-export function typePrompt(target: { write(data: string): void }, text: string): void {
+/**
+ * A tile whose Claude Code sleeps (Session.whenUp) is brought back first, and
+ * the prompt typed once it is up: into a sleeping tile it would be lost.
+ */
+export function typePrompt(target: { write(data: string): void; whenUp?(type: () => void): void }, text: string): void {
+  const type = (): void => {
+    target.write(`\x1b[200~${text}\x1b[201~`)
+    setTimeout(() => target.write('\r'), PASTE_SETTLE_MS).unref?.()
+  }
+  if (target.whenUp) target.whenUp(type)
+  else type()
+}
+
+/** How long to give a paste of `length` characters before its Enter: a long multi-line one takes Claude Code a while. */
+export function pasteSettleMs(length: number): number {
+  return PASTE_SETTLE_MS + Math.min(1500, Math.round(length / 20))
+}
+
+export interface SubmitTiming {
+  /** How long to wait for the submit to show after each Enter. */
+  confirmMs: number
+  /** Enters in all, the first included. */
+  tries: number
+  sleep: (ms: number) => Promise<void>
+}
+
+const REAL_TIMING: SubmitTiming = {
+  confirmMs: 1500, tries: 3, sleep: (ms) => new Promise((res) => { setTimeout(res, ms).unref?.() }),
+}
+
+/**
+ * typePrompt, then makes sure it was submitted: an Enter that lands while
+ * Claude Code is still taking in a long paste is lost, and the prompt sits in
+ * the input box (CYPHERVIEW/4, CYPHERVIEW/9). `submitted` says whether the
+ * submit showed (Claude Code's UserPromptSubmit hook); until it does, Enter is
+ * sent again, `tries` in all. An Enter on an empty input does nothing. Resolves
+ * to whether the submit was seen.
+ */
+export async function submitPrompt(target: { write(data: string): void }, text: string, submitted: () => boolean,
+  timing: Partial<SubmitTiming> = {}): Promise<boolean> {
+  const t = { ...REAL_TIMING, ...timing }
   target.write(`\x1b[200~${text}\x1b[201~`)
-  setTimeout(() => target.write('\r'), PASTE_SETTLE_MS).unref?.()
+  await t.sleep(pasteSettleMs(text.length))
+  for (let n = 0; n < t.tries; n++) {
+    target.write('\r')
+    for (let waited = 0; waited < t.confirmMs; waited += 100) {
+      if (submitted()) return true
+      await t.sleep(100)
+    }
+    if (submitted()) return true
+  }
+  return false
 }

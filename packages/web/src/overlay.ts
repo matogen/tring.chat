@@ -120,6 +120,8 @@ export function openPicker(
   projects: ProjectInfo[],
   doneCount: number,
   cb: PickerCallbacks,
+  /** A ticket tab's tiles by slot: its PR's number and title (ticketTileLabels), in place of the tile's own name. */
+  labels?: ReadonlyMap<number, string>,
 ): void {
   const panel = el('div', 'panel picker')
   panel.append(el('h2', undefined, project ? project.name : 'No project'))
@@ -139,7 +141,7 @@ export function openPicker(
     if (s?.status === 'busy') row.classList.add('dim')
     if (!s) row.classList.add('dim')
     row.append(el('span', 'key', touch ? String(slot) : legendForSlot(slot)))
-    row.append(el('span', 'nm', s ? (s.name ?? s.title ?? s.cwd.split('/').pop() ?? 'shell') : '— empty'))
+    row.append(el('span', 'nm', s ? (labels?.get(slot) ?? s.name ?? s.title ?? s.cwd.split('/').pop() ?? 'shell') : '— empty'))
     if (s) row.append(el('span', 'tag', s.status))
     row.onclick = () => { close(); cb.onPickSlot(slot) }
     rows.append(row)
@@ -530,14 +532,14 @@ export function openCleanupDialog(title: string, items: CleanupChoice[], onRemov
   open(panel)
 }
 
-export function openConfirm(title: string, body: string, onYes: () => void): void {
+export function openConfirm(title: string, body: string, onYes: () => void, yes = 'Confirm'): void {
   const panel = el('div', 'panel')
   panel.append(el('h2', undefined, title))
   panel.append(el('p', 'hint', body))
   const actions = el('div', 'actions')
   const cancel = el('button', 'btn', 'Cancel') as HTMLButtonElement
   cancel.onclick = () => close()
-  const ok = el('button', 'btn primary', 'Confirm') as HTMLButtonElement
+  const ok = el('button', 'btn primary', yes) as HTMLButtonElement
   ok.onclick = () => { close(); onYes() }
   actions.append(cancel, ok)
   panel.append(actions)

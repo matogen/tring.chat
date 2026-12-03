@@ -70,7 +70,7 @@ describe('TicketStore', () => {
       x.log.push({ at: 1_700_000_000_000, pr: 1, who: 'coder', text: 'interface ready: orders(id, total)' })
     })
     const files = await readdir(path.join(dir, 'tickets', 'CHV-3193'))
-    expect(files.sort()).toEqual(['CHV-3193-1.md', 'CHV-3193.md'])
+    expect(files.sort()).toEqual(['CHV-3193-1.handoff.md', 'CHV-3193-1.md', 'CHV-3193.md'])
     const local = await readFile(path.join(dir, 'tickets', 'CHV-3193', 'CHV-3193-1.md'), 'utf8')
     expect(local).toContain('# CHV-3193-1 Orders table')
     expect(local).toContain('The orders table and its migration.')
@@ -83,6 +83,41 @@ describe('TicketStore', () => {
     const parent = await readFile(path.join(dir, 'tickets', 'CHV-3193', 'CHV-3193.md'), 'utf8')
     expect(parent).toContain('As a user I want to see my orders.')
     expect(parent).toContain('CHV-3193-1')
+  })
+
+  it('keeps a short handoff per PR current: where it is, what is done, open findings, decisions, the next step and quirks', async () => {
+    const { store, dir } = await open()
+    const t = await store.create(spec)
+    const file = store.handoffPath(t, 1)
+    expect(file).toBe(path.join(dir, 'tickets', 'CHV-3193', 'CHV-3193-1.handoff.md'))
+    await store.update(t.id, (x) => {
+      x.plan = plan
+      x.phase = 'building'
+      x.prs = [{ ...stackPr, work: 'coding', headSha: 'abc123def456', worktree: '/wt/1' }]
+      x.log.push({ at: 1, pr: 1, who: 'coder', text: 'interface ready: orders(id, total)' })
+      x.decisions.push({ pr: 1, decision: 'ids are bigint', why: 'the other tables use bigint', at: 2 })
+      x.quirks = [{ repo: x.repos[0]!.id, text: 'vitest needs NODE_PATH set to the main checkout node_modules', by: 'coder', at: 3 }]
+    })
+    let h = await readFile(file, 'utf8')
+    expect(h).toContain('# Handoff: CHV-3193-1 Orders table')
+    expect(h).toContain('read it first and carry on from\nhere; do not re-explore')
+    expect(h).toContain('- Status: coding (coding)')
+    expect(h).toContain('- HEAD: abc123def456')
+    expect(h).toContain('## Next step\n\nFinish your scope, commit, run npm test, and call report (tests_passing) with the sha.')
+    expect(h).toContain('- coder: interface ready: orders(id, total)')
+    expect(h).toContain('- ids are bigint (the other tables use bigint)')
+    expect(h).toContain('- vitest needs NODE_PATH set to the main checkout node_modules')
+    // Rewritten on the next change: a fix sent to it.
+    await store.update(t.id, (x) => {
+      const p = x.prs[0]!
+      p.work = 'fixing'
+      p.review = { round: 1, reviewer: null, range: { base: 'a', head: 'b' }, findings: [
+        { id: '1.1.1', severity: 'high', file: 'db/orders.sql', line: 4, summary: 'total can be null', holds: true, resolution: 'fix-requested', routedTo: null },
+      ] }
+    })
+    h = await readFile(file, 'utf8')
+    expect(h).toContain('- 1.1.1 [high, holds] db/orders.sql:4: total can be null (fix-requested)')
+    expect(h).toContain('## Next step\n\nFix or decline each finding marked fix-requested')
   })
 
   it('keeps a key that is not a safe directory name out of other directories', async () => {

@@ -7,14 +7,14 @@ const on = { ...DEFAULT_WORKFLOW, multiPr: true }
 describe('Settings → Workflow', () => {
   it('shows only the switch while the workflow is off', () => {
     const controls = workflowControls(DEFAULT_WORKFLOW)
-    expect(controls.map((c) => c.key)).toEqual(['multiPr'])
+    expect(controls.map((c) => c.key)).toEqual(['multiPr', 'parkIdleMinutes', 'parkAwayMinutes', 'wakeAtOnce'])
     expect(controls[0]).toMatchObject({ kind: 'toggle', value: false, disabled: false, label: 'Multi-PR workflow' })
   })
 
   it('shows its options once it is on, the later ones greyed', () => {
     const controls = workflowControls(on)
     expect(controls.map((c) => c.key)).toEqual([
-      'multiPr', 'defaultStrategy', 'combinedPr', 'requireFreshReview', 'autoRestack', 'maxAgents', 'integrationCheck',
+      'multiPr', 'parkIdleMinutes', 'parkAwayMinutes', 'wakeAtOnce', 'defaultStrategy', 'combinedPr', 'requireFreshReview', 'autoRestack', 'maxAgents', 'integrationCheck', 'maxActiveAgents', 'maxChecks', 'closeIdleAgents', 'reapOrphans', 'autoMerge',
       'models', 'models', 'models', 'models', 'maxPrLines', 'testFirst',
     ])
     const later = controls.filter((c) => c.later).map((c) => c.key)
@@ -106,17 +106,26 @@ describe('workflow cards', () => {
         { id: 'approve', label: 'Approve', primary: true },
         { id: 'revise', label: 'Change…', needsText: true },
         { id: 'agents', label: 'Agents', needsValue: { min: 4, max: 16, value: 6 } },
+        { id: 'resume:3', label: 'Resume CHV-9-3', manual: true },
       ],
     }))
     expect(v).toEqual({
       pinned: false, heading: 'Plan for CHV-9: 3 PR(s)', body: '**CHV-9-1** table', picker: null,
       buttons: [
-        { id: 'approve', label: 'Approve', primary: true, input: 'none', keyed: false },
-        { id: 'revise', label: 'Change…', primary: false, input: 'text', keyed: false },
-        { id: 'agents', label: 'Agents', primary: false, input: 'value', keyed: false, min: 4, max: 16, value: 6 },
+        { id: 'approve', label: 'Approve', primary: true, input: 'none', keyed: false, manual: false },
+        { id: 'revise', label: 'Change…', primary: false, input: 'text', keyed: false, manual: false },
+        { id: 'agents', label: 'Agents', primary: false, input: 'value', keyed: false, manual: false, min: 4, max: 16, value: 6 },
+        // An override of what tring does by itself: in the Manual menu, never on a digit key.
+        { id: 'resume:3', label: 'Resume CHV-9-3', primary: false, input: 'none', keyed: false, manual: true },
       ],
     })
     expect(workflowCard(item({ kind: 'feature', title: 'CHV-9 Orders' })).pinned).toBe(true)
+  })
+
+  it('asks for Cancel ticket to be typed under its warning, never on a click or a digit key', () => {
+    const confirm = { word: 'cancel', warning: 'Cancelling CHV-9 stops its agents.' }
+    const v = workflowCard(item({ kind: 'feature', actions: [{ id: 'cancel', label: 'Cancel ticket', confirm }] }))
+    expect(v.buttons).toEqual([{ id: 'cancel', label: 'Cancel ticket', primary: false, input: 'confirm', confirm, keyed: false, manual: false }])
   })
 
   it('changes its signature when what the card shows changes, and only then', () => {
@@ -128,7 +137,7 @@ describe('workflow cards', () => {
 })
 
 import type { TicketView } from '@tring/shared/workflow'
-import { tabBadges, workRows, workTitle } from '../src/workflow-view.ts'
+import { tabBadges, ticketTileLabels, workRows, workTitle } from '../src/workflow-view.ts'
 
 const pr = (over: Partial<TicketView['repos'][number]['prs'][number]> & { index: number }): TicketView['repos'][number]['prs'][number] => ({
   key: `CHV-9-${over.index}`, title: `PR ${over.index}`, status: 'planned', on: 'develop', branch: 'b', prUrl: null, work: 'idle',
@@ -167,6 +176,17 @@ describe('the stack rail and tab badge', () => {
     expect(rows[0]!.chips[1]!.on).toBe('CHV-9-1')
   })
 
+  it('says a PR waits on the peer it asked, not on the user', () => {
+    const [row] = workRows(view([
+      pr({ index: 3, status: 'review-clean' }),
+      pr({ index: 4, status: 'coding', on: 'CHV-9-3', work: 'coding', waitingOn: 'CHV-9-3' }),
+    ]))
+    expect(row!.chips.map((c) => [c.key, c.label, c.marks])).toEqual([
+      ['CHV-9-3', 'review clean', []],
+      ['CHV-9-4', 'waiting on CHV-9-3', []],
+    ])
+  })
+
   it('joins a stack\'s units bottom up, and leaves independent ones side by side on the base', () => {
     const stacked = workRows(view([pr({ index: 1 }), pr({ index: 2, on: 'CHV-9-1' }), pr({ index: 3 })]))[0]!
     expect(stacked.shape).toBe('stack')
@@ -190,14 +210,39 @@ describe('the stack rail and tab badge', () => {
       integration: { status: 'failing', sha: 'abc' },
       combined: { branch: 'feature/CHV-9-orders', status: 'pushed', prUrl: 'https://x/pr/9', commits: [] },
     }))[0]!
-    expect(row.integration).toEqual({ state: 'failing', label: 'fails together' })
+    expect(row.integration).toEqual({ state: 'failing', label: 'fails together', slot: null })
     expect(row.combined).toEqual({ branch: 'feature/CHV-9-orders', label: 'final PR open', prUrl: 'https://x/pr/9' })
     expect(workRows(view([pr({ index: 1 })]))[0]!.integration).toBeNull()
+  })
+
+  it('opens the tile at work on a PR: its reviewer\'s while it is reviewed, else its coder\'s; nothing when neither is open', () => {
+    const chips = workRows(view([
+      pr({ index: 1, status: 'coding', work: 'coding', slot: 2 }),
+      pr({ index: 2, status: 'in-review', reviewing: true, slot: 3, reviewSlot: 7 }),
+      pr({ index: 3, status: 'review-clean', slot: null, reviewSlot: 8 }),
+      pr({ index: 4, status: 'planned' }),
+    ]))[0]!.chips
+    expect(chips.map((c) => c.slot)).toEqual([2, 7, 8, null])
+    const row = workRows(view([pr({ index: 1 })], {}, { integration: { status: 'running', sha: 'm1', slot: 9 } }))[0]!
+    expect(row.integration).toMatchObject({ state: 'running', slot: 9 })
+    // Waiting for room under tring's limits: said so.
+    const queued = workRows(view([pr({ index: 1 })], {}, { integration: { status: 'waiting', sha: null, slot: null, queued: true } }))[0]!
+    expect(queued.integration).toMatchObject({ state: 'waiting', label: 'queued to test together' })
+  })
+
+  it('names a ticket\'s tiles for the picker by PR number and title, the planner and others keeping their own', () => {
+    const labels = ticketTileLabels(view([
+      pr({ index: 1, title: 'Orders table', slot: 2 }),
+      pr({ index: 2, title: 'Orders API', slot: 3, reviewSlot: 5 }),
+    ], {}, { integration: { status: 'running', sha: 'm1', slot: 6 } }))
+    expect([...labels.entries()]).toEqual([[2, '1 Orders table'], [3, '2 Orders API'], [5, '2 review: Orders API'], [6, 'api: testing together']])
+    expect(labels.has(1)).toBe(false)
   })
 
   it('titles the work view with the ticket, its strategy and its phase', () => {
     expect(workTitle(view([], { strategy: 'single', phase: 'awaiting-approval' }))).toBe('CHV-9 · single PR · awaiting approval')
     expect(workTitle(view([], { strategy: null, phase: 'planning' }))).toBe('CHV-9 · planning')
+    expect(workTitle(view([], { strategy: 'stacked', phase: 'integrating', ready: true }))).toBe('CHV-9 · stacked PRs · ready to push')
   })
 })
 
@@ -234,5 +279,8 @@ describe('workflow cards: what a digit key presses', () => {
   it('never what pushes, opens the final PR or cleans up', () => {
     const v = workflowCard(item({ id: 't1:push', actions: ['push', 'push-single', 'open-final', 'cleanup', 'later'].map((id) => ({ id, label: id })) }))
     expect(v.buttons.filter((b) => b.keyed).map((b) => b.id)).toEqual(['later'])
+    // The built card's pushes, by their verb.
+    const built = workflowCard(item({ id: 't1:built:1.a1', actions: ['push-all', 'push-stack:1', 'push-single:api', 'pick:A'].map((id) => ({ id, label: id })) }))
+    expect(built.buttons.filter((b) => b.keyed).map((b) => b.id)).toEqual(['pick:A'])
   })
 })

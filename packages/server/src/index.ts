@@ -37,9 +37,17 @@ import { realGit } from './git-worktrees.ts'
 import { WorkflowSettingsStore } from './workflow/settings.ts'
 import { TicketStore } from './workflow/tickets.ts'
 import { StackGit } from './workflow/git.ts'
-import { Forge, bitbucketCreds } from './workflow/forge.ts'
+import { Forge, bitbucketCreds, bitbucketCredsOrGit } from './workflow/forge.ts'
+import { killTree, listProcesses, Reaper } from './workflow/reaper.ts'
+import { Parker } from './parking.ts'
+import type { Session } from './session.ts'
+import { Waker } from './waking.ts'
+import { readMemory } from './workflow/memory.ts'
 import { WorkflowRunner } from './workflow/runner.ts'
 import type { Limit } from './usage.ts'
+
+/** Below this much free memory no sleeping tile's Claude Code is brought back (waking.ts). */
+const WAKE_MIN_FREE_BYTES = 4 * 2 ** 30
 
 interface Auth {
   token: string | null
@@ -263,6 +271,8 @@ async function main(): Promise<void> {
   /** Redraws the workflow's cards when a ticket changes; set once the inbox can show them. */
   let onTickets: () => void = () => {}
   const mcpScript = bundledScript(here, 'tring-mcp', existsSync)
+  // Its Bitbucket token is read at each call (env, bitbucket.json, then git's credential helper): never logged.
+  const forge = new Forge({ bitbucket: () => bitbucketCredsOrGit(configDir) })
   const runner = new WorkflowRunner({
     store: tickets,
     settings: workflow,
@@ -283,7 +293,9 @@ async function main(): Promise<void> {
     mcpScript,
     node: process.execPath,
     onChange: () => onTickets(),
-    forge: new Forge({ bitbucket: () => bitbucketCreds(configDir) }),
+    forge,
+    reaper: new Reaper(),
+    memory: () => readMemory(),
   })
   await runner.load()
   runner.start()
@@ -375,9 +387,10 @@ async function main(): Promise<void> {
       },
     },
     forges: () => ({ bitbucket: bitbucketCreds(configDir) !== null, file: path.join(configDir, 'bitbucket.json') }),
+    forgeCheck: async () => ({ bitbucket: await forge.bitbucketUser() }),
     stack: runner,
     gate: (id, tool, input) => runner.gate(id, tool, input),
-    onHook: (id) => runner.onHook(id),
+    onHook: (id, event, payload) => runner.onHook(id, event, payload?.source),
     driven: (id) => runner.drives(id),
     onUsage: (report) => { limits = report.limits },
     cleanup: { plan: (id) => runner.cleanupPlan(id), run: (id, items) => runner.cleanup(id, items) },
@@ -399,6 +412,39 @@ async function main(): Promise<void> {
   // is refused here never gets to send a `hello` at all.
   const wss = new WebSocketServer({ server, verifyClient: upgradeGuard(sameOrigin) })
   const hub = new Hub({ pm, token, inbox, auto, agent, workflow: runner })
+  const allSessions = (): Session[] =>
+    pm.list().flatMap((p) => p.sessions).map((i) => pm.findSession(i.id)).filter((x): x is NonNullable<typeof x> => !!x)
+  // Idle Claude Code tiles parked to free memory, once a minute (parking.ts):
+  // sooner on a tab nobody has open.
+  const parker = new Parker({
+    sessions: allSessions,
+    minutes: () => (workflow.get().parkIdleMinutes ?? 30),
+    awayMinutes: () => (workflow.get().parkAwayMinutes ?? 10),
+    waitsOnUser: (id) => inbox.list().some((i) => i.sessionId === id && i.kind !== 'reply'),
+    viewed: () => hub.viewed(),
+    viewedProjects: () => hub.viewedProjects(),
+    driven: (id) => runner.drives(id),
+    processes: () => listProcesses(),
+    kill: (pid) => killTree(pid),
+  })
+  setInterval(() => {
+    void parker.sweep().then((ids) => { if (ids.length) console.log(`tring: parked ${ids.length} idle Claude Code tile(s) to free memory`) },
+      (err: Error) => console.warn('tring: parking idle tiles:', err.message))
+  }, 60_000).unref()
+  // Sleeping tiles on an open tab (restored, or parked while it was not open)
+  // brought back a few at a time (waking.ts).
+  const waker = new Waker({
+    sessions: allSessions,
+    viewedProjects: () => hub.viewedProjects(),
+    viewed: () => hub.viewed(),
+    driven: (id) => runner.drives(id),
+    atOnce: () => (workflow.get().wakeAtOnce ?? 2),
+    memory: () => readMemory(),
+    minFree: WAKE_MIN_FREE_BYTES,
+  })
+  setInterval(() => {
+    void waker.tick().catch((err: Error) => console.warn('tring: bringing back sleeping tiles:', err.message))
+  }, 1000).unref()
   // A ticket's tiles hand back to the runner, so a reply card one of them
   // left (from before this build, or saved across a restart) is dropped.
   const dropDriven = (): void => { inbox.drop((i) => i.kind === 'reply' && runner.drives(i.sessionId)) }

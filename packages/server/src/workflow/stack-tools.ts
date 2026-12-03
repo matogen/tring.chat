@@ -8,6 +8,17 @@ import type { ToolDef } from '../orchestrator-tools.ts'
 
 export type Role = 'planner' | 'coder' | 'reviewer' | 'integrator'
 
+/** Coders, reviewers and integrators: what they learn about the environment outlives them. */
+const QUIRK: ToolDef = {
+  name: 'record_quirk',
+  description: 'Record something about this repo\'s environment that cost you time and that every agent after you should know, e.g. "npm scripts with VAR=x prefixes need Git Bash as the script shell on Windows" or "vitest here needs NODE_PATH set to the main checkout\'s node_modules". It goes into every handoff for this repo. Not for code findings.',
+  inputSchema: {
+    type: 'object',
+    properties: { quirk: { type: 'string', description: 'The quirk and what to do about it, in a sentence or two.' } },
+    required: ['quirk'], additionalProperties: false,
+  },
+}
+
 const COMMON: ToolDef[] = [
   {
     name: 'stack_brief',
@@ -102,11 +113,29 @@ const CODER: ToolDef[] = [
   },
   {
     name: 'request_change',
-    description: 'Ask the PR that owns a file for a change you need there (you may not edit it yourself).',
+    description: 'Ask the PR that owns a file for a change you need there, instead of the user. Its agent makes the change or lets you edit the files (a lease), and its answer is typed to you; when it is not at work, tring lets you edit them at once. Name the files.',
     inputSchema: {
       type: 'object',
-      properties: { to_pr: { type: 'integer', minimum: 1 }, what: { type: 'string' } },
+      properties: {
+        to_pr: { type: 'integer', minimum: 1, description: 'The PR that owns the file(s): the n in <KEY>-n.' },
+        what: { type: 'string', description: 'The change you need, and why your PR needs it.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'The files, relative to the repo root (e.g. "app.ts").' },
+      },
       required: ['to_pr', 'what'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'answer_request',
+    description: 'Answer another PR\'s request_change to you: "done" (you made the change), "lease" (it may edit the files itself, when the change needs code only its branch has), or "decline" (it goes against the plan; the user then decides).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'The request id, e.g. "r1".' },
+        outcome: { type: 'string', enum: ['done', 'lease', 'decline'] },
+        note: { type: 'string', description: 'What you changed, what it may change, or why you decline.' },
+      },
+      required: ['id', 'outcome', 'note'],
       additionalProperties: false,
     },
   },
@@ -117,6 +146,17 @@ const CODER: ToolDef[] = [
       type: 'object',
       properties: { name: { type: 'string' }, contract: { type: 'string' }, why: { type: 'string' } },
       required: ['name', 'contract', 'why'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'use_worktree',
+    description: 'Only when tring could not make your worktree and you made one yourself (git worktree add, on your PR\'s branch): tell tring its path. ' +
+      'tring checks it is a worktree of your PR\'s repo on your branch, and from then on lets you edit there. Never use it for another checkout.',
+    inputSchema: {
+      type: 'object',
+      properties: { path: { type: 'string', description: 'The worktree\'s folder, e.g. C:\\code\\api.worktrees\\CHV-12-3.' } },
+      required: ['path'],
       additionalProperties: false,
     },
   },
@@ -134,8 +174,23 @@ const CODER: ToolDef[] = [
     },
   },
   {
+    name: 'reply_review_comment',
+    description: 'Answer a reviewer\'s comment on your PR after triaging it (tring sent it to you with its id). fixed: you changed the code (commit and report tests_passing first); give the commit. replied: no change, because it is a false positive or out of scope; say why. ask_user: you cannot call it (a design decision, or you are unsure); ask the user, who decides on a card. tring posts fixed and replied on the PR, marked as written by tring.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'integer', description: 'The comment\'s id, as sent to you (#123 is 123).' },
+        outcome: { type: 'string', enum: ['fixed', 'replied', 'ask_user'] },
+        text: { type: 'string', description: 'fixed: what changed; replied: why nothing changes, briefly; ask_user: the question for the user.' },
+        commit: { type: 'string', description: 'fixed: the commit sha that fixes it.' },
+      },
+      required: ['id', 'outcome', 'text'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'blocked',
-    description: 'Only when going on would be destructive or wasted: a conflict in a file you do not own, something broken outside your PR, a plan that cannot work as written. It stops your PR and goes to the user on the ticket\'s card; their answer is typed back to you. A question the brief leaves open is not this: decide it and call record_decision.',
+    description: 'Only when going on would be destructive or wasted: a conflict in a file you do not own, something broken outside your PR, a plan that cannot work as written. It stops your PR and goes to the user on the ticket\'s card; their answer is typed back to you. A question the brief leaves open is not this: decide it and call record_decision. Nor is a file another PR owns: ask that PR with request_change.',
     inputSchema: {
       type: 'object',
       properties: { reason: { type: 'string', description: 'What stops you, and what you need to go on.' } },
@@ -168,6 +223,7 @@ const REVIEWER: ToolDef[] = [{
         },
       },
       tests_passed: { type: 'boolean' },
+      tests_ran: { type: 'boolean', description: 'false when you could not run the tests at all (your read-only tile, the environment): say why in evidence. Not a failure; it holds nothing.' },
       evidence: { type: 'string' },
     },
     required: ['findings', 'tests_passed', 'evidence'],
@@ -200,5 +256,5 @@ const INTEGRATOR: ToolDef[] = [{
 }]
 
 export function toolsFor(role: Role): ToolDef[] {
-  return [...COMMON, ...(role === 'planner' ? PLANNER : role === 'coder' ? CODER : role === 'integrator' ? INTEGRATOR : REVIEWER)]
+  return [...COMMON, ...(role === 'planner' ? PLANNER : role === 'coder' ? CODER : role === 'integrator' ? INTEGRATOR : REVIEWER), ...(role === 'planner' ? [] : [QUIRK])]
 }

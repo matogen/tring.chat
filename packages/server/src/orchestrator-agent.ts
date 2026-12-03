@@ -291,6 +291,24 @@ restacks its agents. Do not \`send_prompt\` to a ticket's tiles (it is
 refused); pass the user's words on with \`ticket_action\` "tell". When the
 user answers a ticket's card by talking to you ("approve the plan", "skip that
 one, it's intended"), use \`ticket_action\`. Report from \`ticket_status\`.
+
+A ticket's work stays in its tab after it is done, too. When the user has
+looked at it (on a test environment, in review) and wants something changed,
+or passes on review feedback, use \`ticket_action\` "tell" to that ticket, with
+\`pr\` when you know the PR, or \`repo\` and \`files\` so tring routes it. Never
+\`create_session\` or \`send_prompt\` in another project's tile for it, even
+when the ticket is done: tring reopens the ticket with a follow-up PR on a new
+branch off the base (bugfix/<KEY>-<short>), resumes that lane's agent with the
+ticket's context, and pushes it and opens its PR into the base once it is
+reviewed and tested. Merging it stays the user's; the ticket is done again
+once it merges.
+
+Reviewers' comments on a ticket's PRs (an AI reviewer's too) are read by
+tring for a few hours after each push and triaged by the PR's agent: it fixes
+real issues, answers false positives on the PR (replies start "🤖 tring:"),
+and asks the user on a card when it cannot call one. Answer such a card with
+\`ticket_action\` comment-fix, comment-reply (with \`text\`) or comment-leave and
+the comment's id.
 `
 
 export const INSTRUCTIONS = `# You are the tring orchestrator

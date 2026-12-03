@@ -20,7 +20,7 @@ import { Dictation, recognitionFactory } from './dictation.ts'
 import { Voice, type VoiceTarget } from './voice.ts'
 import { voiceSection } from './voice-settings.ts'
 import { workflowSection } from './workflow-settings.ts'
-import { arrivedTabs, tabBadges, workRows, workTitle } from './workflow-view.ts'
+import { arrivedTabs, tabBadges, ticketTileLabels, workRows, workTitle } from './workflow-view.ts'
 import type { TicketView } from '@tring/shared/workflow'
 import { attachTileDrag } from './tile-drag.ts'
 import { attachImagePaste, pasteFromClipboard, type PasteOptions } from './paste.ts'
@@ -30,12 +30,14 @@ import {
   applyRing, fitRing, placeInGrid, ringSize, setRingSize, type RingSize,
 } from './ring-layout.ts'
 import { renderBar } from './project-bar.ts'
-import { renderSwitcher } from './switcher.ts'
+import { paintSwitcherLabel, renderSwitcher } from './switcher.ts'
+import { barSignature, stackSignature, switcherSignature } from './repaint.ts'
 import { applyUpright, phoneQuery, readUpright, uprightSection } from './orientation.ts'
 import * as usage from './usage-panel.ts'
 import * as ui from './overlay.ts'
 import { detectPhone, dropDesktopSubscription, notificationsSection } from './notifications.ts'
-import { tring } from './sound.ts'
+import { isEnabled as soundOn, tring } from './sound.ts'
+import { Chimes, ticketTabs } from './chime.ts'
 
 const barEl = document.getElementById('bar') as HTMLElement
 const switcherEl = document.getElementById('switcher') as HTMLElement
@@ -106,6 +108,7 @@ const inboxPanel = new InboxPanel(focusCell, {
     }
   },
   onAnswer: (itemId, decision, extra) => ws.send({ type: 'answer', itemId, decision, ...extra }),
+  confirm: (text, onYes) => ui.openConfirm(text.title, text.body, onYes, text.yes),
   onReply: (itemId, text) => ws.send({ type: 'reply', itemId, text }),
   upload: uploadFile,
   onAction: (itemId, actionId, text, value) => actionId === 'cleanup'
@@ -123,6 +126,8 @@ const inboxPanel = new InboxPanel(focusCell, {
 })
 /** The first `inbox` after connecting is the backlog, not news worth a chime. */
 let inboxSeen = false
+/** When the tring sounds: not for a ticket's tiles, once for cards arriving together (chime.ts). */
+const chimes = new Chimes(tring)
 
 /**
  * The orchestrator agent (off unless switched on in the inbox). While
@@ -333,8 +338,9 @@ function handleMessage(msg: ServerMessage): void {
       // Only on the transition, and only from a live `status` message — the
       // `state` sent on connect is full of already-finished sessions, and
       // chiming for those would ring on every page load. `notable` filters out
-      // an app that merely finished starting up.
-      if (msg.status === 'done' && was !== 'done' && msg.notable) tring()
+      // an app that merely finished starting up. A ticket's tile never rings:
+      // its orchestrator cards do (chime.ts).
+      chimes.status(s, was, msg, ticketTabs(tickets))
       paintStatuses()
       break
     }
@@ -376,7 +382,7 @@ function handleMessage(msg: ServerMessage): void {
     case 'inbox': {
       inboxItems = msg.items
       const fresh = inboxPanel.setItems(msg.items)
-      if (inboxSeen && fresh.length > 0) tring()
+      if (inboxSeen) chimes.cards(fresh)
       inboxSeen = true
       paintStatuses()
       break
@@ -397,9 +403,19 @@ const barCallbacks = () => ({
   onInbox: () => toggleInbox(),
 })
 
-const paintBar = (): void =>
-  renderBar(barEl, projects, viewedId, barCallbacks(), update, viewMode === 'usage',
-    { open: inboxPanel.isOpen, count: inboxPanel.count }, tabBadges(tickets), freshTabs)
+/** Rebuilt only when what it shows changes: a finger may be on a tab (repaint.ts). */
+let barSig = ''
+function paintBar(): void {
+  const inbox = { open: inboxPanel.isOpen, count: inboxPanel.count }
+  const badges = tabBadges(tickets)
+  const usageActive = viewMode === 'usage'
+  const sig = barSignature({
+    projects, viewedId, update, usageActive, inbox, tickets: badges, fresh: freshTabs, sound: soundOn(), usage: usage.isEnabled(),
+  })
+  if (sig === barSig) return
+  barSig = sig
+  renderBar(barEl, projects, viewedId, barCallbacks(), update, usageActive, inbox, badges, freshTabs)
+}
 
 /** Which projects the last state had, to tell a tab that has just opened (arrivedTabs). */
 let knownProjects: Set<string> | null = null
@@ -417,13 +433,41 @@ function revealTab(id: string): void {
 }
 
 /**
+ * On a phone a ticket's overview and a tile cannot share the screen: open, the
+ * overview fills it (style.css); closed, it is one bar above the tile that
+ * opens it again. A tap on a PR, or a tile picked, closes it.
+ */
+let stackOpen = true
+let stackSig = ''
+
+function setStackOpen(open: boolean): void {
+  if (stackOpen === open) return
+  stackOpen = open
+  // The terminal's box changes with it, which refits it (the ResizeObserver below).
+  paintStack()
+}
+
+/**
  * A ticket tab's stack: one row per repo, its PRs bottom up with their
- * status and what holds them. A click on a PR focuses its coder's tile.
+ * status and what holds them. A click on a PR opens its tile: its reviewer's
+ * while it is reviewed, else its coder's; on the integration check, its tile.
  */
 function paintStack(): void {
   const t = tickets.find((x) => x.projectId === viewedId)
   stackEl.hidden = !t || viewMode === 'usage'
-  if (!t) { stackEl.replaceChildren(); return }
+  stackEl.classList.toggle('open', stackOpen)
+  if (!t) { stackEl.replaceChildren(); stackSig = ''; return }
+  // Rebuilt only when what it shows changes: a finger may be on a chip (repaint.ts).
+  const sig = stackSignature(t, stackOpen)
+  if (sig === stackSig) return
+  stackSig = sig
+  const open = (slot: number): void => { focusSlot(slot); setStackOpen(false) }
+  // The phone's way back to the overview, and away from it (hidden on desktop).
+  const toggle = document.createElement('button')
+  toggle.type = 'button'
+  toggle.className = 'stack-toggle'
+  toggle.textContent = stackOpen ? 'Show the tile ▾' : `▸ ${t.localKey} overview · ${t.done}/${t.total}`
+  toggle.onclick = () => setStackOpen(!stackOpen)
   const rows = workRows(t).map((r) => {
     const row = document.createElement('div')
     row.className = `stack-row shape-${r.shape}`
@@ -466,13 +510,18 @@ function paintStack(): void {
       }
       if (c.verified !== null) chip.classList.add(c.verified ? 'verified' : 'unverified')
       chip.disabled = c.slot === null
-      chip.onclick = () => { if (c.slot !== null) focusSlot(c.slot) }
+      chip.onclick = () => { if (c.slot !== null) open(c.slot) }
       into.append(chip)
     }
     if (r.integration) {
-      const i = document.createElement('span')
+      const slot = r.integration.slot
+      const i = document.createElement(slot !== null ? 'button' : 'span')
       i.className = `stack-integration ${r.integration.state}`
       i.textContent = r.integration.label
+      if (slot !== null) {
+        (i as HTMLButtonElement).type = 'button'
+        i.onclick = () => open(slot)
+      }
       row.append(i)
     }
     if (r.combined && r.shape !== 'single') {
@@ -487,7 +536,7 @@ function paintStack(): void {
   const title = document.createElement('span')
   title.className = 'stack-title'
   title.textContent = workTitle(t)
-  stackEl.replaceChildren(title, ...rows)
+  stackEl.replaceChildren(toggle, title, ...rows)
 }
 
 /** Clean up… on a finished ticket's card: the dialog, then only what was ticked. */
@@ -655,6 +704,7 @@ function paintTile(tile: HTMLElement, s: SessionInfo | undefined): void {
  * deliberately spawns a plain shell — offers that command as a one-key re-run.
  */
 function respawnAction(s: SessionInfo): { label: string; title: string } | null {
+  if (s.parked) return { label: '\u263e', title: 'Parked to free memory: open it, or click here, and Claude Code comes back in the same conversation' }
   if (s.status === 'exited') {
     return {
       label: '\u21bb',
@@ -685,11 +735,11 @@ function paintStatuses(): void {
  * thing that says which session is in the centre and how many have finished.
  * The count is this project's: "next finished" walks this project's slots.
  */
-let switcherSig = ''
+let switcherSig = { shape: '', label: '' }
 function paintSwitcher(): void {
   switcherEl.hidden = !mobile.matches || viewMode !== 'ring'
   if (switcherEl.hidden) {
-    switcherSig = ''
+    switcherSig = { shape: '', label: '' }
     // The bar holds the only button that stops the mic, so the mic goes with it.
     dictation?.cancel()
     return
@@ -699,13 +749,17 @@ function paintSwitcher(): void {
   const listening = dictation?.listening ?? false
   const inbox = { open: inboxPanel.isOpen, count: inboxPanel.count }
   const override = agentView() ? { key: '\u25c6', name: 'Orchestrator', status: agent.status ?? 'idle' } : null
-  // Rebuilt only when what it shows changes. Every status message repaints,
-  // and a button replaced between finger-down and finger-up is a lost tap.
-  const sig = `${focused?.id}|${focused?.status}|${focused?.name}|${focused?.title}|${done}|${listening}` +
-    `|${inbox.open}|${inbox.count}|${override?.status}`
-  if (sig === switcherSig) return
+  const state = { focused, done, listening, inbox, override }
+  // Rebuilt only when its buttons change; a name or status that moved on is
+  // rewritten in place (repaint.ts: every title change sends a status).
+  const sig = switcherSignature(state)
+  if (sig.shape === switcherSig.shape) {
+    if (sig.label !== switcherSig.label) paintSwitcherLabel(switcherEl, state)
+    switcherSig = sig
+    return
+  }
   switcherSig = sig
-  renderSwitcher(switcherEl, { focused, done, listening, inbox, override }, {
+  renderSwitcher(switcherEl, state, {
     onOpen: openPicker, onNext: nextDone, onEsc: escFromButton,
     onPaste: pasteFromButton, onAttach: pickFiles, onCopy: copyFromButton,
     onMic: dictation ? () => dictation.toggle() : undefined,
@@ -1208,12 +1262,14 @@ function openPicker(): void {
   if (ui.isOpen()) return
   showRing()
   overlayMode = 'picker'
+  const t = tickets.find((x) => x.projectId === viewedId)
   ui.openPicker(viewed(), projects, globalDone(), {
-    onPickSlot: (slot) => { overlayMode = null; focusSlot(slot) },
+    // A tile picked is a tile to see: on a phone, the ticket's overview steps aside.
+    onPickSlot: (slot) => { overlayMode = null; focusSlot(slot); setStackOpen(false) },
     onPickProject: (id) => { overlayMode = null; activateProject(id) },
     onNextDone: () => { overlayMode = null; nextDone() },
     onNewSession: () => { overlayMode = null; newSessionInFirstEmptySlot() },
-  })
+  }, t ? ticketTileLabels(t) : undefined)
 }
 
 function newSessionInFirstEmptySlot(): void {

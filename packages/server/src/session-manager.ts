@@ -12,6 +12,8 @@ export interface SessionSpec {
   autorun?: boolean
   /** A Claude conversation to reopen in the new shell; see Session's `resume`. */
   resume?: ClaudeConversation | null
+  /** Restored: the conversation waits for the waker; see Session's `asleep`. */
+  asleep?: boolean
   /** See Session's `claudeArgs`. */
   claudeArgs?: string | null
 }
@@ -71,6 +73,7 @@ export class SessionManager {
       ...(this.opts.shell ? { shell: this.opts.shell } : {}),
       autorun: spec.autorun,
       resume: spec.resume ?? null,
+      asleep: spec.asleep ?? false,
       claudeArgs: spec.claudeArgs ?? null,
     })
 
