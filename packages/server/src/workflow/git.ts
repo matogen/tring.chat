@@ -1,7 +1,8 @@
 import { execFile, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { defaultWorktreePath, realGit, type GitOps } from '../git-worktrees.ts'
+import { branchSlug, defaultWorktreePath, realGit, samePath, type GitOps } from '../git-worktrees.ts'
 import { isMainLine } from './guard.ts'
 
 /**
@@ -45,6 +46,8 @@ export interface WorktreeMade {
   path: string
   /** What `from` pointed at when the branch was made: what the PR sits on. */
   baseSha: string
+  /** The base it was made from: `from`, or the local base when origin's was not there. */
+  from?: string
 }
 
 export class StackGit {
@@ -65,23 +68,87 @@ export class StackGit {
     return current.ok && current.out.trim() ? current.out.trim() : 'main'
   }
 
-  /** A new worktree with `branch` made from `from`, beside the repo's other worktrees. */
-  async createWorktree(repo: string, spec: { branch: string; from: string }): Promise<WorktreeMade> {
+  /**
+   * A worktree with `branch` made from `from`, beside the repo's other
+   * worktrees, in a folder called `name` (short: "CHV-3307-6", not the branch).
+   * One that is already on the branch is used as it is.
+   *
+   * Environment trouble is sorted out here rather than handed to the user:
+   * `origin/<base>` that does not exist (a repo with no remote, a base never
+   * pushed) falls back to the local `<base>`; Windows' 260-character limit is
+   * lifted (core.longpaths, in the repo's config too, so the agent's own git
+   * commands work); and a folder git cannot check out into is followed by a
+   * shorter one beside the repo. Only when every way fails does it throw, with
+   * what each said.
+   */
+  async createWorktree(repo: string, spec: { branch: string; from: string; name?: string }): Promise<WorktreeMade> {
     const bad = await this.ops.checkBranch(repo, spec.branch)
     if (bad) throw new Error(bad)
     if (spec.from.startsWith('-')) throw new Error(`"${spec.from}" is not a usable base`)
-    const base = await git(repo, ['rev-parse', '--verify', '--quiet', `${spec.from}^{commit}`])
-    if (!base.ok) throw new Error(`${spec.from} does not exist in ${repo}`)
+    const from = await this.usableBase(repo, spec.from)
+    if (!from) throw new Error(`${spec.from} does not exist in ${repo}${spec.from.startsWith('origin/') ? `, nor ${spec.from.slice('origin/'.length)} locally` : ''}`)
     const place = await this.ops.place(repo)
     if (!place) throw new Error(`${repo} is not a git repository`)
-    const trees = await this.ops.worktrees(repo)
+    if (process.platform === 'win32') {
+      const set = await git(repo, ['config', '--get', 'core.longpaths'])
+      if (set.out.trim() !== 'true') await git(repo, ['config', 'core.longpaths', 'true'])
+    }
+    await git(repo, ['worktree', 'prune'])
+    let trees = await this.ops.worktrees(repo)
     const there = trees.find((w) => w.branch === spec.branch && !w.prunable)
-    if (there) return { path: there.path, baseSha: base.out.trim() }
-    const exists = await this.ops.branchExists(repo, spec.branch)
-    const dir = defaultWorktreePath(place.commonDir, trees, spec.branch)
-    const err = await this.ops.addWorktree(repo, { path: dir, branch: spec.branch, create: !exists, ...(exists ? {} : { base: spec.from }) })
-    if (err) throw new Error(`git worktree add failed: ${err}`)
-    return { path: path.resolve(dir), baseSha: base.out.trim() }
+    if (there) return { path: there.path, baseSha: from.sha, from: from.ref }
+    const repoDir = path.basename(place.commonDir) === '.git' ? path.dirname(place.commonDir) : place.commonDir
+    const name = spec.name ?? spec.branch
+    const dirs = [...new Set([
+      path.resolve(defaultWorktreePath(place.commonDir, trees, name)),
+      // Beside the repo: the shortest place that is still its own.
+      path.resolve(path.dirname(repoDir), `${path.basename(repoDir)}-${branchSlug(name)}`),
+    ])]
+    const failed: string[] = []
+    for (const dir of dirs) {
+      if (existsSync(dir)) { failed.push(`${dir} is already there and is not a worktree of the branch`); continue }
+      // A failed attempt can leave the branch made (-b) and its worktree half-registered.
+      const exists = await this.ops.branchExists(repo, spec.branch)
+      const err = await this.ops.addWorktree(repo, { path: dir, branch: spec.branch, create: !exists, ...(exists ? {} : { base: from.ref }) })
+      if (!err) return { path: dir, baseSha: from.sha, from: from.ref }
+      failed.push(`${dir}: ${err}`)
+      await git(repo, ['worktree', 'prune'])
+      trees = await this.ops.worktrees(repo)
+      const half = trees.find((w) => w.branch === spec.branch && !w.prunable)
+      if (half && existsSync(half.path)) return { path: half.path, baseSha: from.sha, from: from.ref }
+    }
+    throw new Error(`git worktree add failed: ${failed.join('; ')}`)
+  }
+
+  /** `from` as a commit, or, for `origin/<base>` that is not there, the local `<base>`. Null when neither is. */
+  private async usableBase(repo: string, from: string): Promise<{ ref: string; sha: string } | null> {
+    for (const ref of from.startsWith('origin/') ? [from, from.slice('origin/'.length)] : [from]) {
+      const r = await git(repo, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])
+      if (r.ok && r.out.trim()) return { ref, sha: r.out.trim() }
+    }
+    return null
+  }
+
+  /**
+   * A worktree someone else made for `branch` (a coder that made its own, when
+   * tring could not), checked before tring takes it as the PR's: a worktree of
+   * this repository, there on disk, on that branch, and sharing history with
+   * `from` (or the local base). Where it sits, its head and the base it grew
+   * from; or why not.
+   */
+  async adoptable(repo: string, branch: string, from: string, at?: string): Promise<{ path: string; head: string; baseSha: string } | { error: string }> {
+    const trees = await this.ops.worktrees(repo)
+    const want = at ? path.resolve(at) : null
+    const tree = trees.find((w) => !w.prunable && !w.bare && (want ? samePath(w.path, want) : w.branch === branch))
+    if (!tree) return { error: want ? `${want} is not a worktree of ${repo} (git worktree list)` : `no worktree of ${repo} is on ${branch}` }
+    if (!existsSync(tree.path)) return { error: `${tree.path} is not there any more` }
+    if (tree.branch !== branch) return { error: `${tree.path} is on ${tree.branch ?? 'a detached HEAD'}, not ${branch}` }
+    const head = await this.resolve(tree.path, 'HEAD')
+    const base = await this.usableBase(repo, from)
+    if (!head || !base) return { error: `${branch} or its base ${from} is not there` }
+    const meet = await this.mergeBase(tree.path, head, base.sha)
+    if (!meet) return { error: `${branch} shares no history with ${base.ref}` }
+    return { path: path.resolve(tree.path), head, baseSha: meet }
   }
 
   /** HEAD, the branch checked out ('' when detached), and whether there is anything uncommitted (untracked files included). */

@@ -137,6 +137,8 @@ const ASK_INSTEAD: Record<Role, string> = {
   integrator: `${NOBODY} Decide from the evidence, and report with \`report_integration\`.`,
 }
 const READY_SETTLE_MS = 1500
+/** How often a PR whose worktree could not be had is tried again, by itself. */
+const WORKTREE_RETRY_MS = 5 * 60_000
 /** Notes a closed agent is brought back for: they ask it to answer or to act. */
 const WAKE = new Set(['tell', 'changeRequest', 'peerAnswer', 'leased', 'interfaceChanged', 'amendRejected', 'reviewComments'])
 /** How often tring looks for what ticket tiles left behind, and reads free memory. */
@@ -180,6 +182,8 @@ export class WorkflowRunner implements WorkflowTools {
   /** Messages for a tile, by `ticket:role:pr`, typed in when its agent is idle. */
   private readonly queues = new Map<string, string[]>()
   private readonly idleSince = new Map<string, number>()
+  /** When tring last tried to give a PR with none a worktree (worktrees), by `ticket:pr`. */
+  private readonly worktreeTries = new Map<string, number>()
   private readonly lastActivity = new Map<string, number>()
   /** Tiles read back from tiles.json at startup: reopened by a restart, and not yet told so. */
   private restarted = new Set<string>()
@@ -334,12 +338,7 @@ export class WorkflowRunner implements WorkflowTools {
       case 'closePlanner': return this.close(t.id, 'planner', null)
       case 'notePlanner': return this.queue(t.id, 'planner', null, noteText(t, c.note))
       case 'createWorktree': {
-        const repo = t.repos.find((r) => r.id === c.repo)!
-        // A follow-up starts from the base as it is on origin now, the merged lanes included.
-        if (prOf(t, c.pr)?.followUp && c.from.startsWith('origin/')) await this.d.git.fetchBase(repo.root, c.from.slice('origin/'.length), c.from).catch(() => null)
-        const made = await this.d.git.createWorktree(repo.root, { branch: c.branch, from: c.from })
-        await this.apply(t.id, { type: 'worktree', pr: c.pr, path: made.path, baseSha: made.baseSha })
-        for (const text of lookAtWorktree(repo.root, made.path)) await this.apply(t.id, { type: 'quirk', repo: repo.id, text, by: 'tring', pr: c.pr })
+        await this.ensureWorktree(t, c.pr, c.from)
         return
       }
       case 'work': {
@@ -354,10 +353,16 @@ export class WorkflowRunner implements WorkflowTools {
             await this.d.store.update(t.id, (x) => { const p = prOf(x, c.pr); if (p?.restack) p.restack.from = from })
           }
         }
+        // Its worktree first: never a coder in someone else's checkout. One that could not
+        // be made has blocked the PR already (createWorktree, just before): not again.
+        if (!this.hasWorktree(pr)) {
+          if (pr.flags.blocked) return
+          await this.ensureWorktree(t, c.pr)
+        }
         const open = this.recordFor(t.id, 'coder', c.pr)
         if (!open) {
           const fresh = this.d.store.get(t.id)!
-          await this.spawn(fresh, 'coder', c.pr, pr.worktree!, pr.coderConversation)
+          await this.spawn(fresh, 'coder', c.pr, prOf(fresh, c.pr)!.worktree!, pr.coderConversation)
           if (!pr.coderConversation) this.queue(t.id, 'coder', c.pr, coderBrief(fresh, prOf(fresh, c.pr)!))
         }
         this.queue(t.id, 'coder', c.pr, jobText(t, pr, job))
@@ -388,6 +393,8 @@ export class WorkflowRunner implements WorkflowTools {
       }
       case 'freshCoder': {
         await this.close(t.id, 'coder', c.pr)
+        // Fresh is a fresh start at everything: a worktree it never got is tried again too.
+        await this.ensureWorktree(t, c.pr)
         await this.d.store.update(t.id, (x) => { const p = prOf(x, c.pr); if (p) p.coderConversation = null })
         const fresh = this.d.store.get(t.id)!
         const pr = prOf(fresh, c.pr)!
@@ -493,13 +500,103 @@ export class WorkflowRunner implements WorkflowTools {
    * one it has is pointed at `base`, else one is opened, else the link to open
    * it by hand.
    */
+  private hasWorktree(pr: StackPr): boolean {
+    return !!pr.worktree
+  }
+
+  /** What a PR's branch is made from: the branch of the PR it sits on, or its repo's base on origin. */
+  private baseFor(t: Ticket, pr: StackPr): string {
+    const below = t.plan?.prs.find((x) => x.index === pr.index)?.below ?? null
+    const parent = below !== null && !pr.followUp ? prOf(t, below) : undefined
+    return parent ? parent.branch : `origin/${this.repoOf(t, pr)!.baseBranch}`
+  }
+
+  /**
+   * The PR's own worktree, had before any coder runs (a coder never starts
+   * without one): the one it has; one its coder made itself on its branch,
+   * when tring could not, taken after adoptable's checks; or a new one from
+   * `from` (createWorktree sorts out a missing origin base and Windows' path
+   * limit itself). Throws only when all of that fails.
+   */
+  private async ensureWorktree(t: Ticket, index: number, from?: string): Promise<string> {
+    const pr = prOf(t, index)!
+    if (pr.worktree) return pr.worktree
+    const repo = this.repoOf(t, pr)!
+    const key = localKeyOf(t, index)
+    const base = from ?? this.baseFor(t, pr)
+    const found = await this.d.git.adoptable(repo.root, pr.branch, base)
+    if (!('error' in found)) {
+      await this.apply(t.id, { type: 'worktree', pr: index, path: found.path, baseSha: found.baseSha, head: found.head, adopted: true })
+      this.tellWorktree(t.id, index, found.path)
+      return found.path
+    }
+    // A follow-up starts from the base as it is on origin now, the merged lanes included.
+    if (pr.followUp && base.startsWith('origin/')) await this.d.git.fetchBase(repo.root, base.slice('origin/'.length), base).catch(() => null)
+    let made: Awaited<ReturnType<StackGit['createWorktree']>>
+    try {
+      made = await this.d.git.createWorktree(repo.root, { branch: pr.branch, from: base, name: key })
+    } catch (err) {
+      throw new Error(`no worktree for ${key}, after trying long paths, a short folder and the local base: ${(err as Error).message}`)
+    }
+    await this.apply(t.id, { type: 'worktree', pr: index, path: made.path, baseSha: made.baseSha })
+    if (made.from && made.from !== base) {
+      await this.d.store.update(t.id, (x) => { x.log.push({ at: this.now, pr: index, who: 'tring', text: `made ${pr.branch} from the local ${made.from}: ${base} is not there (no remote, or never pushed)` }) })
+    }
+    for (const text of lookAtWorktree(repo.root, made.path)) await this.apply(t.id, { type: 'quirk', repo: repo.id, text, by: 'tring', pr: index })
+    this.tellWorktree(t.id, index, made.path)
+    return made.path
+  }
+
+  /** A coder already running without its worktree (it was started before one existed) is told where it is. */
+  private tellWorktree(ticketId: string, index: number, worktree: string): void {
+    if (!this.recordFor(ticketId, 'coder', index)) return
+    const branch = prOf(this.d.store.get(ticketId)!, index)?.branch ?? ''
+    this.queue(ticketId, 'coder', index, `Your worktree is ${worktree}, on ${branch}. tring has it registered now, so edits there are allowed. ` +
+      'Work only there: run every command in it (cd there first), never in another checkout.')
+  }
+
+  /**
+   * Every tick: a PR being coded with no worktree gets one, adopted or made,
+   * tried again every few minutes; its coder, held for want of one, starts
+   * then. Only what still fails reaches the user, on its card, with git's words.
+   */
+  private async worktrees(t: Ticket): Promise<void> {
+    for (const p of t.prs) {
+      if (p.worktree || p.paused || p.status !== 'coding') continue
+      if (p.flags.blocked && !/worktree/i.test(p.flags.blocked)) continue
+      const k = `${t.id}:${p.index}`
+      const last = this.worktreeTries.get(k)
+      if (last !== undefined && this.now - last < WORKTREE_RETRY_MS) continue
+      this.worktreeTries.set(k, this.now)
+      try {
+        await this.ensureWorktree(this.d.store.get(t.id)!, p.index)
+        this.worktreeTries.delete(k)
+        if (!this.recordFor(t.id, 'coder', p.index)) await this.one(this.d.store.get(t.id)!, { do: 'work', pr: p.index, job: { kind: 'code' }, newTile: true })
+      } catch (err) {
+        const reason = `tring could not make its worktree: ${(err as Error).message}`
+        if (prOf(this.d.store.get(t.id)!, p.index)?.flags.blocked !== reason) await this.apply(t.id, { type: 'blocked', pr: p.index, reason })
+      }
+    }
+  }
+
+  /** A repo whose lanes were kept local for want of a remote: once it has one, they are pushed. */
+  private async remotes(t: Ticket): Promise<void> {
+    const ids = new Set(t.prs.filter((p) => p.localOnly).map((p) => this.repoOf(t, p)?.id).filter((x): x is string => !!x))
+    for (const id of ids) {
+      const repo = t.repos.find((r) => r.id === id)!
+      if (await this.d.git.originUrl(repo.root)) await this.apply(t.id, { type: 'remoteAdded', repo: id })
+    }
+  }
+
   private async pushLane(t: Ticket, index: number, sha: string, base: string): Promise<void> {
     const pr = prOf(t, index)!
     const repo = this.repoOf(t, pr)!
-    const done = (r: { url?: string | null; byHand?: boolean; error?: string }): Promise<string | null> =>
+    const done = (r: { url?: string | null; byHand?: boolean; error?: string; local?: boolean }): Promise<string | null> =>
       this.apply(t.id, { type: 'lanePushed', pr: index, sha, ...r })
     const refused = pushRefusal(t, repo.id, pr.branch, await this.d.git.defaultBranch(repo.root))
     if (refused) { await done({ error: refused }); return }
+    // Nowhere to push to: the lane stays on its branch (localOnly), and goes up once the repo has a remote.
+    if (!await this.d.git.originUrl(repo.root)) { await done({ local: true }); return }
     const there = await this.d.git.remoteHead(repo.root, pr.branch)
     if (there === undefined) { await done({ error: 'could not ask origin what it has of the branch' }); return }
     // Over a rebase of what tring pushed itself, yes; over commits someone else put there (a merge on the forge), never.
@@ -586,6 +683,8 @@ export class WorkflowRunner implements WorkflowTools {
   private async spawn(t: Ticket, role: Role, pr: number | null, cwd: string, resume: string | null, range?: { base: string; head: string }, repo?: string): Promise<void> {
     if (!t.projectId) throw new Error('the ticket has no tab')
     if (!this.d.mcpScript) throw new Error('the tring MCP relay is missing from this install')
+    // A coder without its own worktree would work in whatever the tab opens in, another PR's checkout.
+    if (role === 'coder' && !cwd) throw new Error(`${localKeyOf(t, pr!)} has no worktree: its coder is not started without one`)
     const token = randomBytes(24).toString('hex')
     const dir = path.join(this.d.tileDir, t.id, `${role}-${repo ? safeName(repo) : pr ?? 0}`)
     await mkdir(dir, { recursive: true })
@@ -715,9 +814,10 @@ export class WorkflowRunner implements WorkflowTools {
         } else if (r.role === 'coder' && r.pr !== null) {
           const p = prOf(fresh, r.pr)
           // Paused by the user: it comes back when they resume it.
-          if (!p?.worktree || p.paused) continue
+          if (!p || p.paused) continue
+          const worktree = await this.ensureWorktree(fresh, r.pr)
           const conversation = p.coderConversation ?? p.coder?.claudeId ?? null
-          await this.spawn(fresh, 'coder', r.pr, p.worktree, conversation)
+          await this.spawn(this.d.store.get(t.id)!, 'coder', r.pr, worktree, conversation)
           if (!conversation) {
             this.queue(t.id, 'coder', r.pr, `${coderBrief(fresh, p)}\n\nYou are taking over from an agent whose tile was lost. ` +
               `Read your handoff first (${this.d.store.handoffPath(fresh, r.pr)}): where the work is, what is done and what is next. Carry on from there.`)
@@ -969,6 +1069,8 @@ export class WorkflowRunner implements WorkflowTools {
     if (this.now - this.lastTick >= 30_000) {
       this.lastTick = this.now
       for (const t of active) await this.onTop(t)
+      for (const t of active) await this.worktrees(t)
+      for (const t of active) await this.remotes(t)
       for (const t of this.d.store.list().filter((x) => x.phase === 'building' || x.phase === 'integrating')) await this.run(t.id, { type: 'tick' })
     } else {
       // A repo whose lanes have held still long enough starts its check now, not at the next tick.
@@ -1207,6 +1309,7 @@ export class WorkflowRunner implements WorkflowTools {
             reviewSlot: this.recordFor(t.id, 'reviewer', x.index)?.slot ?? null,
             waitingOn: ((n) => n === null ? null : localKeyOf(t, n))(waitingOn(t, x.index)),
             ...(p?.followUp ? { followUp: true } : {}),
+            ...(p?.localOnly ? { localOnly: true } : {}),
             comments: commentSummary(t, x.index),
           }
         }),
@@ -1334,7 +1437,11 @@ export class WorkflowRunner implements WorkflowTools {
   private editGate(t: Ticket, index: number, file: string): GateDecision {
     const pr = prOf(t, index)
     const planned = t.plan?.prs.find((x) => x.index === index)
-    if (!pr?.worktree || !planned) return { decision: 'deny', reason: 'Your PR has no worktree yet.' }
+    if (!planned) return { decision: 'deny', reason: 'Your PR is not in the plan.' }
+    if (!pr?.worktree) {
+      return { decision: 'deny', reason: `Your PR has no worktree yet: tring makes it, and tells you where. If you made one yourself on ${pr?.branch ?? 'your branch'}, ` +
+        'call `use_worktree` with its path. Never edit in another checkout.' }
+    }
     if (pr.reviewing) return { decision: 'deny', reason: 'Your PR is being reviewed: wait for the review before changing anything.' }
     const abs = path.resolve(pr.worktree, file)
     const rel = path.relative(pr.worktree, abs).replace(/\\/g, '/')
@@ -1489,6 +1596,20 @@ export class WorkflowRunner implements WorkflowTools {
         }
         return say(await this.run(t.id, { type: 'commentAnswered', pr: r.pr!, id, outcome: outcome === 'ask_user' ? 'ask' : outcome, text, ...(commit ? { commit } : {}) }),
           outcome === 'ask_user' ? 'Asked the user on the ticket\'s card; their answer is typed to you. Carry on with the rest.' : `Posted on the PR (${c.url}).`)
+      }
+      case 'use_worktree': {
+        const pr = r.pr !== null ? prOf(t, r.pr) : undefined
+        if (r.role !== 'coder' || !pr) throw new ToolError('only a PR\'s coder has a worktree')
+        const at = str('path')
+        if (!at) throw new ToolError('give path: the worktree you made for your PR')
+        if (pr.worktree) {
+          return path.resolve(pr.worktree) === path.resolve(at) ? `tring has it already: ${pr.worktree}. Work there.`
+            : `Your worktree is ${pr.worktree}, registered by tring: work there, not in ${at}.`
+        }
+        const found = await this.d.git.adoptable(this.repoOf(t, pr)!.root, pr.branch, this.baseFor(t, pr), at)
+        if ('error' in found) throw new ToolError(`tring cannot take it as your worktree: ${found.error}. It must be a worktree of your PR's repo, on ${pr.branch}.`)
+        return say(await this.run(t.id, { type: 'worktree', pr: pr.index, path: found.path, baseSha: found.baseSha, head: found.head, adopted: true }),
+          `tring took ${found.path} as your worktree: edits there are allowed now. Work only there.`)
       }
       case 'record_decision':
         return say(await this.run(t.id, { type: 'decision', pr: r.pr!, decision: str('decision'), why: str('why') }),

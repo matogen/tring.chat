@@ -53,7 +53,13 @@ export type EngineEvent =
   | { type: 'planSubmitted'; plan: unknown; addedRepos?: TicketRepo[] }
   /** value: a number for the agents slider; for approve, the strategy (`independent:combined` for the final PR). */
   | { type: 'action'; cardId: string; action: string; text?: string; value?: number | string }
-  | { type: 'worktree'; pr: number; path: string; baseSha: string }
+  /**
+   * The PR's worktree: made by tring, or `adopted`, one a coder made itself on
+   * the PR's branch (tring could not), with `head` where its branch is now.
+   */
+  | { type: 'worktree'; pr: number; path: string; baseSha: string; head?: string; adopted?: boolean }
+  /** A repo that had no remote has an origin now: its local-only lanes are pushed after all. */
+  | { type: 'remoteAdded'; repo: string }
   | { type: 'report'; pr: number; kind: 'interface_ready' }
   | { type: 'report'; pr: number; kind: 'tests_passing' | 'restacked'; sha: string; evidence: string; git: GitCheck }
   | { type: 'report'; pr: number; kind: 'tests_failing'; evidence: string }
@@ -109,7 +115,8 @@ export type EngineEvent =
   | { type: 'combinedPushed'; repo: string; sha: string; url?: string; byHand?: boolean; error?: string }
   | { type: 'merged'; pr: number; into?: number | null }
   /** tring pushed a lane's branch (and opened or pointed its PR: url), or could not (error). */
-  | { type: 'lanePushed'; pr: number; sha: string; url?: string | null; byHand?: boolean; error?: string }
+  /** `local`: not pushed, as its repo has no remote; the lane is kept on its branch (localOnly). */
+  | { type: 'lanePushed'; pr: number; sha: string; url?: string | null; byHand?: boolean; error?: string; local?: boolean }
   /** A lane pushed without a forge token got its PR after all (opened, or one already open for its branch). */
   | { type: 'prOpened'; pr: number; url: string; into: string }
   /** tring merged a lane's PR (into the PR below: its branch is at `head` now), or could not (error). */
@@ -439,7 +446,18 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       if (!pr) return `no PR ${e.pr}`
       pr.worktree = e.path
       pr.baseSha = e.baseSha
-      pr.headSha = e.baseSha
+      pr.headSha = e.head ?? e.baseSha
+      // What held it was the missing worktree: it is not missing now.
+      if (pr.flags.blocked && /worktree/i.test(pr.flags.blocked)) pr.flags.blocked = null
+      if (e.adopted) log(t, env, pr.index, 'tring', `took ${e.path} as its worktree: the coder made it on ${pr.branch}`)
+      return null
+    }
+
+    case 'remoteAdded': {
+      const lanes = t.prs.filter((p) => p.localOnly && repoOf(t, p)?.id === e.repo)
+      if (!lanes.length) return 'unchanged'
+      for (const p of lanes) { p.localOnly = false; p.pushAllowed = true }
+      log(t, env, null, 'tring', `${e.repo} has a remote now: pushing its local-only lanes (${lanes.map((p) => keyOf(t, p.index)).join(', ')})`)
       return null
     }
 
@@ -580,6 +598,12 @@ function apply(t: Ticket, e: EngineEvent, env: EngineEnv, out: Command[]): strin
       if (e.error) {
         pr.flags.blocked = `tring could not push ${pr.branch}: ${e.error}`
         log(t, env, pr.index, 'tring', pr.flags.blocked)
+        return null
+      }
+      if (e.local) {
+        // Nothing to push to: kept on its branch, not a question for the user.
+        if (!pr.localOnly) log(t, env, pr.index, 'tring', `kept ${pr.branch} local: ${repoOf(t, pr)?.id ?? 'its repo'} has no remote. tring pushes it and opens its PR once it has one.`)
+        pr.localOnly = true
         return null
       }
       pr.status = 'pushed'
@@ -1427,7 +1451,7 @@ function autoPush(t: Ticket, env: EngineEnv, out: Command[]): void {
       log(t, env, null, 'tring', `pushing the ${repo.id} single PR: it is reviewed and tested together`)
       continue
     }
-    const due = units.filter((p) => !p.pushAllowed && p.headSha && (!atLeast(p, 'pushed') || p.flags.repush || p.headSha !== (p.pushedSha ?? p.headSha)))
+    const due = units.filter((p) => !p.pushAllowed && !p.localOnly && p.headSha && (!atLeast(p, 'pushed') || p.flags.repush || p.headSha !== (p.pushedSha ?? p.headSha)))
     if (!due.length) continue
     for (const p of due) p.pushAllowed = true
     log(t, env, null, 'tring', `pushing ${repo.id}: ${due.map((p) => keyOf(t, p.index)).join(', ')} (reviewed and tested together)`)
@@ -2211,7 +2235,7 @@ function leavesOver(t: Ticket, p: StackPr): StackPr[] {
 function pushable(t: Ticket, p: StackPr): boolean {
   // A single PR is pushed whole, by tring, never a unit at a time (a follow-up after it is a lane of its own).
   if (t.strategy === 'single' && !p.followUp) return false
-  if (p.restack || p.flags.blocked) return false
+  if (p.restack || p.flags.blocked || p.localOnly) return false
   if (p.status === 'pushed' && !p.flags.repush) return false
   if (p.status !== 'review-clean' && p.status !== 'pushed') return false
   const repo = plannedOf(t, p)?.repo
@@ -2451,7 +2475,8 @@ function findFinding(t: Ticket, id: string): { f: Finding; pr: StackPr } | undef
 }
 
 function defaultBranch(t: Ticket, p: PlannedPr): string {
-  const slug = p.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'pr'
+  // Short: on Windows a branch is a folder name in every worktree path git and its tools build.
+  const slug = p.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24).replace(/^-+|-+$/g, '') || 'pr'
   return `${t.branchKind ?? 'feature'}/${t.localKey}-${p.index}-${slug}`
 }
 

@@ -282,6 +282,8 @@ export interface TicketView {
       waitingOn?: string | null
       /** A follow-up PR, made after the ticket (or its lane) was done. */
       followUp?: boolean
+      /** Kept on its branch: its repo has no remote (StackPr.localOnly). */
+      localOnly?: boolean
       /** Its PR's review comments, e.g. "2 review comments: 1 fixed, 1 replied". */
       comments?: string | null
     }>
@@ -402,6 +404,11 @@ export interface StackPr {
   followUp?: { of: number | null; text: string; at: number } | null
   /** When it was last pushed (or its PR opened): its PR's comments are read for a while after (runner readComments). */
   commentsSince?: number | null
+  /**
+   * Its repo has no remote: the lane is committed on its branch and kept
+   * there, never pushed and with no PR, until the repo has an origin.
+   */
+  localOnly?: boolean
 }
 
 /**

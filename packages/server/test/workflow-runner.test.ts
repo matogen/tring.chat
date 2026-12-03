@@ -62,6 +62,8 @@ function fakeGit(over: Partial<Record<keyof StackGit, unknown>> = {}): StackGit 
     isRepo: async () => true,
     baseBranch: async () => 'develop',
     createWorktree: async () => ({ path: path.resolve(`/wt/${++wt}`), baseSha: 'base0' }),
+    // No coder made a worktree of its own: tring makes one (createWorktree).
+    adoptable: async () => ({ error: 'no worktree of the repo is on the branch' }),
     check: async () => ({ head: 'a1', clean: true }),
     heads: async (_repo: string, branches: string[]) => new Map(branches.map((b) => [b, null])),
     diffChanged: async () => false,
@@ -1721,5 +1723,116 @@ describe('WorkflowRunner: reviewers\' comments', () => {
     await x.r.as('CHV-9-1')('reply_review_comment', { id: 5, outcome: 'fixed', text: 'Added the null check.', commit: 'abc12345ff' })
     expect(x.replies[0]!.text).toBe('🤖 tring: Fixed in abc12345, pushed once it is reviewed and tested. Added the null check.')
     expect(x.r.ticket().comments![0]).toMatchObject({ status: 'fixed', commit: 'abc12345ff' })
+  })
+})
+
+describe('WorkflowRunner: worktrees sorted out without the user', () => {
+  async function approvedWith(git: StackGit, p: Plan = plan, forge?: Partial<Pick<Forge, 'pr' | 'open' | 'retarget'>>) {
+    const r = await rig(git, forge ?? { pr: async () => null })
+    await r.runner.startTicket({ key: 'CHV-9', title: 'Orders', text: 'show orders', source: 'goby', repos: [{ path: ROOT }] })
+    await new Promise((res) => setTimeout(res, 50))
+    await r.as('CHV-9 planner')('submit_plan', { plan: p })
+    await r.runner.act(r.ticket().id, cardsFor(r.ticket()).find((c) => c.kind === 'plan')!.id, 'approve')
+    await new Promise((res) => setTimeout(res, 50))
+    return r
+  }
+  const tooLong = (): never => { throw new Error('git worktree add failed: error: unable to create file intent/…/Intent.Metadata/x.config: Filename too long') }
+
+  it('takes a worktree its coder made on the PR\'s branch, and starts the coder there', async () => {
+    const hand = path.resolve('/hand/CHV-9-1')
+    const asked: unknown[] = []
+    const r = await approvedWith(fakeGit({
+      adoptable: async (...a: unknown[]) => { asked.push(a); return { path: hand, head: 'h1', baseSha: 'b1' } },
+      createWorktree: tooLong,
+    }))
+    expect(asked[0]).toEqual([ROOT, r.ticket().prs[0]!.branch, 'origin/develop'])
+    expect(r.ticket().prs[0]).toMatchObject({ worktree: hand, baseSha: 'b1', headSha: 'h1', flags: expect.objectContaining({ blocked: null }) })
+    expect(r.tile('CHV-9-1')!.cwd).toBe(hand)
+    expect(r.ticket().log.some((l) => /took .*CHV-9-1 as its worktree/.test(l.text))).toBe(true)
+  })
+
+  it('never starts a coder without its own worktree, and tries again by itself before the user hears of it', async () => {
+    let fail = true
+    const r = await approvedWith(fakeGit({
+      createWorktree: async () => (fail ? tooLong() : { path: path.resolve('/wt/CHV-9-1'), baseSha: 'base0' }),
+    }))
+    // Not in the tab's root folder, or anyone else's checkout: not at all.
+    expect(r.tile('CHV-9-1')).toBeUndefined()
+    expect(r.ticket().prs[0]!.flags.blocked).toMatch(/no worktree for CHV-9-1, after trying long paths, a short folder and the local base: .*Filename too long/)
+    fail = false
+    r.advance(5 * 60_000)
+    await r.runner.pump()
+    expect(r.ticket().prs[0]).toMatchObject({ worktree: path.resolve('/wt/CHV-9-1'), flags: expect.objectContaining({ blocked: null }) })
+    expect(r.tile('CHV-9-1')!.cwd).toBe(path.resolve('/wt/CHV-9-1'))
+  })
+
+  it('tries the worktree again on Fresh context, before the fresh coder starts', async () => {
+    let fail = true
+    const r = await approvedWith(fakeGit({
+      createWorktree: async () => (fail ? tooLong() : { path: path.resolve('/wt/CHV-9-1'), baseSha: 'base0' }),
+    }))
+    fail = false
+    await r.runner.ticketAction({ ticket: 'CHV-9', action: 'fresh', pr: 1 })
+    expect(r.ticket().prs[0]!.worktree).toBe(path.resolve('/wt/CHV-9-1'))
+    expect(r.tile('CHV-9-1')!.cwd).toBe(path.resolve('/wt/CHV-9-1'))
+  })
+
+  it('lets a coder that made its own worktree say where it is, after the same checks', async () => {
+    const hand = path.resolve('/hand/CHV-9-1')
+    let ok = false
+    const r = await approvedWith(fakeGit({
+      adoptable: async (_repo: string, _branch: string, _from: string, at?: string) =>
+        ok && at === hand ? { path: hand, head: 'h1', baseSha: 'b1' } : { error: `${at ?? 'nothing'} is not a worktree of ${ROOT} (git worktree list)` },
+    }))
+    // A coder from before this build, started with no worktree: what the hook says, and the way out.
+    await r.store.update(r.ticket().id, (t) => { t.prs[0]!.worktree = null })
+    const coder = r.tile('CHV-9-1')!
+    expect(r.runner.gate(coder.id, 'Edit', { file_path: path.join(hand, 'db', 'orders.sql') })).toMatchObject({
+      decision: 'deny', reason: expect.stringMatching(/no worktree yet.*call `use_worktree` with its path/s),
+    })
+    await expect(r.as('CHV-9-1')('use_worktree', { path: hand })).rejects.toThrow(/cannot take it as your worktree: .*is not a worktree of/)
+    ok = true
+    expect(await r.as('CHV-9-1')('use_worktree', { path: hand })).toMatch(/took .*CHV-9-1 as your worktree/)
+    expect(r.ticket().prs[0]).toMatchObject({ worktree: hand, headSha: 'h1' })
+    expect(r.runner.gate(coder.id, 'Edit', { file_path: path.join(hand, 'db', 'orders.sql') })).toMatchObject({ decision: 'allow' })
+  })
+
+  it('keeps a lane local when its repo has no remote, without asking anyone, and pushes it once there is one', async () => {
+    let origin: string | null = null
+    const pushed: unknown[] = []
+    const opened: unknown[] = []
+    const r = await approvedWith(fakeGit({
+      originUrl: async () => origin,
+      pushBranch: async (...a: unknown[]) => { pushed.push(a); return null },
+    }), { ...plan, prs: [plan.prs[0]!], interfaces: [] }, {
+      pr: async () => null, open: async (o) => { opened.push(o); return { url: 'https://bitbucket.org/matogen/api/pull-requests/9' } },
+    })
+    await r.store.update(r.ticket().id, (t) => {
+      Object.assign(t.prs[0]!, { status: 'review-clean', work: 'idle', headSha: 'a1' })
+      t.phase = 'integrating'
+      t.integration['api'] = { status: 'passing', base: 'b0', tips: { 1: 'a1' }, sha: 'm1', conflict: null, evidence: 'ok' }
+    })
+    await r.runner.run(r.ticket().id, { type: 'tick' })
+    await new Promise((res) => setTimeout(res, 50))
+    expect(pushed).toEqual([])
+    expect(r.ticket().prs[0]).toMatchObject({ status: 'review-clean', localOnly: true, pushAllowed: false, flags: expect.objectContaining({ blocked: null }) })
+    expect(r.runner.ticketViews()[0]!.repos[0]!.prs[0]).toMatchObject({ localOnly: true })
+    expect(cardsFor(r.ticket()).filter((c) => c.kind === 'blocked')).toEqual([])
+    // Ticks after it push nothing either.
+    await r.runner.run(r.ticket().id, { type: 'tick' })
+    expect(pushed).toEqual([])
+    origin = 'git@bitbucket.org:matogen/api.git'
+    r.advance(31_000)
+    await r.runner.pump()
+    await new Promise((res) => setTimeout(res, 50))
+    expect(pushed).toEqual([[ROOT, 'a1', r.ticket().prs[0]!.branch, null]])
+    expect(opened).toHaveLength(1)
+    expect(r.ticket().prs[0]).toMatchObject({ status: 'pushed', localOnly: false })
+  })
+
+  it('names branches short: a long title is cut, so its worktree paths stay short too', async () => {
+    const long = { ...plan, prs: [{ ...plan.prs[0]!, title: 'Scaffold the ipcamera collector with config and health checks' }, plan.prs[1]!] }
+    const r = await approvedWith(fakeGit(), long)
+    expect(r.ticket().prs[0]!.branch).toBe('feature/CHV-9-1-scaffold-the-ipcamera-co')
   })
 })

@@ -205,6 +205,71 @@ describe('StackGit: following a pushed PR', { timeout: 30_000 }, () => {
   })
 })
 
+describe('StackGit: worktrees made without asking the user', { timeout: 60_000 }, () => {
+  it('makes a lane in a repo with no remote from its local base, in a short folder named for the PR', async () => {
+    const lone = path.join(tmp, 'ipcam')
+    git(tmp, 'init', '-q', lone)
+    commit(lone, 'README.md', 'new\n')
+    git(lone, 'branch', 'develop')
+    const wt = await sg.createWorktree(lone, { branch: 'feature/CHV-7-1-scaffold', from: 'origin/develop', name: 'CHV-7-1' })
+    expect(wt.from).toBe('develop')
+    expect(wt.baseSha).toBe(git(lone, 'rev-parse', 'develop'))
+    expect(path.basename(wt.path)).toBe('CHV-7-1')
+    expect(git(wt.path, 'symbolic-ref', '--short', 'HEAD')).toBe('feature/CHV-7-1-scaffold')
+  })
+
+  it('uses the local base when origin has none of it (a base never pushed)', async () => {
+    git(repo, 'branch', 'release-x', 'origin/develop')
+    const wt = await sg.createWorktree(repo, { branch: 'feat/on-local', from: 'origin/release-x', name: 'CHV-7-2' })
+    expect(wt.from).toBe('release-x')
+  })
+
+  it('says so when neither origin nor the repo has the base', async () => {
+    await expect(sg.createWorktree(repo, { branch: 'feat/nowhere', from: 'origin/nope', name: 'CHV-7-3' })).rejects.toThrow(/nor nope locally/)
+  })
+
+  it('checks out a repo whose paths go past Windows\' 260 characters', async () => {
+    const deep = path.join(tmp, 'deep')
+    git(tmp, 'init', '-q', deep)
+    const dir = path.join(deep, ...Array.from({ length: 10 }, (_, i) => `Intent.Metadata.Module-${i}`))
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(path.join(dir, 'Metadata.config.xml'), '<x/>')
+    git(deep, '-c', 'core.longpaths=true', 'add', '-A')
+    git(deep, '-c', 'core.longpaths=true', 'commit', '-qm', 'deep')
+    git(deep, 'branch', 'develop')
+    const wt = await sg.createWorktree(deep, { branch: 'feat/deep-paths', from: 'origin/develop', name: 'CHV-7-4' })
+    const file = path.join(wt.path, path.relative(deep, dir), 'Metadata.config.xml')
+    expect(file.length).toBeGreaterThan(260)
+    expect(existsSync(file)).toBe(true)
+  })
+
+  it('goes to a shorter folder beside the repo when its usual one cannot be used', async () => {
+    const lone = path.join(tmp, 'busy')
+    git(tmp, 'init', '-q', lone)
+    commit(lone, 'README.md', 'x\n')
+    // Something else sits where the worktree would go.
+    mkdirSync(path.join(tmp, 'busy.worktrees', 'CHV-7-5'), { recursive: true })
+    writeFileSync(path.join(tmp, 'busy.worktrees', 'CHV-7-5', 'notes.txt'), 'not a worktree')
+    const wt = await sg.createWorktree(lone, { branch: 'feat/elsewhere', from: 'HEAD', name: 'CHV-7-5' })
+    expect(wt.path).toBe(path.join(tmp, 'busy-CHV-7-5'))
+    expect(existsSync(path.join(tmp, 'busy.worktrees', 'CHV-7-5', 'notes.txt'))).toBe(true)
+  })
+
+  it('takes a worktree a coder made itself on the PR\'s branch, and nothing else', async () => {
+    const own = path.join(tmp, 'by-hand-CHV-7-6')
+    git(repo, 'worktree', 'add', '-q', '-b', 'feat/by-hand', own, 'origin/develop')
+    const head = commit(own, 'mine.ts', 'm\n')
+    const found = await sg.adoptable(repo, 'feat/by-hand', 'origin/develop')
+    expect(found).toEqual({ path: path.resolve(own), head, baseSha: git(repo, 'rev-parse', 'origin/develop') })
+    expect(await sg.adoptable(repo, 'feat/by-hand', 'origin/develop', own)).toMatchObject({ path: path.resolve(own) })
+    expect(await sg.adoptable(repo, 'feat/other', 'origin/develop')).toMatchObject({ error: expect.stringMatching(/no worktree .* is on feat\/other/) })
+    expect(await sg.adoptable(repo, 'feat/other', 'origin/develop', own)).toMatchObject({ error: expect.stringMatching(/is on feat\/by-hand, not feat\/other/) })
+    expect(await sg.adoptable(repo, 'feat/by-hand', 'origin/develop', tmp)).toMatchObject({ error: expect.stringMatching(/is not a worktree of/) })
+    // createWorktree uses it as it is, rather than a second checkout of the branch.
+    expect((await sg.createWorktree(repo, { branch: 'feat/by-hand', from: 'origin/develop', name: 'CHV-7-6' })).path).toBe(path.resolve(own))
+  })
+})
+
 describe('StackGit: cleaning up', { timeout: 30_000 }, () => {
   it('knows a branch merged into the base, and removes worktrees and branches only the safe way', async () => {
     const wt = await sg.createWorktree(repo, { branch: 'feat/done', from: 'origin/develop' })

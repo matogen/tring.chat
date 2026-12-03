@@ -150,6 +150,17 @@ const CODER: ToolDef[] = [
     },
   },
   {
+    name: 'use_worktree',
+    description: 'Only when tring could not make your worktree and you made one yourself (git worktree add, on your PR\'s branch): tell tring its path. ' +
+      'tring checks it is a worktree of your PR\'s repo on your branch, and from then on lets you edit there. Never use it for another checkout.',
+    inputSchema: {
+      type: 'object',
+      properties: { path: { type: 'string', description: 'The worktree\'s folder, e.g. C:\\code\\api.worktrees\\CHV-12-3.' } },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'record_decision',
     description: 'Where your brief and the plan are silent, make the most reasonable choice consistent with them, record it here, and carry on. The user checks these when they look over the built work, and asks for a change if they want another.',
     inputSchema: {

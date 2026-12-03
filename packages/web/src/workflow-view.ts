@@ -300,7 +300,9 @@ export function workRows(t: TicketView): WorkRow[] {
       label: p.reviewing ? 'being reviewed' : p.queued ? 'queued'
         : p.waitingOn ? `waiting on ${p.waitingOn}`
         : p.work === 'restacking' ? 'restacking'
-        : p.work === 'pushing' ? 'pushing' : p.work === 'fixing' ? 'fixing' : STATUS_LABEL[p.status],
+        : p.work === 'pushing' ? 'pushing' : p.work === 'fixing' ? 'fixing'
+        // Not held: there is nowhere to push it until its repo has a remote.
+        : p.localOnly ? 'local only (no remote)' : STATUS_LABEL[p.status],
       marks: [
         ...(p.needsRestack ? ['needs restack'] : []),
         ...(p.blocked ? [`stuck: ${p.blocked}`] : []),
