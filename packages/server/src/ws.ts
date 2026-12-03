@@ -26,6 +26,8 @@ export interface HubOptions {
   /** The multi-PR workflow: where its cards' buttons go. Resolves to why nothing happened, or null. */
   workflow?: {
     act(ticketId: string, cardId: string, action: string, text?: string, value?: number | string): Promise<string | null>
+    /** Leaves a ticket's card out of the inbox; the ticket itself is untouched (WorkflowRunner.dismiss). */
+    dismiss?(ticketId: string, cardId: string): Promise<string | null>
     ticketViews(): TicketView[]
   } | null
 }
@@ -292,8 +294,11 @@ export class Hub {
         // A card already settled elsewhere is not an error worth showing:
         // the inbox broadcast that removed it is already on its way.
         if (!inbox || !item) break
-        // A ticket's cards go away when the ticket moves on, not when dismissed.
-        if (item.kind === 'workflow' || item.kind === 'feature') break
+        // A ticket's card, dismissed: only taken off the inbox, never answered (WorkflowRunner.dismiss).
+        if (item.kind === 'workflow' || item.kind === 'feature') {
+          if (msg.decision === 'terminal' && item.ticketId) void this.opts.workflow?.dismiss?.(item.ticketId, item.id)
+          break
+        }
         if (msg.decision !== 'allow' && msg.decision !== 'deny' && msg.decision !== 'terminal') break
         // A reply card can only be dismissed; its answer is typed, via `reply`.
         if (item.kind === 'reply' && msg.decision !== 'terminal') break

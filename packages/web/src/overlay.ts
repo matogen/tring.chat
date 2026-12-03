@@ -532,14 +532,14 @@ export function openCleanupDialog(title: string, items: CleanupChoice[], onRemov
   open(panel)
 }
 
-export function openConfirm(title: string, body: string, onYes: () => void): void {
+export function openConfirm(title: string, body: string, onYes: () => void, yes = 'Confirm'): void {
   const panel = el('div', 'panel')
   panel.append(el('h2', undefined, title))
   panel.append(el('p', 'hint', body))
   const actions = el('div', 'actions')
   const cancel = el('button', 'btn', 'Cancel') as HTMLButtonElement
   cancel.onclick = () => close()
-  const ok = el('button', 'btn primary', 'Confirm') as HTMLButtonElement
+  const ok = el('button', 'btn primary', yes) as HTMLButtonElement
   ok.onclick = () => { close(); onYes() }
   actions.append(cancel, ok)
   panel.append(actions)

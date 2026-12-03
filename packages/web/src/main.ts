@@ -108,6 +108,7 @@ const inboxPanel = new InboxPanel(focusCell, {
     }
   },
   onAnswer: (itemId, decision, extra) => ws.send({ type: 'answer', itemId, decision, ...extra }),
+  confirm: (text, onYes) => ui.openConfirm(text.title, text.body, onYes, text.yes),
   onReply: (itemId, text) => ws.send({ type: 'reply', itemId, text }),
   upload: uploadFile,
   onAction: (itemId, actionId, text, value) => actionId === 'cleanup'

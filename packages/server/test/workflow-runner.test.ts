@@ -1836,3 +1836,51 @@ describe('WorkflowRunner: worktrees sorted out without the user', () => {
     expect(r.ticket().prs[0]!.branch).toBe('feature/CHV-9-1-scaffold-the-ipcamera-co')
   })
 })
+
+describe('WorkflowRunner: a ticket\'s card dismissed from the orchestrator', () => {
+  it('leaves only the inbox: the ticket, its cards and ticket_status are as they were', async () => {
+    const r = await started()
+    await r.as('CHV-9 planner')('submit_plan', { plan })
+    const card = cardsFor(r.ticket()).find((c) => c.kind === 'plan')!
+    expect(r.runner.cardItems().map((i) => i.id)).toContain(card.id)
+    const before = JSON.parse(JSON.stringify(r.ticket()))
+    const status = r.runner.ticketStatus('CHV-9')
+    expect(await r.runner.dismiss(r.ticket().id, card.id)).toBeNull()
+    expect(r.runner.cardItems().map((i) => i.id)).not.toContain(card.id)
+    // Not approved, not anything: the same ticket, its plan card still its own.
+    const { dismissed, ...after } = r.ticket()
+    expect(dismissed).toEqual({ [card.id]: expect.any(String) })
+    expect(after).toEqual(before)
+    expect(r.ticket().phase).toBe('awaiting-approval')
+    expect(cardsFor(r.ticket()).map((c) => c.id)).toContain(card.id)
+    expect(r.runner.ticketStatus('CHV-9')).toBe(status)
+    // The tab's tile carries on as before: nothing was typed into it.
+    await r.flush()
+    expect(r.tile('CHV-9 planner')!.typed.join('\n')).not.toMatch(/approved|cancel/i)
+  })
+
+  it('stays dismissed across a restart, until the card says something new', async () => {
+    const r = await started()
+    await r.as('CHV-9 planner')('submit_plan', { plan })
+    const card = cardsFor(r.ticket()).find((c) => c.kind === 'plan')!
+    await r.runner.dismiss(r.ticket().id, card.id)
+    // A new daemon, reading the same tickets.json.
+    const store = new TicketStore(path.join(r.dir, 'tickets.json'), path.join(r.dir, 'tickets'))
+    await store.load()
+    const again = new WorkflowRunner({
+      store, settings: { get: () => r.settings }, git: fakeGit(), pm: r.pm, inbox: { list: () => [] }, quotaHigh: () => false,
+      tileDir: path.join(r.dir, 'tiles'), url: 'http://127.0.0.1:7331', mcpScript: '/opt/tring/tring-mcp.js', node: '/usr/bin/node',
+    })
+    await again.load()
+    expect(again.cardItems().map((i) => i.id)).not.toContain(card.id)
+    // A new plan (version 2) is news: its card shows again.
+    await store.update(store.list()[0]!.id, (t) => { t.plan = { ...t.plan!, version: 2, summary: 'two PRs, revised' } })
+    expect(again.cardItems().some((i) => cardsFor(store.list()[0]!).find((c) => c.kind === 'plan')!.id === i.id)).toBe(true)
+  })
+
+  it('says so for a card that is gone already, and remembers nothing for it', async () => {
+    const r = await started()
+    expect(await r.runner.dismiss(r.ticket().id, 'no-such-card')).toMatch(/gone already/)
+    expect(r.ticket().dismissed).toBeUndefined()
+  })
+})

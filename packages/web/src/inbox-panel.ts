@@ -9,6 +9,7 @@ import {
 } from './split.ts'
 import { PendingFiles, pastedFiles, replyText, sizeLabel, uploadAll } from './attachments.ts'
 import { filePicker } from './drop.ts'
+import { requestDismiss, type DismissText } from './dismiss.ts'
 
 const WIDTH_KEY = 'tring.inboxWidth'
 const HEIGHT_KEY = 'tring.inboxHeight'
@@ -56,6 +57,8 @@ export interface InboxCallbacks {
    * for images and files attached to a reply. No attaching without it.
    */
   upload?: (file: Blob) => Promise<string>
+  /** Asks before a card is dismissed (tring's own dialog): onYes dismisses it, cancelling leaves it (dismiss.ts). */
+  confirm: (text: DismissText, onYes: () => void) => void
 }
 
 const CLIP_ICON = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 7.5 8 13a3.5 3.5 0 0 1-5-5l5.8-5.8a2.3 2.3 0 0 1 3.3 3.3L6.3 11.3a1.2 1.2 0 0 1-1.6-1.6L10 4.4"/></svg>'
@@ -334,6 +337,16 @@ export class InboxPanel {
   /** Cards answered from this panel, so full screen can tell "you answered" from "it went away". */
   private readonly answeredHere = new Set<string>()
 
+  /** The card's ×: asks first (dismiss.ts), and only a yes takes it off the panel. */
+  private dismissButton(item: InboxItem, dismiss: () => void): HTMLButtonElement {
+    const b = el('button', 'card-dismiss', '×')
+    b.type = 'button'
+    b.title = 'Dismiss this card'
+    b.setAttribute('aria-label', 'Dismiss this card')
+    b.onclick = (e) => { e.stopPropagation(); requestDismiss(item, this.cb.confirm, dismiss) }
+    return b
+  }
+
   private answered(id: string): void {
     this.answeredHere.add(id)
   }
@@ -527,6 +540,8 @@ export class InboxPanel {
       el('span', 'card-slot', v.pinned ? '\u25c6' : '\u2022'),
       el('span', 'card-heading', v.heading),
       el('span', 'card-age', age(Date.now() - item.createdAt)),
+      // Off the panel only: the ticket stays as it is (WorkflowRunner.dismiss).
+      this.dismissButton(item, () => { this.answered(item.id); this.cb.onAnswer(item.id, 'terminal') }),
     )
     const main = el('div', 'card-main')
     main.append(...expandable(renderMarkdown(v.body, 'card-message md')))
@@ -749,6 +764,9 @@ export class InboxPanel {
       this.cb.onAnswer(item.id, d, extra)
     }
     const open = (): void => this.cb.onOpen(item.sessionId)
+    // Leaves the prompt in its tile's terminal, unanswered: what Answer in terminal does.
+    const dismiss = (): void => requestDismiss(item, this.cb.confirm, () => answer('terminal'))
+    head.insertBefore(this.dismissButton(item, () => answer('terminal')), expand)
     const actions = el('div', 'card-actions')
     let key: (e: KeyboardEvent) => boolean = () => false
 
@@ -895,7 +913,7 @@ export class InboxPanel {
       })
       actions.append(
         sendButton,
-        button('Dismiss', '', () => answer('terminal'), 'x'),
+        button('Dismiss', '', dismiss, 'x'),
         button('Open', '', open, 'o'),
         ...(files ? [files.button] : []),
       )

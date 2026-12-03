@@ -944,6 +944,22 @@ body.tile-dragging, body.tile-dragging .tile { cursor: grabbing; }
 .card-where { color: var(--dim); font-size: 12px; }
 .card-heading { color: var(--muted); font-size: 12px; }
 .card-age { margin-left: auto; color: var(--dim); font: 11px var(--mono); }
+/* Every card's ×: it asks first (dismiss.ts). */
+.card-dismiss {
+  flex: none;
+  margin: -4px -6px -4px 4px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--dim);
+  font: 16px/1 var(--sans, inherit);
+  cursor: pointer;
+}
+.card-dismiss:hover, .card-dismiss:focus-visible { color: var(--text, inherit); background: rgba(255, 255, 255, 0.06); }
+@media (max-width: 720px) {
+  .card-dismiss { min-width: 44px; min-height: 44px; margin: -12px -6px -12px 0; font-size: 20px; }
+}
 .card-note { margin: 0 0 6px; color: var(--muted); }
 .card-body, .card-message {
   margin: 0;

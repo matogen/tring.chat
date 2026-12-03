@@ -2042,9 +2042,10 @@ export class WorkflowRunner implements WorkflowTools {
     return `Done: ${action}${pr !== undefined ? ` ${localKeyOf(t, pr)}` : ''} on ${t.localKey}.`
   }
 
-/** Every ticket's cards, as inbox items (Inbox.syncWorkflow keeps the inbox to these). */
+/** Every ticket's cards, as inbox items (Inbox.syncWorkflow keeps the inbox to these), less the ones the user dismissed. */
   cardItems(): InboxItem[] {
-    return this.d.store.list().filter((t) => !t.archived).flatMap((t) => cardsFor(t).map((c): InboxItem => ({
+    return this.d.store.list().filter((t) => !t.archived).flatMap((t) => cardsFor(t)
+      .filter((c) => t.dismissed?.[c.id] !== cardFingerprint(c)).map((c): InboxItem => ({
       id: c.id,
       sessionId: '',
       kind: c.kind === 'feature' ? 'feature' : 'workflow',
@@ -2055,6 +2056,25 @@ export class WorkflowRunner implements WorkflowTools {
       actions: c.actions,
       ...(c.prIndex !== undefined ? { prIndex: c.prIndex } : {}),
     })))
+  }
+
+  /**
+   * The user dismissed a ticket's card from the orchestrator: it is left out
+   * of the inbox from now on, across restarts (tickets.json), until it says
+   * something new. Nothing is approved, answered, skipped or cancelled: the
+   * engine never hears of it, and the ticket stays exactly where it was.
+   */
+  async dismiss(ticketId: string, cardId: string): Promise<string | null> {
+    const t = this.d.store.get(ticketId)
+    const card = t && cardsFor(t).find((c) => c.id === cardId)
+    if (!t || !card) return 'that card is gone already'
+    const live = new Set(cardsFor(t).map((c) => c.id))
+    await this.d.store.update(ticketId, (x) => {
+      // Only cards that are still there: one that went away for good is not remembered.
+      x.dismissed = { ...Object.fromEntries(Object.entries(x.dismissed ?? {}).filter(([id]) => live.has(id))), [cardId]: cardFingerprint(card) }
+    })
+    this.d.onChange?.()
+    return null
   }
 
   /** A card button pressed in the inbox. */
@@ -2217,4 +2237,12 @@ function lookAtWorktree(root: string, worktree: string): string[] {
     platform: process.platform, scripts, root,
     worktreeHasModules: existsSync(path.join(worktree, 'node_modules')), rootHasModules: existsSync(path.join(root, 'node_modules')),
   })
+}
+
+/** What a card says, so a dismissed one shows again when it says something else (Ticket.dismissed). */
+export function cardFingerprint(c: { title: string; body: string; actions: ReadonlyArray<{ id: string }> }): string {
+  const text = JSON.stringify([c.title, c.body, c.actions.map((a) => a.id)])
+  let h = 0x811c9dc5
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193) >>> 0
+  return h.toString(36)
 }

@@ -532,6 +532,13 @@ export interface Ticket {
   maxAgents: number
   log: WorkLogEntry[]
   createdAt: number
+  /**
+   * Cards the user dismissed from the orchestrator, by card id, with what
+   * each said then (cardFingerprint). Only the inbox leaves them out: the
+   * ticket, its tab and ticket_status are as they were. A card that says
+   * something new (a new event) shows again.
+   */
+  dismissed?: Record<string, string>
   /** Interface changes a lower PR asked for, waiting for the user. */
   amendments: Array<{ id: string; pr: number; name: string; contract: string; why: string }>
   /** How far each repo's base branch moved on its remote since the lanes were based on it. */
