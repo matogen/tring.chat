@@ -31,7 +31,7 @@ import {
 } from './ring-layout.ts'
 import { renderBar } from './project-bar.ts'
 import { paintSwitcherLabel, renderSwitcher } from './switcher.ts'
-import { barSignature, stackSignature, switcherSignature } from './repaint.ts'
+import { barSignature, overviewCovers, stackSignature, switcherSignature } from './repaint.ts'
 import { applyUpright, phoneQuery, readUpright, uprightSection } from './orientation.ts'
 import * as usage from './usage-panel.ts'
 import * as ui from './overlay.ts'
@@ -455,10 +455,12 @@ function setStackOpen(open: boolean): void {
 function paintStack(): void {
   const t = tickets.find((x) => x.projectId === viewedId)
   stackEl.hidden = !t || viewMode === 'usage'
-  stackEl.classList.toggle('open', stackOpen)
+  // On a phone an open overview is the screen (style.css): only a ticket's that is there, and never over the orchestrator.
+  const covers = overviewCovers({ shown: !stackEl.hidden, open: stackOpen, orchestrator: agentView() })
+  stackEl.classList.toggle('open', covers)
   if (!t) { stackEl.replaceChildren(); stackSig = ''; return }
   // Rebuilt only when what it shows changes: a finger may be on a chip (repaint.ts).
-  const sig = stackSignature(t, stackOpen)
+  const sig = stackSignature(t, covers)
   if (sig === stackSig) return
   stackSig = sig
   const open = (slot: number): void => { focusSlot(slot); setStackOpen(false) }
@@ -466,8 +468,13 @@ function paintStack(): void {
   const toggle = document.createElement('button')
   toggle.type = 'button'
   toggle.className = 'stack-toggle'
-  toggle.textContent = stackOpen ? 'Show the tile ▾' : `▸ ${t.localKey} overview · ${t.done}/${t.total}`
-  toggle.onclick = () => setStackOpen(!stackOpen)
+  toggle.textContent = covers ? 'Show the tile ▾' : `▸ ${t.localKey} overview · ${t.done}/${t.total}`
+  // From the orchestrator, the overview is back where it was: leave the orchestrator for it.
+  toggle.onclick = () => {
+    if (!agentView()) { setStackOpen(!stackOpen); return }
+    stackOpen = true
+    closeInbox()
+  }
   const rows = workRows(t).map((r) => {
     const row = document.createElement('div')
     row.className = `stack-row shape-${r.shape}`
@@ -926,6 +933,8 @@ function applyCentre(): void {
   const want = agentView() ? agent.id : null
   focusCell.classList.toggle('agent-view', want !== null)
   inboxPanel.setBeside(want !== null)
+  // A ticket's overview steps aside on a phone while the orchestrator has the centre.
+  paintStack()
   if (want === shownAgent) return
   shownAgent = want
   dictation?.cancel()

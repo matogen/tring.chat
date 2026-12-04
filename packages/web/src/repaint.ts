@@ -38,6 +38,18 @@ export function barSignature(i: BarInputs): string {
   ])
 }
 
+/**
+ * Whether a ticket's overview takes the phone's whole screen, hiding the
+ * centre (style.css, #stack.open): only an overview that is there (a ticket's
+ * tab), while it is open, and never while the orchestrator has the centre.
+ * It used to be "open" in every tab, the hidden overview of a tab with no
+ * ticket too, until a tile was picked: after a reload, tapping Orchestrator on
+ * a phone opened it behind an overview nobody could see, a blank screen.
+ */
+export function overviewCovers(s: { shown: boolean; open: boolean; orchestrator: boolean }): boolean {
+  return s.shown && s.open && !s.orchestrator
+}
+
 /** Everything a ticket's overview draws: its rows and chips, its heading, and whether it is open. */
 export function stackSignature(t: TicketView, open: boolean): string {
   return JSON.stringify([t.localKey, t.done, t.total, workTitle(t), workRows(t), open])

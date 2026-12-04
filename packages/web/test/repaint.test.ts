@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest'
+import { readFileSync } from 'node:fs'
 import type { ProjectInfo, SessionInfo } from '@tring/shared/protocol'
 import type { TicketView } from '@tring/shared/workflow'
-import { barSignature, stackSignature, switcherSignature, type BarInputs } from '../src/repaint.ts'
+import { barSignature, overviewCovers, stackSignature, switcherSignature, type BarInputs } from '../src/repaint.ts'
 
 const session = (over: Partial<SessionInfo>): SessionInfo => ({
   id: 's1', projectId: 'p1', slot: 3, cwd: '/code/api', status: 'busy',
@@ -82,5 +83,25 @@ describe('the phone switcher', () => {
     expect(switcherSignature({ ...state(session({})), listening: true }).shape).not.toBe(a.shape)
     expect(switcherSignature({ ...state(session({})), inbox: { open: true, count: 0 } }).shape).not.toBe(a.shape)
     expect(switcherSignature({ ...state(null), override: { key: '◆', name: 'Orchestrator', status: 'busy' } }).shape).not.toBe(switcherSignature(state(null)).shape)
+  })
+})
+
+describe('the orchestrator on a phone, and a ticket\'s overview', () => {
+  it('is never hidden behind an overview: none in a tab with no ticket, and a ticket\'s steps aside for it', () => {
+    // After a reload the overview starts open, in every tab: tapping Orchestrator in one with no
+    // ticket opened it behind an overview nobody could see.
+    expect(overviewCovers({ shown: false, open: true, orchestrator: true })).toBe(false)
+    expect(overviewCovers({ shown: false, open: true, orchestrator: false })).toBe(false)
+    // In a ticket's tab, its open overview is the screen, until the orchestrator takes the centre.
+    expect(overviewCovers({ shown: true, open: true, orchestrator: false })).toBe(true)
+    expect(overviewCovers({ shown: true, open: true, orchestrator: true })).toBe(false)
+    expect(overviewCovers({ shown: true, open: false, orchestrator: false })).toBe(false)
+  })
+
+  it('hides the centre only behind an overview that is there (style.css)', () => {
+    const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8')
+    const rules = css.match(/[^{}]*~\s*#ring\s*\{[^}]*display:\s*none[^}]*\}/g) ?? []
+    expect(rules.length).toBeGreaterThan(0)
+    for (const r of rules) expect(r).toMatch(/#stack\.open:not\(\[hidden\]\)\s*~\s*#ring/)
   })
 })

@@ -1500,7 +1500,8 @@ button.stack-integration { font: inherit; background: none; cursor: pointer; }
   }
   /* Open, the overview is the screen (and scrolls); closed, it is the one bar that opens it again. */
   #stack.open { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
-  #stack.open ~ #ring { display: none; }
+  /* Never a hidden one: a tab with no ticket, or the usage view (overviewCovers). */
+  #stack.open:not([hidden]) ~ #ring { display: none; }
   #stack:not(.open) > :not(.stack-toggle) { display: none; }
   #stack.open .stack-row { width: 100%; }
   #stack.open .stack-chip, #stack.open button.stack-integration { min-height: 44px; }
