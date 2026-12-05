@@ -181,11 +181,15 @@ export const realGit: GitOps = {
   },
   async addWorktree(dir, spec) {
     const args = spec.create
-      ? ['worktree', 'add', '-b', spec.branch, spec.path, ...(spec.base ? [spec.base] : [])]
+      // --no-track: a new branch made from origin/develop must not track it,
+      // or a bare `git push` from it goes to develop.
+      ? ['worktree', 'add', '--no-track', '-b', spec.branch, spec.path, ...(spec.base ? [spec.base] : [])]
       : ['worktree', 'add', spec.path, spec.branch]
     try {
-      // No -c here: see the note at the top.
-      await run('git', args, { cwd: dir, encoding: 'utf8', timeout: 180_000 })
+      // No fsmonitor -c here (see the note at the top), only core.longpaths: Git for
+      // Windows otherwise stops at 260 characters, and a deep repo's checkout fails
+      // half-way with "Filename too long". Git ignores it elsewhere.
+      await run('git', ['-c', 'core.longpaths=true', ...args], { cwd: dir, encoding: 'utf8', timeout: 180_000 })
       return null
     } catch (err) {
       const e = err as { stderr?: string; message: string }

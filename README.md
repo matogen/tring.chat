@@ -732,7 +732,8 @@ view, and in it:
   onto the base (or, for a single PR, assembles one commit per unit) in a worktree of its
   own, and a read-only **integrator** runs every unit's tests and the full suite there.
   Pushes wait for it; a failure is a card that sends it to the unit that should fix it.
-- *Push* is yours to click. Coders push their units and tring opens each PR itself; a
+- *Push* is yours to click, on the built card once the whole ticket is built (below).
+  Coders push their units and tring opens each PR itself; a
   single PR tring pushes and opens on its own (see
   [Pull requests](#pull-requests-github-and-bitbucket)). You merge; tring follows the
   merge and CI, and keeps a stack's PRs pointed at the right base. When it is done,
@@ -740,10 +741,20 @@ view, and in it:
   and never forcing git.
 
 The rules are enforced, not just asked for: each tile runs `claude --permission-mode
-auto` with its own settings, and tring's hook denies an edit outside the PR's files, any
-push before you click Push, and any merge. Agents report through a `tring-stack` MCP
+auto` with its own settings, and tring's hook denies an edit outside the PR's files,
+leaving its own feature/bugfix/hotfix branch, a push of anything but that branch (or into
+its open PR before you click Push), and any merge. Agents report through a `tring-stack` MCP
 server that only their own token opens, and a "tests pass" counts only for a committed
-HEAD. At most *Agents per ticket* (4–16) work at once, and none start while the usage
+HEAD. A unit that needs a change in a file another unit owns asks that unit's agent
+(`request_change`), not you: the owner makes the change, or lets the asker edit the file
+too (a lease), and its lane reads *waiting on CHV-1-3* meanwhile. If the owner is not at
+work (paused, its tile closed or down) or does not answer within 10 minutes, tring gives
+the lease itself. Only a decline reaches you, and its card can *Let CHV-1-4 edit app.ts*.
+An answer of yours that names the file gives the lease too, as does telling the
+orchestrator. A quiet agent is tring's to deal with, not yours: one that stops without
+reporting is reminded, one silent for 10 minutes (no hooks, and its tile not printing)
+is nudged twice, then a coder is given a fresh agent with its brief, and only if that
+is quiet too does a card ask you. A paused PR is left alone. At most *Agents per ticket* (4–16) work at once, and none start while the usage
 panel shows a limit at 90 % or more. The ticket's feature card (pinned at the top of the
 inbox, on the phone too) shows its progress and checklist; the tab shows a work view: a
 stack joined bottom up, independent units side by side, or a single PR's commits, each
@@ -761,15 +772,26 @@ You are asked things up front and shown the work at the end, not interrupted in 
    reviewers and integration checks decide from the evidence. The end of an agent's turn
    puts no card in the inbox. What still reaches you: a PR that is stuck, or that cannot
    go on without destroying or wasting work (`blocked`, with **Answer…**), held review
-   findings, an interface change, a restack, and a failed or conflicting integration
-   check, plus the permission prompts its agents' `--permission-mode auto` still asks
-   about.
-3. **Looking it over.** Once every PR is reviewed and passes together, and before
-   anything is pushed, a *built* card lists each PR and what it does, and every call the
-   agents made for you to check. **Change…** takes what to change in your words, naming
-   the PR (`CHV-2864-3: …`); the orchestrator's `ticket_action` *change*, or *tell* with
-   a PR, does the same. That PR's coder makes it, then it is tested and reviewed again,
-   and the PRs on it are restacked without asking. Then push from the push cards.
+   findings, an interface change, and a failed or conflicting integration check, plus the
+   permission prompts its agents' `--permission-mode auto` still asks about. A PR whose
+   lower PR moved is restacked without asking (Settings → Workflow → *When a lower PR
+   changes*: auto, the default). Housekeeping is tring's too, and its card only says what
+   it did: when a base branch moves it restacks the lanes onto it once nothing in them is
+   at work or under review (a pushed lane stays as it is, since rebasing it would need a
+   force-push), it notices a pushed PR merged, and it resumes a paused PR that is handed
+   work. The overrides (*Update lanes now*, *Mark merged*, *Resume*, *Agents*) sit in the
+   card's **Manual** menu. **Cancel ticket** says what it does (agents stopped, worktrees and
+   branches kept for *Clean up…*, anything pushed left on the remote) and goes ahead only
+   when you type `cancel` and press Enter; the orchestrator needs your `cancel` too.
+3. **Looking it over, then pushing.** Once every PR is reviewed and passes together, and
+   before anything is pushed, a *built* card lists each PR and what it does, every call
+   the agents made for you to check, and where each branch goes when pushed.
+   **Change…** takes what to change in your words, naming the PR (`CHV-2864-3: …`); the
+   orchestrator's `ticket_action` *change*, or *tell* with a PR, does the same. That PR's
+   coder makes it, then it is tested and reviewed again, and the PRs on it are restacked
+   without asking. **Push all & open PRs** (or one lane, or for a single PR each repo's)
+   is the only way anything of the ticket leaves your machine; a pushed PR rebased later
+   comes back to this card for its push.
 
 Settings → Workflow also sets the default strategy, the final combined PR for independent
 PRs, the integration check, and a model and effort for each role (planner, coders,
@@ -800,7 +822,8 @@ opening and retargeting, and only reads the rest. It knows the forge from each r
   Builds on the PR (Pipelines or any CI that posts commit statuses) go on the checklist.
 - **Without a token** (or when `gh` fails), the push is still recorded and the card gives
   you the link to open the PR yourself. A merge is then seen once the branch is in the
-  base on `origin` (a merge commit or fast-forward); a squash merge needs *Mark merged*.
+  base on `origin`: a merge commit, a fast-forward, or a squash or rebase that left nothing of
+  it to merge.
 
 ## Claude Code
 

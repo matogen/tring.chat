@@ -4,6 +4,7 @@ import path from 'node:path'
 import { strategyPhrase, type Finding, type StackPr, type Ticket, type TicketPhase, type TicketRepo } from '@tring/shared/workflow'
 import { writeAtomic } from '../card-store.ts'
 import { adviceLines } from './engine.ts'
+import { renderHandoff } from './handoff.ts'
 
 /**
  * The multi-PR workflow's tickets: `~/.config/tring/tickets.json`, and each
@@ -115,6 +116,11 @@ export class TicketStore {
     return clone(next)
   }
 
+  /** A PR's handoff file (handoff.ts), rewritten on every change to its ticket. */
+  handoffPath(t: Pick<Ticket, 'localKey'>, index: number): string {
+    return path.join(this.dirOf(t), `${safeName(t.localKey)}-${index}.handoff.md`)
+  }
+
   /** The directory a ticket's markdown is in. */
   dirOf(t: Pick<Ticket, 'localKey'>): string {
     return path.join(this.docsDir, safeName(t.localKey))
@@ -132,7 +138,7 @@ export class TicketStore {
       for (const [name, body] of docs) await writeAtomic(path.join(dir, name), body)
       // A revised plan with fewer PRs leaves no local ticket for a PR that is gone.
       const keep = new Set(docs.keys())
-      const prFile = new RegExp(`^${escape(safeName(changed.localKey))}-\\d+\\.md$`)
+      const prFile = new RegExp(`^${escape(safeName(changed.localKey))}-\\d+(\\.handoff)?\\.md$`)
       for (const f of await readdir(dir)) if (prFile.test(f) && !keep.has(f)) await rm(path.join(dir, f), { force: true })
     }).catch(() => {})
     return this.writing
@@ -155,7 +161,10 @@ export function renderTicket(t: Ticket): Map<string, string> {
   const out = new Map<string, string>()
   const base = safeName(t.localKey)
   out.set(`${base}.md`, renderParent(t))
-  for (const pr of t.prs) out.set(`${base}-${pr.index}.md`, renderPr(t, pr))
+  for (const pr of t.prs) {
+    out.set(`${base}-${pr.index}.md`, renderPr(t, pr))
+    out.set(`${base}-${pr.index}.handoff.md`, renderHandoff(t, pr))
+  }
   return out
 }
 

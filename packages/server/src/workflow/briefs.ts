@@ -9,11 +9,18 @@ import { interviewLines, localKeyOf } from './tickets.ts'
  * local ticket, which it can read again at any time with `stack_brief`.
  */
 
-const RULES = `Rules of this ticket (tring enforces them; a refused tool call says why):
-- You work in your own worktree only. One agent per worktree.
-- You may edit only the files your PR owns. For anything else, call \`request_change\` to ask the PR that owns it.
+/** A coder's rules. Its own branch it may push, except a single PR's unit, whose branch tring keeps local. */
+const rules = (t: Ticket): string => `Rules of this ticket (tring enforces them; a refused tool call says why):
+- You work in your own worktree only, on your own branch. Never develop, main or another branch, and no new branches.
+  One agent per worktree.
+- You may edit only the files your PR owns, and files another PR has let you edit. When you need a change in a file
+  another PR owns, ask that PR, not the user: call \`request_change\` naming the file(s). Its agent makes the change
+  or lets you edit them, and its answer is typed to you; meanwhile carry on with the rest of your work. Never call
+  \`blocked\` over who owns a file.
 - Never create, edit or comment on tickets in any tracker (Goby, Jira, GitHub issues). tring keeps local tickets.
-- Never push, open a PR, merge or rebase unless tring tells you to. Pushes are held until your PR is reviewed and the user says push.
+- Commit as you go, on your own branch. Never push: tring pushes ${t.strategy === 'single' ? 'the single PR' : 'your branch'} itself, once it is
+  reviewed and its repo passes the integration check, and opens its PR.
+- Never open a PR, merge or rebase unless tring tells you to.
 - Test as much as the project allows: unit tests always, integration and end-to-end tests where the project has them.
 - Report through the \`tring-stack\` tools, never just in words: tring only knows what you report.`
 
@@ -121,10 +128,17 @@ they look over the built work at the end. Where the brief and the plan are silen
 consistent with them, call \`record_decision\` with what you chose and why, and carry on. Call \`blocked\` only
 when going on would be destructive or wasted.
 
-${RULES}
+${rules(t)}
 
-Your local ticket, with the whole plan's context, is in \`stack_brief\`; the whole stack is in \`stack_status\`.`
+Your local ticket, with the whole plan's context, is in \`stack_brief\`; the whole stack is in \`stack_status\`.
+tring keeps a short handoff for this PR current: ${handoffNote(t, pr)}. If you are restarted, started afresh or your
+context is compacted, read it first instead of re-exploring. An environment quirk that cost you time: \`record_quirk\`.`
 }
+
+/** Where a PR's handoff is, for the brief; set by the runner (it knows tring's config folder). */
+let handoffDir: ((t: Ticket, n: number) => string) | null = null
+export function setHandoffPaths(f: ((t: Ticket, n: number) => string) | null): void { handoffDir = f }
+const handoffNote = (t: Ticket, pr: StackPr): string => handoffDir ? handoffDir(t, pr.index) : 'stack_brief shows it first'
 
 /** The test commands of a repo's units still to land, each once. */
 export function repoTests(t: Ticket, repo: string): string[] {
@@ -144,7 +158,10 @@ Run each of these, then the repository's full test suite, and its integration an
 ${list(repoTests(t, repo))}
 
 Your tile is read-only: do not edit, commit or push anything. If a command needs setup (installing dependencies,
-a build), do it without changing tracked files. Never ask the user anything: where you are unsure, decide from the
+a build), do it without changing tracked files.${(t.quirks ?? []).some((q) => q.repo === repo) ? `
+Known quirks of this repo (from agents before you):
+${list((t.quirks ?? []).filter((q) => q.repo === repo).map((q) => q.text))}` : ''}
+An environment quirk that costs you time: record it with \`record_quirk\` for the agents after you. Never ask the user anything: where you are unsure, decide from the
 evidence and say what you assumed in your evidence.
 
 ${t.strategy === 'single' && t.combined[repo] ? `This is a single PR: one commit per unit, in this order on top of the base. A commit marked verified is
@@ -157,8 +174,10 @@ evidence, and for a failure each failing test with the unit whose files it exerc
 (failures: [{ test, unit }]). Then you are done; this tile closes.`
 }
 
-export function reviewerBrief(t: Ticket, pr: StackPr, round: number, range: { base: string; head: string }, recheck: Finding[]): string {
+export function reviewerBrief(t: Ticket, pr: StackPr, round: number, range: { base: string; head: string }, recheck: Finding[],
+  restack?: { before: { base: string; head: string }; after: { base: string; head: string } }): string {
   const p = t.plan?.prs.find((x) => x.index === pr.index)
+  if (restack) return restackReviewBrief(t, pr, round, restack)
   return `You are a fresh reviewer for ${localKeyOf(t, pr.index)}: "${p?.title}" (ticket ${t.localKey} "${t.title}"), review round ${round}.
 
 Worktree: ${pr.worktree}. Review exactly this range: \`git diff ${range.base}..${range.head}\` (and \`git log\` of it).
@@ -179,7 +198,34 @@ The coder's own calls where the plan was silent are in its local ticket (\`stack
 building"). A reasonable one consistent with the plan is not a finding: the user checks those themselves. Never ask
 the user anything; where you are unsure, judge against the plan and say what you assumed in your evidence.
 Submit with \`submit_review\`: every finding with severity, file, line, a summary the coder can act on and its
-proof, whether the tests passed, and their summary lines as evidence. Then you are done; this tile closes.`
+proof, whether the tests passed, and their summary lines as evidence. If you could not run them at all (your
+read-only tile, the environment), say tests_ran false and why: that is not a failure. Then you are done; this tile closes.`
+}
+
+/**
+ * A reviewed PR that was rebased and whose own change came out different: the
+ * reviewer looks only at what the rebase changed, not the whole PR again.
+ */
+function restackReviewBrief(t: Ticket, pr: StackPr, round: number,
+  r: { before: { base: string; head: string }; after: { base: string; head: string } }): string {
+  const p = t.plan?.prs.find((x) => x.index === pr.index)
+  return `You are a fresh reviewer for ${localKeyOf(t, pr.index)}: "${p?.title}" (ticket ${t.localKey} "${t.title}"), review round ${round}.
+
+This PR was already reviewed and found clean at ${r.before.head.slice(0, 12)} (on ${r.before.base.slice(0, 12)}). It has since
+been rebased onto ${r.after.base.slice(0, 12)}, and its own change came out different, most likely where a conflict was
+resolved. Review only what the rebase changed, not the whole PR again:
+
+  git range-diff ${r.before.base}..${r.before.head} ${r.after.base}..${r.after.head}
+
+Worktree: ${pr.worktree}. Your tile is read-only: do not edit, commit or push anything.
+Check that each difference keeps the PR's behaviour and its acceptance criteria (in \`stack_brief\`), and run its test
+commands on HEAD:
+${list(p?.tests.run ?? [])}
+
+A high or medium finding holds only with proof: a command that fails and its output, or the changed line that is
+wrong. Raise nothing about code the rebase did not change. Never ask the user anything.
+Submit with \`submit_review\`: your findings (often none), whether the tests passed, and their summary lines as
+evidence; tests_ran false, saying why, if you could not run them at all (not a failure). Then you are done; this tile closes.`
 }
 
 /** A piece of work for a coder whose tile is already open (or the second half of a new tile's brief). */
@@ -199,11 +245,26 @@ Resolve conflicts in files you own; if one is in a file you do not own, run \`gi
 the evidence.${pr.prUrl ? ` Your PR (${pr.prUrl}) is already open: do not push the rebased branch until tring tells you to${job.retarget ? `; tring then points it at ${job.retarget}` : ''}.` : ''}`
     case 'push':
       return pr.prUrl
-        ? `The user says push. Push your rebased branch with \`git push --force-with-lease\`, then call \`open_pr\`
+        ? `The user says push. Push your rebased branch with \`git push --force-with-lease origin HEAD\`, then call \`open_pr\`
 (any title and body; your PR ${pr.prUrl} keeps its own): tring points it at \`${job.base}\`.`
         : `The user says push. Push your branch (\`git push -u origin HEAD\`), then call \`open_pr\` with a title and body:
 tring opens the draft PR against \`${job.base}\`. Write the body with the pr skill if it is installed, and say it is
 part of a stack and what it sits on. Never open or edit the PR yourself.`
+    case 'followUp': {
+      const run = t.plan?.prs.find((x) => x.index === pr.index)?.tests.run ?? []
+      return `${t.localKey} was done (${job.of !== null ? `${localKeyOf(t, job.of)} is merged` : 'its PRs are merged'}), and the user asks for a follow-up:
+
+${job.text}
+
+This is ${localKeyOf(t, pr.index)}, a follow-up PR. Its branch is ${pr.branch}, made from origin/${job.base} (which has the merged
+work), in its own worktree: ${pr.worktree}. Work only there; any earlier worktree and branch of this ticket are finished,
+never commit to them. Any file of this repo may be edited for it.
+
+Make the change, commit, run the tests${run.length ? ` (${run.join('; ')})` : ''} on that commit, and call \`report\` with kind
+"tests_passing", the sha and the evidence. It is reviewed and tested, then tring pushes it and opens its PR into
+${job.base}; merging it is the user's. If after looking nothing needs to change, report "tests_passing" on the unchanged
+HEAD and say why in the evidence: the follow-up then closes without a PR. Never push.`
+    }
     case 'change':
       return `The user looked over the built work and asks for this change to ${localKeyOf(t, pr.index)}:
 
@@ -222,10 +283,11 @@ words and call \`record_decision\`.`
  * was reopened but nothing was typed into it, so it is told that too, and to
  * read its brief again with stack_brief.
  */
-export function reminderText(what: string, tool: string, restarted: boolean): string {
+export function reminderText(what: string, tool: string, restarted: boolean, handoff?: string): string {
   return restarted
-    ? `tring restarted, and reopened this conversation. You were ${what}. Call \`stack_brief\` to read your brief and ` +
-      `where the stack is now. If you had already finished, call ${tool} now. Otherwise carry on where you left off, ` +
+    ? `tring restarted, and reopened this conversation. You were ${what}. ` +
+      (handoff ? `Read your handoff first (${handoff}): where the work is, what is done and what is next. ` : 'Call `stack_brief` to read your brief and where the stack is now. ') +
+      `If you had already finished, call ${tool} now. Otherwise carry on where you left off, ` +
       `and call ${tool} when you are done.`
     : `You stopped, but tring has had no report from you: you are ${what}. If you are done, call ${tool} now. ` +
       'Nobody will answer a question here: if something is unclear, make the most reasonable call consistent with the ' +
@@ -246,8 +308,37 @@ export function noteText(t: Ticket, note: Note): string {
       return 'tring has not heard from you in a while. Summarise in a few lines where you are and what, if anything, is blocking you, then carry on or call `blocked`.'
     case 'tell':
       return `The user says: ${note.text}`
-    case 'changeRequest':
-      return `${localKeyOf(t, note.from)} asks for a change in files you own: ${note.what}\nIf it fits your scope, make it, commit and test; otherwise call \`blocked\` explaining why.`
+    case 'reviewComments':
+      return `${note.comments.length === 1 ? 'A reviewer commented' : `Reviewers left ${note.comments.length} comments`} on ${localKeyOf(t, note.on)}'s PR ` +
+        `(${note.url})${note.merged ? ', after it merged: fixes go on your follow-up branch' : ''}. Some come from an AI reviewer. Triage each one ` +
+        `critically; do not apply them blindly:
+${note.comments.map((c) => `- #${c.id} by ${c.author}${c.file ? ` on ${c.file}${c.line ? `:${c.line}` : ''}` : ''}:\n${c.text.split('\n').map((l) => `    ${l}`).join('\n')}`).join('\n')}
+
+For each, check it against the code and the plan:
+- A real issue: fix it as a normal change (commit, run your tests, report "tests_passing" on that commit), then call
+  \`reply_review_comment\` with its id, outcome "fixed", the commit sha and what changed. tring reviews and pushes it.
+- A false positive, or out of this PR's scope: change nothing; call \`reply_review_comment\` with outcome "replied" and
+  the reason, briefly.
+- Unsure, or a design decision that is the user's: change nothing; call \`reply_review_comment\` with outcome
+  "ask_user" and the question. The user decides on a card; their answer is typed to you.
+Answer every one. tring posts the replies on the PR, marked as written by tring; never post on the forge yourself.`
+    case 'changeRequest': {
+      const files = note.files?.length ? ` (${note.files.join(', ')})` : ''
+      if (!note.id) return `${localKeyOf(t, note.from)} asks for a change in files you own${files}: ${note.what}\nIf it fits your scope, make it, commit and test.`
+      return `${localKeyOf(t, note.from)} asks (${note.id}) for a change in files you own${files}: ${note.what}\n` +
+        `Answer it with \`answer_request\` (id "${note.id}") soon: it waits on you. Either make the change yourself, commit ` +
+        'and test, then answer "done"; or, when the change belongs in its PR (it needs code only its branch has), answer ' +
+        '"lease" to let it edit the files too. Answer "decline", saying why, only when it goes against the plan: then the user decides.'
+    }
+    case 'peerAnswer': {
+      const who = `${localKeyOf(t, note.from)} ${note.by === 'tring' ? 'was not at work, so tring answered' : 'answered'} your request`
+      const said = note.note ? ` ("${note.note}")` : ''
+      if (note.outcome === 'leased') return `${who}: you may edit ${note.files.join(', ')} now${said}. Make your change there, keeping clear of its lines, and carry on.`
+      if (note.outcome === 'done') return `${who}: it made the change${said}. It reaches your branch when you are restacked onto it; carry on.`
+      return `${who}: declined${said}. The user decides now; wait for their answer.`
+    }
+    case 'leased':
+      return `The user lets you edit ${note.files.join(', ')}, which another PR owns. Make your change there, keeping clear of its lines, and carry on.`
     case 'interfaceChanged':
       return `The plan changed: the interface ${note.name} is now: ${note.contract}\nCode against the new contract.`
     case 'amendRejected':

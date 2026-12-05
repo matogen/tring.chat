@@ -67,7 +67,7 @@ export interface HttpOptions {
   /** Whether a tile is a multi-PR ticket's, driven by the runner: its turns make no reply cards (hook-route.ts). */
   driven?: (sessionId: string) => boolean
   /** Every hook event from a tile, by session id (the workflow watches its agents with it). */
-  onHook?: (sessionId: string, event: string) => void
+  onHook?: (sessionId: string, event: string, payload?: HookPayload) => void
   /** Each usage report as it is read; the workflow's quota guard uses its limits. */
   onUsage?: (report: UsageReport) => void
   /** Clean up… for a finished or cancelled ticket (workflow/runner.ts). */
@@ -79,6 +79,8 @@ export interface HttpOptions {
   workflow?: Pick<WorkflowSettingsStore, 'get' | 'update'> | null
   /** Whether tring has a Bitbucket token, and the file it goes in; never the token. */
   forges?: () => { bitbucket: boolean; file: string }
+  /** Settings' "Bitbucket: connected as …": who the token is (never the token). */
+  forgeCheck?: () => Promise<{ bitbucket: { user: string; from: string } | { error: string } }>
 }
 
 /**
@@ -342,7 +344,7 @@ export function createHandler(opts: HttpOptions) {
         return json(res, 200, { output: null })
       }
       if (!s) return json(res, 404, { error: 'no such session' })
-      opts.onHook?.(s.id, body.event)
+      opts.onHook?.(s.id, body.event, payload)
       if (!opts.inbox) {
         if (body.event === 'Stop' || body.event === 'Notification') s.hook()
         return json(res, 200, { output: null })
@@ -458,6 +460,11 @@ export function createHandler(opts: HttpOptions) {
       } catch (err) {
         return json(res, 404, { error: (err as Error).message })
       }
+    }
+
+    if (url.pathname === '/api/workflow/forges/check' && req.method === 'GET') {
+      if (!opts.forgeCheck) return json(res, 503, { error: 'not available' })
+      return json(res, 200, await opts.forgeCheck())
     }
 
     if (url.pathname === '/api/workflow/forges' && req.method === 'GET') {

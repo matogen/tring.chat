@@ -5,7 +5,7 @@ import { gitDiff } from './git-diff.ts'
 import {
   defaultWorktreePath, normal, realGit, repoName, samePath, type GitOps, type GitPlace, type Worktree,
 } from './git-worktrees.ts'
-import { cleanPrompt, typePrompt } from './type-prompt.ts'
+import { cleanPrompt, submitPrompt, typePrompt } from './type-prompt.ts'
 import { findTranscript, readTranscript, type Transcript, type Turn } from './transcript.ts'
 import { defaultTranscriptDir } from './usage.ts'
 
@@ -52,6 +52,10 @@ export interface ToolSession {
   recentText(lines: number): string
   write(data: string): void
   prompted(): void
+  /** Parked to free memory (parking.ts): unpark brings its Claude Code back. */
+  parked?: unknown
+  unpark?(): boolean
+  agentUp?(): boolean
 }
 
 export interface ToolDeps {
@@ -79,6 +83,8 @@ export interface ToolDeps {
   now?: () => number
   /** Typing a prompt; replaced in tests so nothing waits on a timer. */
   type?: (s: ToolSession, text: string) => void
+  /** How long submitPrompt waits for a submit to show; replaced in tests. */
+  submitTiming?: Partial<import('./type-prompt.ts').SubmitTiming>
   /** The multi-PR workflow (workflow/runner.ts); its tools are listed only while it is switched on. */
   workflow?: WorkflowTools | null
 }
@@ -115,7 +121,7 @@ export interface WorkflowTools {
   projectOf(ref: string): string | null
   startTicket(args: Record<string, unknown>): Promise<string>
   listTickets(): string
-  ticketStatus(ref: string): string
+  ticketStatus(ref: string, opts?: { detail?: 'summary' | 'full'; pr?: number }): string
   ticketAction(args: Record<string, unknown>): Promise<string>
 }
 
@@ -270,6 +276,10 @@ export const TICKET_TOOLS: ToolDef[] = [
             required: ['path'], additionalProperties: false,
           },
         },
+        branch_kind: {
+          type: 'string', enum: ['feature', 'bugfix', 'hotfix'],
+          description: 'What its branches are named under: feature/<KEY>-<n>-… (the default), bugfix/… for a bug, hotfix/… for an urgent fix to production. Agents never work on the base branch.',
+        },
       },
       required: ['title', 'text', 'source', 'repos'],
       additionalProperties: false,
@@ -282,31 +292,39 @@ export const TICKET_TOOLS: ToolDef[] = [
   },
   {
     name: 'ticket_status',
-    description: 'One ticket in full: its plan, each PR (status, branch, worktree, flags, findings), the checklist and the work log.',
+    description: 'One ticket, compactly: its phase and percentage, one line per PR (status, head, flags, open/held findings, PR link), each repo\'s integration check, the checklist, what waits on the user and the last 10 log lines. With pr: that PR in full (findings, decisions, its log). With detail "full": everything, which for a big ticket is very long.',
     inputSchema: {
       type: 'object',
-      properties: { ticket: { type: 'string', description: 'Its key (CHV-3193, TRING-2) or title.' } },
+      properties: {
+        ticket: { type: 'string', description: 'Its key (CHV-3193, TRING-2) or title.' },
+        pr: { type: 'integer', minimum: 1, description: 'One PR in full: the n in <KEY>-n.' },
+        detail: { type: 'string', enum: ['summary', 'full'], description: 'summary (the default) or full.' },
+      },
       required: ['ticket'], additionalProperties: false,
     },
   },
   {
     name: 'ticket_action',
-    description: 'Do what a ticket\'s card buttons do, when the user says it to you: approve the plan, ask for changes, restack, fix or skip a finding, push, mark merged, nudge, pause, set agents, cancel; answer the planner\'s question (answer with text: a choice\'s letter or the user\'s own words; enough: no more questions) or a PR\'s blocked agent (answer with pr and text); after the build, a change the user wants (change with text naming the PR, e.g. CHV-1-2, or tell with pr); for a failed integration check, send it to a PR to fix (route, with pr), run it again (retry, with repo) or accept it (accept, with repo and the reason). Or "tell" to pass the user\'s words to one PR\'s agent: the only way to message a ticket\'s agents. To a PR still building it is a note; to one that is built (reviewed, not pushed) it is a change: coded, tested, reviewed and restacked again.',
+    description: 'Do what a ticket\'s card buttons do, when the user says it to you: approve the plan, ask for changes, restack, fix or skip a finding, push (an override: tring pushes the lanes of each repo itself once they are reviewed and tested together, never to develop, main or release), mark merged, start a fresh agent, pause, set agents, cancel; answer the planner\'s question (answer with text: a choice\'s letter or the user\'s own words; enough: no more questions) or a PR\'s blocked agent (answer with pr and text); after the build, a change the user wants (change with text naming the PR, e.g. CHV-1-2, or tell with pr); for a failed integration check, send it to a PR to fix (route, with pr), run it again (retry, with repo) or accept it (accept, with repo and the reason). Or "tell" to pass the user\'s words to one PR\'s agent: the only way to message a ticket\'s agents, during the build and after it. With pr, to that PR; without, routed by repo and files (or PR keys and paths in the text). After the ticket is done (or once that PR merged) tell still goes to the ticket: it reopens in its own tab with a follow-up PR on a new branch off the base (e.g. bugfix/CHV-1-<short>), coded by that lane\'s agent resumed, reviewed, tested, pushed by tring and opened as a PR into the base. Never start a tile in another project for a ticket\'s follow-up. Reviewers\' comments on a ticket\'s PRs (an AI reviewer\'s too) are triaged by its agents, who fix, answer or ask: for one they ask about, comment-fix, comment-reply (text) or comment-leave with comment (its id). Or "lease" (pr and file) when the user lets a PR edit a file another PR owns: tring stops refusing its edits there. To a PR still building it is a note; to one that is built (reviewed, not pushed) it is a change: coded, tested, reviewed and restacked again.',
     inputSchema: {
       type: 'object',
       properties: {
         ticket: { type: 'string', description: 'Its key or title.' },
         action: {
           type: 'string',
-          enum: ['approve', 'revise', 'cancel', 'agents', 'restack', 'fix', 'skip', 'fix-all', 'push', 'push-stack', 'merged', 'open-final', 'push-single', 'merged-final', 'answer', 'enough', 'change', 'nudge', 'fresh', 'pause', 'resume', 'route', 'retry', 'accept', 'tell'],
+          enum: ['approve', 'revise', 'cancel', 'agents', 'restack', 'fix', 'skip', 'fix-all', 'push', 'push-stack', 'merged', 'open-final', 'push-single', 'merged-final', 'answer', 'enough', 'change', 'fresh', 'pause', 'resume', 'route', 'retry', 'accept', 'tell', 'lease', 'comment-fix', 'comment-reply', 'comment-leave'],
         },
         strategy: { type: 'string', enum: ['independent', 'stacked', 'single'], description: 'approve: how the units land, as the user chose; without it, the plan card\'s pre-selected one.' },
         combined: { type: 'boolean', description: 'approve with independent: through a feature branch and one final PR.' },
         pr: { type: 'integer', minimum: 1, description: 'The PR it is about (the n in <KEY>-n).' },
-        repo: { type: 'string', description: 'retry, accept: the repo whose integration check it is about; open-final, push-single, merged-final: the repo of the final or single PR.' },
+        repo: { type: 'string', description: 'retry, accept: the repo whose integration check it is about; open-final, push-single, merged-final: the repo of the final or single PR; tell without pr: the repo the request is about.' },
         finding: { type: 'string', description: 'fix/skip: the finding id from ticket_status.' },
         text: { type: 'string', description: 'revise, skip, accept: the reason; answer: the user\'s answer; change: what to change, naming the PR; tell: the message.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'tell without pr: files the request is about, relative to the repo root, to route it to the PR that owns them.' },
         value: { type: 'integer', description: 'agents: how many, 4 to 16.' },
+        file: { type: 'string', description: 'lease: the file, relative to its repo root (e.g. app.ts).' },
+        comment: { type: 'integer', description: 'comment-fix, comment-reply (with text: the answer), comment-leave: the review comment\'s id, from its card in ticket_status.' },
+        confirm: { type: 'string', description: 'cancel: "cancel", only after the user has confirmed it in their own words; without it the call is refused and says what cancelling does.' },
       },
       required: ['ticket', 'action'], additionalProperties: false,
     },
@@ -369,7 +387,10 @@ export class OrchestratorTools {
       switch (name) {
         case 'start_ticket': return wf.startTicket(args)
         case 'list_tickets': return wf.listTickets()
-        case 'ticket_status': return wf.ticketStatus(String(args['ticket'] ?? ''))
+        case 'ticket_status': return wf.ticketStatus(String(args['ticket'] ?? ''), {
+          ...(args['detail'] === 'full' ? { detail: 'full' as const } : {}),
+          ...(typeof args['pr'] === 'number' ? { pr: args['pr'] } : {}),
+        })
         case 'ticket_action': return wf.ticketAction(args)
       }
     }
@@ -806,6 +827,13 @@ export class OrchestratorTools {
     ;(this.d.type ?? typePrompt)(s, text)
   }
 
+  /** Types and submits a prompt, and confirms the submit by the UserPromptSubmit hook that follows it. */
+  private async submitVerified(s: ToolSession, text: string): Promise<boolean> {
+    s.prompted()
+    const sent = s.promptedAt
+    return submitPrompt(s, text, () => s.promptedAt > sent, this.d.submitTiming ?? {})
+  }
+
   /** A warning for the agent when another agent is busy in the same worktree. */
   private async crowding(s: ToolSession): Promise<string> {
     const placed = await this.placeAll()
@@ -819,12 +847,22 @@ export class OrchestratorTools {
   private async sendPrompt(s: ToolSession, raw: string): Promise<string> {
     const text = cleanPrompt(raw)
     if (!text) throw new ToolError('text is empty')
+    // A tile parked to free memory: its Claude Code comes back first, in its own conversation.
+    if (s.parked && s.unpark?.()) {
+      for (let waited = 0; waited < 60_000 && !(s.agentUp?.() ?? true); waited += 500) await this.sleep(500)
+      if (!(s.agentUp?.() ?? true)) throw new ToolError(`${this.label(s)} was parked to free memory; its Claude Code is coming back but is not up yet. Send it again in a moment.`)
+      // Claude Code draws its UI a moment after it is up.
+      await this.sleep(1500)
+    }
     const why = this.refusal(s)
     if (why) throw new ToolError(why)
     const busy = s.tracker.status === 'busy'
     const warning = await this.crowding(s)
-    this.deliver(s, text)
-    return `Sent to ${this.label(s)}${busy ? ' (it was busy, so Claude Code queues it)' : ''}.${warning} ` +
+    // Confirmed: Enter again until Claude Code shows it took the prompt (a busy tile queues it, so not then).
+    const taken = this.d.type || busy ? true : await this.submitVerified(s, text)
+    if (this.d.type || busy) this.deliver(s, text)
+    const unsure = taken ? '' : ' Claude Code did not show it took the prompt after three Enters: it may still be in its input box; read_session to see, or send it again.'
+    return `Sent to ${this.label(s)}${busy ? ' (it was busy, so Claude Code queues it)' : ''}.${warning}${unsure} ` +
       `Use wait_for with "${s.id}" for the answer.`
   }
 

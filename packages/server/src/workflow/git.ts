@@ -1,7 +1,9 @@
 import { execFile, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { defaultWorktreePath, realGit, type GitOps } from '../git-worktrees.ts'
+import { branchSlug, defaultWorktreePath, realGit, samePath, type GitOps } from '../git-worktrees.ts'
+import { isMainLine } from './guard.ts'
 
 /**
  * What the stack engine needs to know from git, asked of the user's own local
@@ -16,9 +18,15 @@ const run = promisify(execFile)
 
 interface Ran { ok: boolean; out: string; err: string; code: number | null }
 
+/**
+ * core.longpaths on every call: Git for Windows otherwise stops at 260
+ * characters, and a worktree's node_modules goes past that (an npm install's
+ * nesting under a .worktrees folder), so removing one failed half-way with
+ * "Filename too long". Git ignores it elsewhere.
+ */
 async function git(cwd: string, args: string[], opts: { timeout?: number; plain?: boolean; env?: NodeJS.ProcessEnv } = {}): Promise<Ran> {
   try {
-    const { stdout, stderr } = await run('git', [...(opts.plain ? [] : ['-c', 'core.fsmonitor=false']), ...args], {
+    const { stdout, stderr } = await run('git', ['-c', 'core.longpaths=true', ...(opts.plain ? [] : ['-c', 'core.fsmonitor=false']), ...args], {
       cwd, encoding: 'utf8', timeout: opts.timeout ?? 10_000, maxBuffer: 16 * 2 ** 20,
       ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}),
     })
@@ -38,6 +46,8 @@ export interface WorktreeMade {
   path: string
   /** What `from` pointed at when the branch was made: what the PR sits on. */
   baseSha: string
+  /** The base it was made from: `from`, or the local base when origin's was not there. */
+  from?: string
 }
 
 export class StackGit {
@@ -58,42 +68,95 @@ export class StackGit {
     return current.ok && current.out.trim() ? current.out.trim() : 'main'
   }
 
-  /** The prefix most of the repo's branches have (`feat/`, `feature/`…); `feature/` when none do. */
-  async branchPrefix(repo: string): Promise<string> {
-    const r = await git(repo, ['for-each-ref', '--format=%(refname:short)', 'refs/heads'])
-    const counts = new Map<string, number>()
-    for (const b of r.out.split(/\r?\n/)) {
-      const at = b.indexOf('/')
-      if (at > 0) counts.set(b.slice(0, at), (counts.get(b.slice(0, at)) ?? 0) + 1)
-    }
-    const best = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]
-    return best ? `${best[0]}/` : 'feature/'
-  }
-
-  /** A new worktree with `branch` made from `from`, beside the repo's other worktrees. */
-  async createWorktree(repo: string, spec: { branch: string; from: string }): Promise<WorktreeMade> {
+  /**
+   * A worktree with `branch` made from `from`, beside the repo's other
+   * worktrees, in a folder called `name` (short: "CHV-3307-6", not the branch).
+   * One that is already on the branch is used as it is.
+   *
+   * Environment trouble is sorted out here rather than handed to the user:
+   * `origin/<base>` that does not exist (a repo with no remote, a base never
+   * pushed) falls back to the local `<base>`; Windows' 260-character limit is
+   * lifted (core.longpaths, in the repo's config too, so the agent's own git
+   * commands work); and a folder git cannot check out into is followed by a
+   * shorter one beside the repo. Only when every way fails does it throw, with
+   * what each said.
+   */
+  async createWorktree(repo: string, spec: { branch: string; from: string; name?: string }): Promise<WorktreeMade> {
     const bad = await this.ops.checkBranch(repo, spec.branch)
     if (bad) throw new Error(bad)
     if (spec.from.startsWith('-')) throw new Error(`"${spec.from}" is not a usable base`)
-    const base = await git(repo, ['rev-parse', '--verify', '--quiet', `${spec.from}^{commit}`])
-    if (!base.ok) throw new Error(`${spec.from} does not exist in ${repo}`)
+    const from = await this.usableBase(repo, spec.from)
+    if (!from) throw new Error(`${spec.from} does not exist in ${repo}${spec.from.startsWith('origin/') ? `, nor ${spec.from.slice('origin/'.length)} locally` : ''}`)
     const place = await this.ops.place(repo)
     if (!place) throw new Error(`${repo} is not a git repository`)
-    const trees = await this.ops.worktrees(repo)
+    if (process.platform === 'win32') {
+      const set = await git(repo, ['config', '--get', 'core.longpaths'])
+      if (set.out.trim() !== 'true') await git(repo, ['config', 'core.longpaths', 'true'])
+    }
+    await git(repo, ['worktree', 'prune'])
+    let trees = await this.ops.worktrees(repo)
     const there = trees.find((w) => w.branch === spec.branch && !w.prunable)
-    if (there) return { path: there.path, baseSha: base.out.trim() }
-    const exists = await this.ops.branchExists(repo, spec.branch)
-    const dir = defaultWorktreePath(place.commonDir, trees, spec.branch)
-    const err = await this.ops.addWorktree(repo, { path: dir, branch: spec.branch, create: !exists, ...(exists ? {} : { base: spec.from }) })
-    if (err) throw new Error(`git worktree add failed: ${err}`)
-    return { path: path.resolve(dir), baseSha: base.out.trim() }
+    if (there) return { path: there.path, baseSha: from.sha, from: from.ref }
+    const repoDir = path.basename(place.commonDir) === '.git' ? path.dirname(place.commonDir) : place.commonDir
+    const name = spec.name ?? spec.branch
+    const dirs = [...new Set([
+      path.resolve(defaultWorktreePath(place.commonDir, trees, name)),
+      // Beside the repo: the shortest place that is still its own.
+      path.resolve(path.dirname(repoDir), `${path.basename(repoDir)}-${branchSlug(name)}`),
+    ])]
+    const failed: string[] = []
+    for (const dir of dirs) {
+      if (existsSync(dir)) { failed.push(`${dir} is already there and is not a worktree of the branch`); continue }
+      // A failed attempt can leave the branch made (-b) and its worktree half-registered.
+      const exists = await this.ops.branchExists(repo, spec.branch)
+      const err = await this.ops.addWorktree(repo, { path: dir, branch: spec.branch, create: !exists, ...(exists ? {} : { base: from.ref }) })
+      if (!err) return { path: dir, baseSha: from.sha, from: from.ref }
+      failed.push(`${dir}: ${err}`)
+      await git(repo, ['worktree', 'prune'])
+      trees = await this.ops.worktrees(repo)
+      const half = trees.find((w) => w.branch === spec.branch && !w.prunable)
+      if (half && existsSync(half.path)) return { path: half.path, baseSha: from.sha, from: from.ref }
+    }
+    throw new Error(`git worktree add failed: ${failed.join('; ')}`)
   }
 
-  /** HEAD, and whether there is anything uncommitted (untracked files included). */
-  async check(worktree: string): Promise<{ head: string; clean: boolean }> {
+  /** `from` as a commit, or, for `origin/<base>` that is not there, the local `<base>`. Null when neither is. */
+  private async usableBase(repo: string, from: string): Promise<{ ref: string; sha: string } | null> {
+    for (const ref of from.startsWith('origin/') ? [from, from.slice('origin/'.length)] : [from]) {
+      const r = await git(repo, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])
+      if (r.ok && r.out.trim()) return { ref, sha: r.out.trim() }
+    }
+    return null
+  }
+
+  /**
+   * A worktree someone else made for `branch` (a coder that made its own, when
+   * tring could not), checked before tring takes it as the PR's: a worktree of
+   * this repository, there on disk, on that branch, and sharing history with
+   * `from` (or the local base). Where it sits, its head and the base it grew
+   * from; or why not.
+   */
+  async adoptable(repo: string, branch: string, from: string, at?: string): Promise<{ path: string; head: string; baseSha: string } | { error: string }> {
+    const trees = await this.ops.worktrees(repo)
+    const want = at ? path.resolve(at) : null
+    const tree = trees.find((w) => !w.prunable && !w.bare && (want ? samePath(w.path, want) : w.branch === branch))
+    if (!tree) return { error: want ? `${want} is not a worktree of ${repo} (git worktree list)` : `no worktree of ${repo} is on ${branch}` }
+    if (!existsSync(tree.path)) return { error: `${tree.path} is not there any more` }
+    if (tree.branch !== branch) return { error: `${tree.path} is on ${tree.branch ?? 'a detached HEAD'}, not ${branch}` }
+    const head = await this.resolve(tree.path, 'HEAD')
+    const base = await this.usableBase(repo, from)
+    if (!head || !base) return { error: `${branch} or its base ${from} is not there` }
+    const meet = await this.mergeBase(tree.path, head, base.sha)
+    if (!meet) return { error: `${branch} shares no history with ${base.ref}` }
+    return { path: path.resolve(tree.path), head, baseSha: meet }
+  }
+
+  /** HEAD, the branch checked out ('' when detached), and whether there is anything uncommitted (untracked files included). */
+  async check(worktree: string): Promise<{ head: string; branch: string; clean: boolean }> {
     const head = await git(worktree, ['rev-parse', 'HEAD'])
+    const branch = await git(worktree, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
     const status = await git(worktree, ['status', '--porcelain', '--untracked-files=normal'])
-    return { head: head.out.trim(), clean: status.ok && status.out.trim() === '' }
+    return { head: head.out.trim(), branch: branch.ok ? branch.out.trim() : '', clean: status.ok && status.out.trim() === '' }
   }
 
   /** Each branch's head, in one call; null for a branch that does not exist. */
@@ -138,16 +201,77 @@ export class StackGit {
    * not. Never prompts: a fetch that would need a password fails, with git's
    * words, for the feature card.
    */
-  async fetchBase(repo: string, base: string, since: string): Promise<{ commits: number; error: string | null }> {
+  async fetchBase(repo: string, base: string, since: string): Promise<{ commits: number; error: string | null; head?: string }> {
     const f = await git(repo, ['fetch', '--quiet', '--no-tags', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], {
       plain: true, timeout: 60_000, env: { GIT_TERMINAL_PROMPT: '0' },
     })
     if (!f.ok) return { commits: 0, error: lastLines(f.err) || 'git fetch failed' }
     const n = await git(repo, ['rev-list', '--count', `${since}..origin/${base}`])
-    return { commits: n.ok ? Number(n.out.trim()) || 0 : 0, error: n.ok ? null : lastLines(n.err) }
+    const head = await this.resolve(repo, `origin/${base}`)
+    return { commits: n.ok ? Number(n.out.trim()) || 0 : 0, error: n.ok ? null : lastLines(n.err), ...(head ? { head } : {}) }
+  }
+
+  /**
+   * How many commits `origin/<base>` has that `branch` does not: how far the
+   * lane really is behind its base, whatever tring recorded it was built on.
+   * Null when either is missing. Run after fetchBase.
+   */
+  async behind(repo: string, branch: string, base: string): Promise<number | null> {
+    if (branch.startsWith('-') || base.startsWith('-')) return null
+    const r = await git(repo, ['rev-list', '--count', `refs/heads/${branch}..refs/remotes/origin/${base}`])
+    return r.ok ? Number(r.out.trim()) || 0 : null
+  }
+
+  /** Whether `ancestor` is in `ref`'s history: a lane already on top of what it would be rebased onto. */
+  async contains(repo: string, ref: string, ancestor: string): Promise<boolean> {
+    if (ref.startsWith('-') || ancestor.startsWith('-')) return false
+    return (await git(repo, ['merge-base', '--is-ancestor', ancestor, ref])).ok
+  }
+
+  /** Brings a worktree's branch up to `sha` when that only moves it forward (git merge --ff-only). Git's words, or null. */
+  async fastForward(worktree: string, sha: string): Promise<string | null> {
+    if (sha.startsWith('-')) return 'not a commit'
+    const r = await git(worktree, ['merge', '--ff-only', '--quiet', sha], { plain: true, timeout: 60_000 })
+    return r.ok ? null : lastLines(r.err) || 'git merge --ff-only failed'
+  }
+
+  /** Where two histories meet (git merge-base), or null. */
+  async mergeBase(dir: string, a: string, b: string): Promise<string | null> {
+    if (a.startsWith('-') || b.startsWith('-')) return null
+    const r = await git(dir, ['merge-base', a, b])
+    return r.ok && r.out.trim() ? r.out.trim() : null
+  }
+
+  /** The commit `ref` names now, or null. */
+  async resolve(dir: string, ref: string): Promise<string | null> {
+    if (ref.startsWith('-')) return null
+    const r = await git(dir, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])
+    return r.ok && r.out.trim() ? r.out.trim() : null
+  }
+
+  /** A commit's tree: two merges of the same code have the same one, whatever the commits are called. */
+  async treeOf(dir: string, sha: string): Promise<string | null> {
+    if (sha.startsWith('-')) return null
+    const r = await git(dir, ['rev-parse', '--verify', '--quiet', `${sha}^{tree}`])
+    return r.ok && r.out.trim() ? r.out.trim() : null
   }
 
   /** Whether `branch` is in `base` on origin (or locally): merged by a merge or a fast-forward. A squash merge is not. */
+  /**
+   * The branch's work is in `base` on origin: merged, or squashed or rebased
+   * in (Bitbucket's default), which leaves no ancestry, so merging it again
+   * would change nothing. For following a pushed PR; not for deleting a branch,
+   * which git refuses after a squash (isMerged).
+   */
+  async landed(repo: string, branch: string, base: string): Promise<boolean> {
+    if (await this.isMerged(repo, branch, base)) return true
+    const into = `refs/remotes/origin/${base}`
+    if (!(await git(repo, ['show-ref', '--verify', '--quiet', into])).ok) return false
+    const merged = await git(repo, ['merge-tree', '--write-tree', into, `refs/heads/${branch}`])
+    const tree = await git(repo, ['rev-parse', `${into}^{tree}`])
+    return merged.ok && tree.ok && merged.out.split('\n')[0]!.trim() === tree.out.trim()
+  }
+
   async isMerged(repo: string, branch: string, base: string): Promise<boolean> {
     for (const into of [`refs/remotes/origin/${base}`, `refs/heads/${base}`]) {
       if (!(await git(repo, ['show-ref', '--verify', '--quiet', into])).ok) continue
@@ -164,6 +288,7 @@ export class StackGit {
   async pushBranch(repo: string, from: string, branch: string, expect?: string | null): Promise<string | null> {
     const ok = await git(repo, ['check-ref-format', '--branch', branch])
     if (!ok.ok || branch.startsWith('-')) return `${branch} is not a valid branch name`
+    if (isMainLine(branch, [await this.defaultBranch(repo)])) return `${branch} is a main line: tring never pushes to it`
     const sha = await git(repo, ['rev-parse', '--verify', '--quiet', `${from}^{commit}`])
     if (!sha.ok || from.startsWith('-')) return `${from} does not exist in ${repo}`
     // Replacing what tring pushed before (a single PR, assembled again): only if it is still that.
@@ -174,6 +299,21 @@ export class StackGit {
     return r.ok ? null : lastLines(r.err) || 'git push failed'
   }
 
+  /** What origin's `branch` points at now (git ls-remote), null when it has none; undefined when origin cannot be asked. */
+  async remoteHead(repo: string, branch: string): Promise<string | null | undefined> {
+    if (branch.startsWith('-')) return undefined
+    const r = await git(repo, ['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], { plain: true, timeout: 60_000, env: { GIT_TERMINAL_PROMPT: '0' } })
+    if (!r.ok) return undefined
+    const line = r.out.split(/\r?\n/).find((l) => l.endsWith(`refs/heads/${branch}`))
+    return line ? line.split(/\s+/)[0]! : null
+  }
+
+  /** origin's default branch (origin/HEAD), when git knows it. */
+  async defaultBranch(repo: string): Promise<string | null> {
+    const head = await git(repo, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'])
+    return head.ok && head.out.trim() ? head.out.trim().replace(/^origin\//, '') : null
+  }
+
   /** origin's URL, as git has it; null when there is no origin. */
   async originUrl(repo: string): Promise<string | null> {
     const r = await git(repo, ['remote', 'get-url', 'origin'])
@@ -182,7 +322,8 @@ export class StackGit {
 
   /** `git worktree remove`, never forced: one with changes in it stays. Git's words, or null. */
   async removeWorktree(repo: string, worktree: string): Promise<string | null> {
-    const r = await git(repo, ['worktree', 'remove', worktree], { plain: true })
+    // Tens of thousands of files in its node_modules take longer than a git call's usual 10s.
+    const r = await git(repo, ['worktree', 'remove', worktree], { plain: true, timeout: 300_000 })
     return r.ok ? null : lastLines(r.err) || 'git worktree remove failed'
   }
 

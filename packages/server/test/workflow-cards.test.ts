@@ -82,7 +82,7 @@ describe('phone notifications for workflow cards', () => {
     const { n, sent } = notifier([phone])
     await n.fire(wf('t1:ask:1', { title: 'CHV-9 planning, question 1: secret scope?', message: 'secret' }))
     await n.fire(wf('t1:built:1.a1-2.b1', { title: 'CHV-9 is built: look it over', message: 'secret' }))
-    expect(sent.map((s) => (s as { body: string }).body)).toEqual(['The planner has a question for you', 'A ticket is built: look it over'])
+    expect(sent.map((s) => (s as { body: string }).body)).toEqual(['The planner has a question for you', 'A ticket is ready to push: look it over'])
     expect(JSON.stringify(sent)).not.toContain('secret')
   })
 
@@ -170,7 +170,11 @@ describe('a workflow card\'s button over the socket', () => {
     })
     inbox.syncWorkflow([plan])
     const acts: unknown[] = []
-    const hub = new Hub({ pm, inbox, token: null, workflow: { act: async (...a) => { acts.push(a); return null }, ticketViews: () => [] } })
+    const dismissed: unknown[] = []
+    const hub = new Hub({ pm, inbox, token: null, workflow: {
+      act: async (...a) => { acts.push(a); return null }, ticketViews: () => [],
+      dismiss: async (...a) => { dismissed.push(a); return null },
+    } })
     const server = createServer()
     hub.attach(new WebSocketServer({ server, verifyClient: upgradeGuard(createOriginCheck()) }))
     await new Promise<void>((res) => server.listen(0, '127.0.0.1', res))
@@ -187,13 +191,15 @@ describe('a workflow card\'s button over the socket', () => {
     for (const projectId of [other, home, other]) ws.send(JSON.stringify({ type: 'activateProject', projectId }))
     ws.send(JSON.stringify({ type: 'focus', id: null }))
     ws.send(JSON.stringify({ type: 'presence', active: false }))
-    // A dismissal or a deny from a card view that went away is not how a ticket's card is answered either.
+    // A deny from a card view that went away is not how a ticket's card is answered either; a
+    // dismissal (its ×, after "are you sure?") only takes it off the inbox: never an answer.
     for (const decision of ['terminal', 'deny']) ws.send(JSON.stringify({ type: 'answer', itemId: 't1:plan:v1', decision }))
     ws.close()
     ws = await connect()
     ws.send(JSON.stringify({ type: 'activateProject', projectId: home }))
     await new Promise((r) => setTimeout(r, 200))
     expect(acts).toEqual([])
+    expect(dismissed).toEqual([['t1', 't1:plan:v1']])
     expect(inbox.get('t1:plan:v1')).toMatchObject({ kind: 'workflow', actions: plan.actions })
     ws.close()
   })

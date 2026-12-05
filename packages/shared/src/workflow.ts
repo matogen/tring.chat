@@ -52,7 +52,35 @@ export interface WorkflowSettings {
   combinedPr: boolean
   /** Each agent role's model and effort. */
   models: Record<AgentRole, RoleModel>
+  /**
+   * tring merges a stacked PR into the lane below it (and an independent PR into
+   * the ticket's feature branch) once it is pushed, reviewed and tested together:
+   * only ever into the ticket's own branches, never develop, main or release.
+   */
+  autoMerge: boolean
+  /** Agents at work at once across every ticket (coders, reviewers, integrators); the rest wait, "queued". */
+  maxActiveAgents: number
+  /** Integration checks (full test runs) at once across every ticket; one while memory is low. */
+  maxChecks: number
+  /** A PR's agent that has been idle a while once its PR is reviewed is closed, and resumed (--resume) when it has work. */
+  closeIdleAgents: boolean
+  /** Child processes left behind by a ticket tile whose shell or agent has exited are killed (the process tree). */
+  reapOrphans: boolean
+  /** Minutes an idle Claude Code tile (not a ticket's) waits before it is parked to free memory; 0 never. */
+  parkIdleMinutes: number
+  /** Minutes an idle Claude Code tile on a tab nobody has open waits before it is parked; 0 never. */
+  parkAwayMinutes: number
+  /** Tiles whose Claude Code is brought back at once (on opening a tab, after a restart); the rest wait their turn. */
+  wakeAtOnce: number
 }
+
+export const MIN_ACTIVE = 1
+export const MAX_ACTIVE = 32
+export const MIN_CHECKS = 1
+export const MAX_CHECKS = 8
+export const MAX_PARK_MINUTES = 240
+export const MIN_WAKE = 1
+export const MAX_WAKE = 8
 
 export const MIN_AGENTS = 4
 export const MAX_AGENTS = 16
@@ -63,7 +91,7 @@ const DEFAULT_MODELS = (): Record<AgentRole, RoleModel> =>
 export const DEFAULT_WORKFLOW: Readonly<WorkflowSettings> = Object.freeze({
   multiPr: false,
   requireFreshReview: true,
-  autoRestack: 'offer',
+  autoRestack: 'auto',
   maxAgents: MIN_AGENTS,
   maxPrLines: null,
   testFirst: false,
@@ -71,6 +99,14 @@ export const DEFAULT_WORKFLOW: Readonly<WorkflowSettings> = Object.freeze({
   defaultStrategy: 'auto',
   combinedPr: false,
   models: DEFAULT_MODELS(),
+  autoMerge: true,
+  maxActiveAgents: 8,
+  maxChecks: 2,
+  closeIdleAgents: true,
+  reapOrphans: true,
+  parkIdleMinutes: 30,
+  parkAwayMinutes: 10,
+  wakeAtOnce: 2,
 })
 
 /** Whole agents, within the slider's range. */
@@ -85,7 +121,7 @@ export function clampAgents(n: number): number {
  */
 export function mergeWorkflow(base: WorkflowSettings, patch: unknown): WorkflowSettings {
   const p = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch as Record<string, unknown> : {}
-  const bool = (k: 'multiPr' | 'requireFreshReview' | 'testFirst' | 'integrationCheck' | 'combinedPr'): boolean =>
+  const bool = (k: 'multiPr' | 'requireFreshReview' | 'testFirst' | 'integrationCheck' | 'combinedPr' | 'autoMerge' | 'closeIdleAgents' | 'reapOrphans'): boolean =>
     typeof p[k] === 'boolean' ? p[k] as boolean : base[k]
   const lines = p['maxPrLines']
   return {
@@ -105,7 +141,20 @@ export function mergeWorkflow(base: WorkflowSettings, patch: unknown): WorkflowS
       : base.defaultStrategy,
     combinedPr: bool('combinedPr'),
     models: mergeModels(base.models ?? DEFAULT_MODELS(), p['models']),
+    autoMerge: typeof p['autoMerge'] === 'boolean' ? p['autoMerge'] : base.autoMerge ?? true,
+    maxActiveAgents: whole(p['maxActiveAgents'], MIN_ACTIVE, MAX_ACTIVE, base.maxActiveAgents ?? DEFAULT_WORKFLOW.maxActiveAgents),
+    maxChecks: whole(p['maxChecks'], MIN_CHECKS, MAX_CHECKS, base.maxChecks ?? DEFAULT_WORKFLOW.maxChecks),
+    closeIdleAgents: typeof p['closeIdleAgents'] === 'boolean' ? p['closeIdleAgents'] : base.closeIdleAgents ?? true,
+    reapOrphans: typeof p['reapOrphans'] === 'boolean' ? p['reapOrphans'] : base.reapOrphans ?? true,
+    parkIdleMinutes: whole(p['parkIdleMinutes'], 0, MAX_PARK_MINUTES, base.parkIdleMinutes ?? DEFAULT_WORKFLOW.parkIdleMinutes),
+    parkAwayMinutes: whole(p['parkAwayMinutes'], 0, MAX_PARK_MINUTES, base.parkAwayMinutes ?? DEFAULT_WORKFLOW.parkAwayMinutes),
+    wakeAtOnce: whole(p['wakeAtOnce'], MIN_WAKE, MAX_WAKE, base.wakeAtOnce ?? DEFAULT_WORKFLOW.wakeAtOnce),
   }
+}
+
+/** A whole number in [min, max], or `was` when it is not a number. */
+function whole(v: unknown, min: number, max: number, was: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, Math.round(v))) : was
 }
 
 /** Role by role, field by field: a model that is not a model name, or an unknown effort, counts as unset. */
@@ -210,12 +259,14 @@ export interface TicketView {
   total: number
   /** How its units land; null until the plan is approved (or picked on the plan card). */
   strategy: Strategy | null
+  /** Ready to push: every lane reviewed and tested together, waiting only to go up. */
+  ready?: boolean
   /** One row per repo, its PRs bottom up. */
   repos: Array<{
     id: string
     baseBranch: string
-    /** Its integration check, once one has run. */
-    integration: { status: Integration['status']; sha: string | null } | null
+    /** Its integration check, once one has run; `slot`: its integration check's tile, while it is open. */
+    integration: { status: Integration['status']; sha: string | null; slot?: number | null; queued?: boolean } | null
     /** Its single PR, or independent PRs' final PR. */
     combined: { branch: string; status: CombinedPr['status']; prUrl: string | null; commits: Array<{ unit: number; verified: boolean }> } | null
     prs: Array<{
@@ -235,6 +286,16 @@ export interface TicketView {
       paused: boolean
       /** The coder's tile, when it is open. */
       slot: number | null
+      /** Its reviewer's tile, while it is being reviewed. */
+      reviewSlot?: number | null
+      /** The PR it asked for a change and waits on (request_change), e.g. "CHV-1-3"; not the user. */
+      waitingOn?: string | null
+      /** A follow-up PR, made after the ticket (or its lane) was done. */
+      followUp?: boolean
+      /** Kept on its branch: its repo has no remote (StackPr.localOnly). */
+      localOnly?: boolean
+      /** Its PR's review comments, e.g. "2 review comments: 1 fixed, 1 replied". */
+      comments?: string | null
     }>
   }>
 }
@@ -285,7 +346,7 @@ export interface Review {
 }
 
 /** What a PR's coder is doing for the engine right now; anything but idle and queued is an agent at work. */
-export type PrWork = 'idle' | 'coding' | 'fixing' | 'restacking' | 'pushing'
+export type PrWork = 'idle' | 'coding' | 'fixing' | 'restacking' | 'pushing' | 'merging'
 
 export interface StackPr {
   index: number
@@ -298,7 +359,9 @@ export interface StackPr {
   /** Held by the user: nothing new is started for it. */
   paused: boolean
   /** The PR below moved: rebase onto its new head from `from` (its old head) once approved. */
-  restack: { from: string; approved: boolean; deferred: boolean } | null
+  /** `at`: when it was put off (Later); tring does it itself STALL_MS after. */
+  /** `head`: its head when the rebase was sent, to tell whether its own change came out the same. */
+  restack: { from: string; approved: boolean; deferred: boolean; at?: number; head?: string } | null
   /** The user clicked Push: its push hook lets one push through. */
   pushAllowed: boolean
   /** The last hook or report from its agents, for spotting a stuck one. */
@@ -327,6 +390,98 @@ export interface StackPr {
   changes?: string[]
   /** Making such a change: a head it moves restacks what sits on it without asking, until it is review-clean again. */
   changing?: boolean
+  /** What tring did by itself about its quiet agent, for one piece of work (`for`): nudges, then a fresh agent (engine tick). */
+  selfHelp?: { for: string; n: number }
+  /** Files another PR owns that its edits were refused, latest first: its card offers to let it edit them. */
+  denied?: Array<{ path: string; owner: number }>
+  /**
+   * Rebased after a clean review, and its own change differs (patch-id): the
+   * next review looks only at what the rebase changed (git range-diff), not the
+   * whole PR again. `before` is what was reviewed, `after` what it is now.
+   */
+  restackReview?: { before: { base: string; head: string }; after: { base: string; head: string } } | null
+  /** What tring last pushed of its branch: a head that differs is pushed again once it is reviewed. */
+  pushedSha?: string | null
+  /** Merged into the branch of the PR below it (a stacked PR), not into the base: the PRs on it sit on that one now. */
+  mergedInto?: number | null
+  /** tring could not merge its PR, why: not tried again until it is pushed again. */
+  mergeFailed?: string | null
+  /**
+   * A follow-up PR: a change asked for after the lane it is about (`of`) merged,
+   * on its own branch off the base (bugfix/<KEY>-<short>), into the base. Not
+   * Ticket.followUps, which lists problems found already on the base.
+   */
+  followUp?: { of: number | null; text: string; at: number } | null
+  /** When it was last pushed (or its PR opened): its PR's comments are read for a while after (runner readComments). */
+  commentsSince?: number | null
+  /**
+   * Its repo has no remote: the lane is committed on its branch and kept
+   * there, never pushed and with no PR, until the repo has an origin.
+   */
+  localOnly?: boolean
+}
+
+/**
+ * A comment a reviewer (often an AI reviewer) left on one of the ticket's PRs,
+ * and what became of it. Kept for the ticket's life: a comment id here is never
+ * triaged again, across restarts too.
+ */
+export interface ReviewComment {
+  /** The forge's id for it. */
+  id: number
+  /** The PR (lane) it was left on, and that PR's URL, where the reply goes. */
+  pr: number
+  url: string
+  author: string
+  text: string
+  file: string | null
+  line: number | null
+  /** When tring first saw it. */
+  at: number
+  /**
+   * open: an agent is triaging it; fixed / replied: answered on the PR; asked:
+   * the agent could not call it, so it waits for the user (a card); left: the user said leave it.
+   */
+  status: 'open' | 'fixed' | 'replied' | 'asked' | 'left'
+  /** The PR whose agent triages it: its own, or a follow-up once it merged. */
+  by: number
+  /** The agent's question for the user, while asked. */
+  question?: string
+  /** The commit that fixed it. */
+  commit?: string
+}
+
+/**
+ * Leave for a PR to edit a file another PR owns, the owner keeping it too: the
+ * owner granted it (answer_request), tring did while the owner was not at work,
+ * or the user did. Whole files: an edit's lines are not tracked.
+ */
+export interface FileLease {
+  repo: string
+  /** Repo-relative, forward slashes. */
+  path: string
+  /** The PR that may edit it now. */
+  to: number
+  /** The PR that owns it in the plan. */
+  owner: number
+  by: 'owner' | 'tring' | 'user'
+  why: string
+  at: number
+}
+
+/** A PR's ask of the PR that owns files it needs (request_change), answered by that PR's agent. */
+export interface PeerRequest {
+  /** r1, r2, … */
+  id: string
+  from: number
+  to: number
+  what: string
+  /** The files it is about, repo-relative: what a lease would cover. */
+  files: string[]
+  at: number
+  /** open until the owner answers: it made the change (done), let the asker edit the files (leased), or declined. */
+  status: 'open' | 'done' | 'leased' | 'declined'
+  answer?: string
 }
 
 /**
@@ -387,10 +542,21 @@ export interface Ticket {
   maxAgents: number
   log: WorkLogEntry[]
   createdAt: number
+  /**
+   * Cards the user dismissed from the orchestrator, by card id, with what
+   * each said then (cardFingerprint). Only the inbox leaves them out: the
+   * ticket, its tab and ticket_status are as they were. A card that says
+   * something new (a new event) shows again.
+   */
+  dismissed?: Record<string, string>
   /** Interface changes a lower PR asked for, waiting for the user. */
   amendments: Array<{ id: string; pr: number; name: string; contract: string; why: string }>
   /** How far each repo's base branch moved on its remote since the lanes were based on it. */
-  baseMoved: Record<string, { commits: number; conflict: boolean; units?: number[] }>
+  /**
+   * `units`: the lanes (by root) still to be rebased onto it, each dropped once it is
+   * handed its restack; `head`: the base commit it moved to.
+   */
+  baseMoved: Record<string, { commits: number; conflict: boolean; units?: number[]; head?: string }>
   /** The planner's last errors, while it is revising. */
   planErrors: string[]
   /** Cleaned up: kept for the record (Recent tickets), no longer on any card. */
@@ -415,7 +581,35 @@ export interface Ticket {
   interviewClosed?: boolean
   /** The coders' own calls during the build, shown on the built card for the user to check. */
   decisions: BuildDecision[]
+  /** What its branches are named under: feature/, bugfix/ or hotfix/. Never the base branch. Absent: feature. */
+  branchKind?: BranchKind
+  /** Files a PR may edit beyond the ones it owns. */
+  leases?: FileLease[]
+  /** The PRs' asks of each other (request_change), in order. */
+  requests?: PeerRequest[]
+  /**
+   * Per repo: the tips its integration check would test, and since when they
+   * have held still with nothing in flight. The check starts once they have
+   * for a while (EngineEnv.integrationSettleMs), so a burst of restacks is
+   * tested once, at the end.
+   */
+  settling?: Record<string, { tips: Record<number, string>; since: number }>
+  /**
+   * The watchdog (engine watch): since when nothing has been at work, queued or
+   * waiting on the user; once it found no next step it can take, why, for the
+   * one card that says so.
+   */
+  stall?: { since: number; reasons?: string[] } | null
+  /** What agents (or tring) found out about a repo's environment, for every agent after them (each PR's handoff). */
+  quirks?: Array<{ repo: string; text: string; by: string; at: number }>
+  /** What would start now but waits for room (the ticket's agents, or tring's limits across tickets): shown "queued". */
+  queued?: { prs: number[]; repos: string[] } | null
+  /** Reviewers' comments on its PRs, each triaged once. */
+  comments?: ReviewComment[]
 }
+
+export const BRANCH_KINDS = ['feature', 'bugfix', 'hotfix'] as const
+export type BranchKind = typeof BRANCH_KINDS[number]
 
 /** A repo's units merged onto its base and tested together. */
 export interface Integration {
@@ -426,6 +620,10 @@ export interface Integration {
   tips: Record<number, string>
   /** The merge (or assembled head) that was tested. */
   sha: string | null
+  /** Its tree (`git rev-parse <sha>^{tree}`): what a result is really about, whatever the merge commits are called. */
+  tree?: string | null
+  /** Trees that passed before, latest last: the same tree again passes without a run. */
+  passed?: string[]
   /** tring's own checkout of it, detached: offered by Clean up. */
   worktree?: string | null
   conflict: { units: number[]; files: string[] } | null
@@ -444,5 +642,7 @@ export interface CombinedPr {
   onOrigin: boolean | 'pushing'
   /** A single PR: the assembled head last pushed, which the next push replaces only if it is still there. */
   pushedSha?: string | null
+  /** tring's last push of it failed, why: it is not tried again by itself until the user says push. */
+  failed?: string | null
   prUrl: string | null
 }

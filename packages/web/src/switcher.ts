@@ -162,6 +162,21 @@ export function renderSwitcher(container: HTMLElement, state: SwitcherState, cb:
   container.replaceChildren(nav, tools)
 }
 
+/**
+ * The session's name and status, rewritten on the bar renderSwitcher drew,
+ * without replacing its button: a finger may be on it (see repaint.ts).
+ */
+export function paintSwitcherLabel(container: HTMLElement, state: SwitcherState): void {
+  const label = state.override ?? describeSession(state.focused)
+  const current = container.querySelector<HTMLElement>('.current')
+  if (!current) return
+  current.className = `current st-${label.status}`
+  const nm = current.querySelector('.nm')
+  if (nm) nm.textContent = label.name
+  const tag = current.querySelector('.tag')
+  if (tag) tag.textContent = state.focused !== null || state.override ? label.status : ''
+}
+
 function row(cls: string): HTMLElement {
   const el = document.createElement('div')
   el.className = `row ${cls}`

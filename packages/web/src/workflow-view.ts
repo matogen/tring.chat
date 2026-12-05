@@ -1,6 +1,6 @@
 import type { InboxItem, ProjectInfo } from '@tring/shared/protocol'
 import {
-  AGENT_ROLES, EFFORTS, MAX_AGENTS, MIN_AGENTS, STRATEGY_NAMES, type AgentRole, type PrStatus, type RoleModel, type TicketView, type WorkflowSettings,
+  AGENT_ROLES, EFFORTS, MAX_AGENTS, MIN_AGENTS, MAX_ACTIVE, MIN_ACTIVE, MAX_CHECKS, MIN_CHECKS, MAX_PARK_MINUTES, MAX_WAKE, MIN_WAKE, STRATEGY_NAMES, type AgentRole, type PrStatus, type RoleModel, type TicketView, type WorkflowSettings,
 } from '@tring/shared/workflow'
 
 /** What Settings → Workflow shows: pure, so it is tested without a page (workflow-settings.ts draws it). */
@@ -33,6 +33,22 @@ export function workflowControls(s: WorkflowSettings): WorkflowControl[] {
     hint: '"Work on ticket X" opens a tab of agents that plan the ticket as small stacked PRs, ' +
       'build and test each in its own worktree, and have a fresh agent review each before it may push.',
   })]
+  // Any tile, workflow or not.
+  out.push(now({
+    key: 'parkIdleMinutes', kind: 'slider', value: s.parkIdleMinutes, min: 0, max: MAX_PARK_MINUTES, label: 'Park idle Claude tiles after (minutes)',
+    hint: 'An idle Claude Code tile nobody is looking at is ended after this long to free memory (about half a gigabyte each). ' +
+      'Looking at it, typing into it, or the orchestrator sending it a prompt brings it back in the same conversation. 0 never parks.',
+  }))
+  out.push(now({
+    key: 'parkAwayMinutes', kind: 'slider', value: s.parkAwayMinutes, min: 0, max: MAX_PARK_MINUTES, label: 'Park idle Claude tiles on other tabs after (minutes)',
+    hint: 'Only the tab you have open keeps its Claude Code running. An idle one on another tab is ended after this long, ' +
+      'and comes back when you open its tab again. 0 never parks them.',
+  }))
+  out.push(now({
+    key: 'wakeAtOnce', kind: 'slider', value: s.wakeAtOnce, min: MIN_WAKE, max: MAX_WAKE, label: 'Claude tiles started at once',
+    hint: 'After a restart, or on opening a tab, its tiles\' Claude Code comes back this many at a time, the next once one is up, ' +
+      'and none while the machine has under 4 GB free.',
+  }))
   if (!s.multiPr) return out
   out.push(
     now({
@@ -64,6 +80,27 @@ export function workflowControls(s: WorkflowSettings): WorkflowControl[] {
     now({
       key: 'integrationCheck', kind: 'toggle', value: s.integrationCheck, label: 'Integration check',
       hint: 'Each repo\'s units merged onto its base and tested together before anything is pushed.',
+    }),
+    now({
+      key: 'maxActiveAgents', kind: 'slider', value: s.maxActiveAgents, min: MIN_ACTIVE, max: MAX_ACTIVE, label: 'Agents at once, all tickets',
+      hint: 'Coders, reviewers and integration checks at work at the same time across every ticket. The rest wait, shown as queued.',
+    }),
+    now({
+      key: 'maxChecks', kind: 'slider', value: s.maxChecks, min: MIN_CHECKS, max: MAX_CHECKS, label: 'Integration checks at once',
+      hint: 'Full test runs at the same time across every ticket. One at a time while memory is low.',
+    }),
+    now({
+      key: 'closeIdleAgents', kind: 'toggle', value: s.closeIdleAgents, label: 'Close idle agents',
+      hint: 'A PR\'s agent idle for 5 minutes once its PR is reviewed is closed to free memory, and resumed in its own conversation when it has work.',
+    }),
+    now({
+      key: 'reapOrphans', kind: 'toggle', value: s.reapOrphans, label: 'End leftover processes',
+      hint: 'Test runners and workers a ticket\'s tile left running after its agent or shell exited are ended. Only processes tring saw start under its own tiles.',
+    }),
+    now({
+      key: 'autoMerge', kind: 'toggle', value: s.autoMerge, label: 'Merge stacked PRs into their lane',
+      hint: 'Once a repo is pushed and tested together, tring merges each stacked PR into the one below it (or a lane into the ticket\'s feature branch). ' +
+        'Never into develop, main or release: those PRs stay yours.',
     }),
     ...AGENT_ROLES.map((role) => now({
       key: 'models', kind: 'model', role, value: s.models[role], label: ROLE_LABEL[role],
@@ -98,8 +135,10 @@ export interface WorkflowButton {
   id: string
   label: string
   primary: boolean
-  /** What it asks for before it is sent: nothing, words, or a number. */
-  input: 'none' | 'text' | 'value'
+  /** What it asks for before it is sent: nothing, words, a number, or the confirming word typed under a warning. */
+  input: 'none' | 'text' | 'value' | 'confirm'
+  /** For input 'confirm': what happens, and the word that confirms it. */
+  confirm?: { word: string; warning: string }
   /**
    * Whether a digit key presses it (1-9, in order, on a focused card). Not for
    * what starts, ends or publishes something (UNKEYED): approving the plan,
@@ -108,6 +147,8 @@ export interface WorkflowButton {
    * away), and a digit meant for somewhere else must not answer for you.
    */
   keyed: boolean
+  /** An override of what tring does by itself: in the card's Manual menu, never on a digit key. */
+  manual: boolean
   min?: number
   max?: number
   value?: number
@@ -146,7 +187,7 @@ export function pickerValue(p: PickerView, selected: string, optionChecked: bool
 const phrase = (label: string): string => label === 'Single PR' ? 'a single PR' : label.replace(/^\w/, (c) => c.toLowerCase())
 
 /** The actions that take a click or a tap, never a digit key (WorkflowButton.keyed). */
-const UNKEYED = new Set(['approve', 'cancel', 'push', 'push-single', 'open-final', 'cleanup', 'enough'])
+const UNKEYED = new Set(['approve', 'cancel', 'push', 'push-all', 'push-stack', 'push-single', 'open-final', 'cleanup', 'enough'])
 
 export function workflowCard(item: InboxItem): WorkflowCardView {
   const pick = (item.actions ?? []).find((a) => a.choices?.length)
@@ -164,10 +205,13 @@ export function workflowCard(item: InboxItem): WorkflowCardView {
       option: pick.option ?? null,
     } : null,
     buttons: (item.actions ?? []).map((a): WorkflowButton => a.needsValue
-      ? { id: a.id, label: a.label, primary: !!a.primary, input: 'value', keyed: false, min: a.needsValue.min, max: a.needsValue.max, value: a.needsValue.value }
+      ? { id: a.id, label: a.label, primary: !!a.primary, input: 'value', keyed: false, manual: !!a.manual, min: a.needsValue.min, max: a.needsValue.max, value: a.needsValue.value }
       : {
-          id: a.id, label: a.label, primary: !!a.primary, input: a.needsText ? 'text' : 'none',
-          keyed: !a.needsText && a !== pick && !UNKEYED.has(a.id),
+          id: a.id, label: a.label, primary: !!a.primary, input: a.confirm ? 'confirm' : a.needsText ? 'text' : 'none',
+          ...(a.confirm ? { confirm: a.confirm } : {}),
+          // By its verb: push-stack:3 and push-single:api are pushes too.
+          keyed: !a.needsText && !a.confirm && !a.manual && a !== pick && !UNKEYED.has(a.id.split(':')[0]!),
+          manual: !!a.manual,
         }),
   }
 }
@@ -201,7 +245,7 @@ export interface RailChip {
   marks: string[]
   /** What it sits on. */
   on: string
-  /** The coder's tile, to focus on a click. */
+  /** The tile a tap opens: its reviewer's while it is being reviewed, else its coder's; null when neither is open. */
   slot: number | null
   prUrl: string | null
   /** It sits on the chip before it (a stack): drawn joined to it. */
@@ -220,7 +264,8 @@ export interface WorkRow {
   base: string
   shape: 'stack' | 'side' | 'single'
   chips: RailChip[]
-  integration: { state: 'waiting' | 'running' | 'passing' | 'failing' | 'conflict'; label: string } | null
+  /** `slot`: its integration check's tile, while it runs. */
+  integration: { state: 'waiting' | 'running' | 'passing' | 'failing' | 'conflict'; label: string; slot: number | null } | null
   combined: { branch: string; label: string; prUrl: string | null } | null
 }
 
@@ -233,7 +278,7 @@ const COMBINED_LABEL = { local: 'not pushed yet', pushed: 'open', merged: 'merge
 /** The work view's heading: the ticket, how it lands, and where it is. */
 export function workTitle(t: TicketView): string {
   const name = t.strategy ? STRATEGY_NAMES[t.strategy].replace(/^\w/, (c) => c.toLowerCase()) : null
-  return [t.localKey, ...(name ? [name] : []), t.phase.replace('-', ' ')].join(' · ')
+  return [t.localKey, ...(name ? [name] : []), t.ready ? 'ready to push' : t.phase.replace('-', ' ')].join(' · ')
 }
 
 const STATUS_LABEL: Record<PrStatus, string> = {
@@ -247,26 +292,54 @@ export function workRows(t: TicketView): WorkRow[] {
     repo: r.id,
     base: r.baseBranch,
     shape: t.strategy === 'single' ? 'single' : t.strategy === 'independent' ? 'side' : 'stack',
-    integration: r.integration ? { state: r.integration.status, label: INTEGRATION_LABEL[r.integration.status] } : null,
+    integration: r.integration ? {
+      state: r.integration.status, slot: r.integration.slot ?? null,
+      label: r.integration.queued && r.integration.status !== 'running' ? 'queued to test together' : INTEGRATION_LABEL[r.integration.status],
+    } : null,
     combined: r.combined ? {
       branch: r.combined.branch, prUrl: r.combined.prUrl,
       label: t.strategy === 'single' ? COMBINED_LABEL[r.combined.status] === 'open' ? 'PR open' : COMBINED_LABEL[r.combined.status]
         : `final PR ${COMBINED_LABEL[r.combined.status]}`,
     } : null,
     chips: r.prs.map((p, n): RailChip => ({
-      key: p.key, title: p.title, status: p.status, on: p.on, slot: p.slot, prUrl: p.prUrl,
+      key: p.key, title: p.title, status: p.status, on: p.on, prUrl: p.prUrl,
+      slot: (p.reviewing ? p.reviewSlot : null) ?? p.slot ?? p.reviewSlot ?? null,
       joined: t.strategy !== 'independent' && n > 0 && r.prs[n - 1]!.key === p.on,
       verified: r.combined?.commits.find((c) => c.unit === p.index)?.verified ?? null,
+      // Waiting on a peer's answer is the PR's own business, not a card for the user.
       label: p.reviewing ? 'being reviewed' : p.queued ? 'queued'
+        : p.waitingOn ? `waiting on ${p.waitingOn}`
         : p.work === 'restacking' ? 'restacking'
-        : p.work === 'pushing' ? 'pushing' : p.work === 'fixing' ? 'fixing' : STATUS_LABEL[p.status],
+        : p.work === 'pushing' ? 'pushing' : p.work === 'fixing' ? 'fixing'
+        // Not held: there is nowhere to push it until its repo has a remote.
+        : p.localOnly ? 'local only (no remote)' : STATUS_LABEL[p.status],
       marks: [
         ...(p.needsRestack ? ['needs restack'] : []),
         ...(p.blocked ? [`stuck: ${p.blocked}`] : []),
         ...(p.paused ? ['paused'] : []),
+        ...(p.followUp ? ['follow-up'] : []),
+        ...(p.comments ? [p.comments] : []),
       ],
     })),
   }))
+}
+
+/**
+ * What the tile picker calls a ticket's tiles, by slot: each PR's number and
+ * title, for its coder and its reviewer, and each repo's integration check.
+ * A slot not here (the planner, a tile of the user's) keeps its own name.
+ */
+export function ticketTileLabels(t: TicketView): Map<number, string> {
+  const out = new Map<number, string>()
+  for (const r of t.repos) {
+    for (const p of r.prs) {
+      const n = p.key.replace(`${t.localKey}-`, '')
+      if (p.slot != null) out.set(p.slot, `${n} ${p.title}`)
+      if (p.reviewSlot != null) out.set(p.reviewSlot, `${n} review: ${p.title}`)
+    }
+    if (r.integration?.slot != null) out.set(r.integration.slot, `${r.id}: testing together`)
+  }
+  return out
 }
 
 /**

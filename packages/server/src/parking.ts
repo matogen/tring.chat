@@ -1,0 +1,122 @@
+/**
+ * Parks idle Claude Code tiles to free memory. Each Claude Code process holds
+ * about half a gigabyte, and one more process per MCP server it starts; with
+ * thirty tiles open that was 15 GB, nearly all of it idle.
+ *
+ * A tile is parked when its Claude Code has been idle (done or waiting, not
+ * busy) long enough, nothing waits on the user in it, nobody is looking at it,
+ * and it is not one of a ticket's tiles (the workflow closes those itself).
+ * Long enough is `minutes` on a tab someone has open ('idle': it comes back
+ * when looked at or typed into), and the shorter `awayMinutes` on a tab nobody
+ * has open ('away': it comes back when its tab is opened, waking.ts). Parking
+ * ends that Claude Code process and what it started; the shell and the tile
+ * stay, and so does the conversation on disk (Session.unpark: --resume).
+ */
+
+import { claudeUnder, type Proc } from './workflow/reaper.ts'
+
+export interface ParkableSession {
+  id: string
+  projectId: string
+  claude: { id: string; cwd: string } | null
+  tracker: { status: string; since: number }
+  /** The shell's process id. */
+  pid: number | null
+  parked: unknown
+  /**
+   * When its Claude Code was last brought back, typed into or looked at. The
+   * tracker's `since` is when it went done or idle, which a glance does not
+   * change: idle counted from there alone parked a tile again within a minute
+   * of the user looking away, and every glance relaunched Claude Code.
+   */
+  wokeAt: number
+  agentUp(): boolean
+  park(why: 'idle' | 'away'): boolean
+}
+
+export interface ParkerDeps {
+  sessions: () => ParkableSession[]
+  /** Minutes idle before a tile on an open tab is parked; 0 is off. */
+  minutes: () => number
+  /** Minutes idle before a tile on a tab nobody has open is parked; 0 is off. */
+  awayMinutes: () => number
+  /** Something in the inbox waits on the user in this tile (a permission, a question). */
+  waitsOnUser: (sessionId: string) => boolean
+  /** Tiles a client is looking at now. */
+  viewed: () => Set<string>
+  /** Tabs (projects) a client has open now. */
+  viewedProjects: () => Set<string>
+  /** A ticket's tile: the workflow runner manages it. */
+  driven: (sessionId: string) => boolean
+  /**
+   * Every process, with its parent. Read at most once a sweep: on Windows it
+   * is a PowerShell WMI query of about half a second, and one per tile made a
+   * sweep of thirty idle tiles a quarter of a minute of it.
+   */
+  processes: () => Promise<Proc[]>
+  /** Ends a process and everything under it. */
+  kill: (pid: number) => Promise<void>
+  now?: () => number
+}
+
+export class Parker {
+  /** When each tile, and each tab, was last seen looked at, by a sweep. */
+  private readonly seen = new Map<string, number>()
+  private readonly seenTab = new Map<string, number>()
+  private running = false
+
+  constructor(private readonly d: ParkerDeps) {}
+
+  /**
+   * One look: parks every tile that qualifies, and returns their ids. A sweep
+   * still running (a slow process list on a loaded machine) is not joined by
+   * another, which would only add to the load.
+   */
+  async sweep(): Promise<string[]> {
+    if (this.running) return []
+    this.running = true
+    try {
+      return await this.sweepOnce()
+    } finally {
+      this.running = false
+    }
+  }
+
+  private async sweepOnce(): Promise<string[]> {
+    const minutes = this.d.minutes()
+    const away = this.d.awayMinutes()
+    if (!(minutes > 0) && !(away > 0)) return []
+    const now = (this.d.now ?? Date.now)()
+    const viewed = this.d.viewed()
+    const tabs = this.d.viewedProjects()
+    for (const id of viewed) this.seen.set(id, now)
+    for (const id of tabs) this.seenTab.set(id, now)
+    const sessions = this.d.sessions()
+    const live = new Set(sessions.map((s) => s.id))
+    for (const id of this.seen.keys()) if (!live.has(id)) this.seen.delete(id)
+    const due: { s: ParkableSession; why: 'idle' | 'away' }[] = []
+    for (const s of sessions) {
+      if (!s.claude || s.parked || s.pid === null || !s.agentUp()) continue
+      if (s.tracker.status !== 'idle' && s.tracker.status !== 'done') continue
+      if (viewed.has(s.id) || this.d.driven(s.id) || this.d.waitsOnUser(s.id)) continue
+      const open = tabs.has(s.projectId)
+      const limit = open ? minutes : away
+      if (!(limit > 0)) continue
+      // On a tab nobody has open, idle counts from when it was last open too.
+      const idleFrom = Math.max(s.tracker.since, s.wokeAt, this.seen.get(s.id) ?? 0, open ? 0 : this.seenTab.get(s.projectId) ?? 0)
+      if (now - idleFrom < limit * 60_000) continue
+      due.push({ s, why: open ? 'idle' : 'away' })
+    }
+    if (!due.length) return []
+    const procs = await this.d.processes()
+    const parked: string[] = []
+    for (const { s, why } of due) {
+      const pid = claudeUnder(procs, s.pid!)
+      if (pid === null) continue
+      if (!s.park(why)) continue
+      await this.d.kill(pid)
+      parked.push(s.id)
+    }
+    return parked
+  }
+}

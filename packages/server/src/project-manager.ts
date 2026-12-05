@@ -160,9 +160,10 @@ export class ProjectManager {
       e.manager = this.spawnManager(e)
       for (const rec of e.pending) {
         // autorun false: restore the place, not the command. A Claude
-        // conversation is the exception: it waits for a prompt, so reopening
-        // it starts nothing the user did not already have running.
-        e.manager.create({ ...rec, autorun: false, resume: rec.claude ?? null })
+        // conversation comes back asleep: the waker brings its Claude Code
+        // back while its tab is open, a few at a time (waking.ts), not every
+        // tile of every tab at once.
+        e.manager.create({ ...rec, autorun: false, resume: rec.claude ?? null, asleep: !!rec.claude })
       }
       e.pending = []
     }
