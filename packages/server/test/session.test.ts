@@ -63,6 +63,30 @@ describe('Session', () => {
     expect(s.serialize()).not.toContain('\x1b[?1006h')
   })
 
+  it('turns off focus and mouse reports a Claude Code left on once the shell is back', async () => {
+    const s = make()
+    const sent: string[] = []
+    s.onData = (d) => { sent.push(d) }
+    // What a killed Claude Code leaves behind, then a prompt the tile knows.
+    s.write("PS1='$ '; printf '\\033[?1004h\\033[?1003h\\033[?1006h'; echo modes-$((40+4))\n")
+    await waitFor(() => s.serialize().includes('modes-44') && s.atShellPrompt())
+    await waitFor(() => {
+      s.tick(Date.now())
+      return !s.serialize().includes('\x1b[?1004h') && !s.serialize().includes('\x1b[?1003h')
+    })
+    expect(s.serialize()).not.toContain('\x1b[?1006h')
+    // Whoever is watching hears it too, not only the next replay.
+    expect(sent.join('')).toContain('\x1b[?1004l\x1b[?1003l')
+  })
+
+  it('leaves the reports of a full-screen program alone', async () => {
+    const s = make()
+    s.write("PS1='$ '; printf '\\033[?1049h\\033[?1003h'; echo alt-$((40+5))\n")
+    await waitFor(() => s.serialize().includes('alt-45'))
+    s.tick(Date.now())
+    expect(s.serialize()).toContain('\x1b[?1003h')
+  })
+
   it('injects the env vars the Claude Code Stop hook depends on', async () => {
     const s = make()
     s.write('echo "[$TRING_SLOT|$TRING_PROJECT|$TRING_SESSION_ID]"\n')

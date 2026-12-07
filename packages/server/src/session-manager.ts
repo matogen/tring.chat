@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { SLOT_COUNT } from '@tring/shared/keymap'
 import { Session, type ClaudeConversation } from './session.ts'
+import { trustWorktree } from './claude-trust.ts'
 
 export interface SessionSpec {
   slot?: number
@@ -54,6 +55,10 @@ export class SessionManager {
     if (slot < 1 || slot > SLOT_COUNT) throw new Error(`slot ${slot} out of range`)
     if (this.bySlot.has(slot)) throw new Error(`slot ${slot} is occupied`)
 
+    const cwd = spec.cwd ?? this.opts.root
+    // A worktree of a trusted repo: its Claude Code starts working rather than asking.
+    if (spec.resume || /^claude(\s|$)/.test(spec.command ?? '')) trustWorktree(cwd)
+
     const session = new Session({
       // Globally unique across every project, which is what lets the HTTP API
       // and the Claude Code Stop hook address a session without knowing its
@@ -62,7 +67,7 @@ export class SessionManager {
       projectId: this.opts.projectId,
       projectName: this.opts.projectName,
       slot,
-      cwd: spec.cwd ?? this.opts.root,
+      cwd,
       command: spec.command ?? null,
       name: spec.name ?? null,
       color: HEX.test(spec.color ?? '') ? spec.color! : null,

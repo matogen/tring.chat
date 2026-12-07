@@ -62,7 +62,7 @@ function stub(over: Partial<ToolSession> & { id: string; slot: number; projectId
 const clock = { t: 1000 }
 let sessions: Stub[]
 let inbox: InboxItem[]
-let created: Array<{ projectId: string | undefined; cwd?: string; command?: string | null; name?: string | null }>
+let created: Array<{ projectId: string | undefined; cwd?: string; command?: string | null; name?: string | null; resume?: { id: string; cwd: string } | null }>
 let tools: OrchestratorTools
 
 const projects = (): ProjectInfo[] => [
@@ -239,6 +239,16 @@ describe('create_session', () => {
     const msg = await t.call('create_session', { prompt: 'write the docs' })
     expect(msg).toMatch(/First prompt sent/)
     expect(sessions.find((x) => x.id === 'new1')!.typed).toEqual(['write the docs'])
+  })
+  it('reopens an earlier conversation with claude --resume in a shell', async () => {
+    const id = '4829d509-83c4-4775-a266-f94c990d0e69'
+    const msg = await tools.call('create_session', { name: 'CSP', resume: id })
+    expect(created).toEqual([{ projectId: 'p1', cwd: '/repo', command: null, resume: { id, cwd: '/repo' }, name: 'CSP' }])
+    expect(msg).toMatch(/running claude --resume 4829d509/)
+  })
+  it('refuses a resume id that is not a session id', async () => {
+    await expect(tools.call('create_session', { resume: 'abc; rm -rf ~' })).rejects.toThrow(/not a Claude Code session id/)
+    expect(created).toEqual([])
   })
   it('says so instead of typing blind when Claude never reports in', async () => {
     const msg = await tools.call('create_session', { prompt: 'x' })
