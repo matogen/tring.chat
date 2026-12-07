@@ -28,6 +28,14 @@ const UP_SETTLE_MS = 1500
 /** A brought-back Claude Code that has not reported in by now is not coming: what waited is dropped, never typed into a shell. */
 const WAKE_GIVE_UP_MS = 90_000
 
+/**
+ * Turns off what makes a terminal type on its own: focus reports (`?1004`)
+ * and every mouse tracking mode with its encodings. See `settleModes`.
+ */
+const REPORTS_OFF = '\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?9l\x1b[?1006l\x1b[?1016l\x1b[?1015l\x1b[?1005l'
+/** A focus report (`ESC [ I`, `ESC [ O`) or a mouse report (SGR, or legacy X10), one or more of them and nothing else. */
+const REPORTS_ONLY = /^(?:\x1b\[[IO]|\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[M[\s\S]{3})+$/
+
 /** Why a tile's Claude Code is not running: see Session.parked. */
 export type ParkReason = 'idle' | 'away' | 'restore'
 
@@ -306,6 +314,8 @@ export class Session {
     if (this.disposed) return
     // A key in a parked tile wakes its Claude Code; the key itself is not for the shell.
     if (this.parked) { this.unpark(); return }
+    // A browser that has not yet heard the modes are off still reports; the shell would print it.
+    if (REPORTS_ONLY.test(data) && this.settleModes(true)) return
     this.wokeAt = Date.now()
     this.hasInput = true
     this.signal((t, now) => t.input(now, inputKind(data)))
@@ -375,6 +385,29 @@ export class Session {
       case 'UTF8': return '\x1b[?1005h'
       default: return ''
     }
+  }
+
+  /**
+   * Claude Code turns on focus reports and mouse tracking, and turns them off
+   * again only when it quits cleanly. Ended any other way (parked, crashed,
+   * killed with its window) it leaves them on, in this mirror and in the
+   * browser, and the replay on every visit turns them back on. A shell does
+   * not read them: each click, each mouse move over the tile and each switch
+   * to or from its tab arrived at the prompt as `^[[I`, `^[[O` and
+   * `^[[<35;40;12M`, as if typed. Once the tile is back at its shell's prompt
+   * they are turned off here and in whoever is watching. Not in the alternate
+   * screen, where a full-screen program (vim, less) asked for them itself.
+   * True when they were on, or (with `drop`) when the tile is at a prompt.
+   */
+  private settleModes(drop = false): boolean {
+    const m = this.term.modes
+    const on = m.sendFocusMode || m.mouseTrackingMode !== 'none'
+    if (!on && !drop) return false
+    if (this.term.buffer.active.type !== 'normal' || !this.atShellPrompt()) return false
+    if (on) this.term.write(REPORTS_OFF)
+    // Also to a browser still reporting after the mirror settled: it missed the first one.
+    this.onData?.(REPORTS_OFF)
+    return true
   }
 
   /** Returns null when the visible buffer has not changed since last time. */
@@ -485,6 +518,7 @@ export class Session {
 
   tick(now: number): void {
     this.signal((t) => t.tick(now))
+    this.settleModes()
     if (now - this.lastCwdPoll >= CWD_POLL_MS) {
       this.lastCwdPoll = now
       this.pollCwd()

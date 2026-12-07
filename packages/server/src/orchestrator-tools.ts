@@ -9,6 +9,9 @@ import { cleanPrompt, submitPrompt, typePrompt } from './type-prompt.ts'
 import { findTranscript, readTranscript, type Transcript, type Turn } from './transcript.ts'
 import { defaultTranscriptDir } from './usage.ts'
 
+/** A Claude Code session id. It is typed into a shell, so nothing else gets through. */
+const CLAUDE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 /**
  * What the orchestrator agent can do with the tiles, served to it as the
  * `tring` MCP server (see mcp-cli.ts, which only relays to here).
@@ -64,7 +67,7 @@ export interface ToolDeps {
     readonly activeProjectId: string | null
     findSession(id: string): ToolSession | undefined
     findProject(ref: string): ProjectInfo | undefined
-    create(projectId: string | undefined, spec: { cwd?: string; command?: string | null; name?: string | null }): ToolSession | null
+    create(projectId: string | undefined, spec: { cwd?: string; command?: string | null; name?: string | null; resume?: { id: string; cwd: string } | null }): ToolSession | null
     /** A project's tiles that are restored but not yet spawned; none once it has opened. */
     asleep?(projectId: string): AsleepTile[]
     /** Spawns a restored project's tiles without switching the view (ProjectManager.ensure). */
@@ -234,6 +237,7 @@ export const TOOLS: ToolDef[] = [
         worktree_path: { type: 'string', description: 'With `branch`: where to put a new worktree. Default: beside the existing worktrees, or <parent>/<repo>.worktrees/<branch>.' },
         name: { type: 'string', description: 'A short tile name, e.g. "api tests"; defaults to the branch.' },
         prompt: { type: 'string', description: 'First prompt, sent once Claude Code is ready.' },
+        resume: { type: 'string', description: 'Reopen this earlier Claude Code conversation (its session id, a UUID) instead of starting a new one: the tile runs `claude --resume <id>`. Give `cwd` the folder that conversation was started in; Claude Code only finds it there. Never send `/resume` with send_prompt to do this.' },
       },
       additionalProperties: false,
     },
@@ -919,14 +923,21 @@ export class OrchestratorTools {
       note = ` ${wt.note}`
     }
 
+    const resumeId = str(args['resume'])
+    const resume = resumeId && CLAUDE_ID.test(resumeId) ? { id: resumeId, cwd } : null
+    if (resumeId && !resume) throw new ToolError(`"${resumeId}" is not a Claude Code session id (a UUID)`)
+
     let s: ToolSession | null
     try {
-      s = this.d.pm.create(project.id, { cwd, command: 'claude', name: str(args['name']) ?? branch ?? null })
+      // A resumed conversation is typed into a shell, as a restored tile's is: quitting it leaves the shell.
+      s = resume
+        ? this.d.pm.create(project.id, { cwd, command: null, resume, name: str(args['name']) ?? branch ?? null })
+        : this.d.pm.create(project.id, { cwd, command: 'claude', name: str(args['name']) ?? branch ?? null })
     } catch (err) {
       throw new ToolError(`${(err as Error).message}.${note}`)
     }
     if (!s) throw new ToolError(`could not start a session.${note}`)
-    const started = `Started ${this.label(s)} (id ${s.id}) running claude in ${cwd}.${note}`
+    const started = `Started ${this.label(s)} (id ${s.id}) running claude${resume ? ` --resume ${resume.id}` : ''} in ${cwd}.${note}`
 
     const prompt = cleanPrompt(String(args['prompt'] ?? ''))
     if (!prompt) return started
