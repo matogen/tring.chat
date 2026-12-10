@@ -9,6 +9,8 @@ export interface BarCallbacks {
   onUpdate: (update: UpdateInfo) => void
   onSoundToggle: () => void
   onSettings: () => void
+  /** Starts a hands-free voice call (call/); no button without it. */
+  onCall?: () => void
   onUsage: () => void
   onInbox: () => void
 }
@@ -126,6 +128,17 @@ export function renderBar(
   }
   sound.style.marginLeft = update ? '0' : 'auto'
   container.append(sound)
+
+  if (cb.onCall) {
+    const onCall = cb.onCall
+    const call = document.createElement('button')
+    call.className = 'iconbtn call-iconbtn'
+    call.title = 'Call tring: hands-free, it reads out what the agents say and you answer by voice'
+    call.setAttribute('aria-label', call.title)
+    call.innerHTML = icon('<path d="M3.5 2h2l1 3-1.5 1a8 8 0 0 0 4 4l1-1.5 3 1v2a1.5 1.5 0 0 1-1.5 1.5A10.5 10.5 0 0 1 2 3.5 1.5 1.5 0 0 1 3.5 2z"/>')
+    call.onclick = () => onCall()
+    container.append(call)
+  }
 
   const settings = document.createElement('button')
   settings.className = 'iconbtn'

@@ -51,6 +51,8 @@ export interface SwitcherCallbacks {
   onCopy: () => void
   /** Opens or leaves orchestrator mode; the bar's tab is easy to miss on a phone. */
   onInbox?: () => void
+  /** Starts a hands-free voice call with tring. */
+  onCall?: () => void
 }
 
 /**
@@ -104,6 +106,19 @@ export function renderSwitcher(container: HTMLElement, state: SwitcherState, cb:
     if (inbox.count > 0) b.append(span('badge asking', String(inbox.count)))
     b.onclick = () => onInbox()
     nav.append(b)
+  }
+
+  if (cb.onCall) {
+    const onCall = cb.onCall
+    const call = document.createElement('button')
+    call.className = 'call-btn'
+    call.title = 'Call tring: hands-free, it reads out what the agents say and you answer by voice'
+    call.setAttribute('aria-label', call.title)
+    call.innerHTML = icon(
+      '<path d="M3.5 2h2l1 3-1.5 1a8 8 0 0 0 4 4l1-1.5 3 1v2a1.5 1.5 0 0 1-1.5 1.5A10.5 10.5 0 0 1 2 3.5 1.5 1.5 0 0 1 3.5 2z"/>',
+    )
+    call.onclick = () => onCall()
+    nav.append(call)
   }
 
   const tools = row('tools')

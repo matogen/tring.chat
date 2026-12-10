@@ -29,6 +29,17 @@ describe('the orchestrator workspace', () => {
   let dir = ''
   afterEach(() => { if (dir) rmSync(dir, { recursive: true, force: true }) })
 
+  it('tells the agent how to answer a voice call: short, spoken, no Markdown', async () => {
+    dir = mkdtempSync(path.join(os.tmpdir(), 'tring-agent-'))
+    const { agent } = agentIn(dir)
+    await agent.setEnabled(true)
+    const tring = readFileSync(path.join(dir, 'orchestrator', 'TRING.md'), 'utf8')
+    expect(tring).toMatch(/## Voice calls/)
+    expect(tring).toMatch(/\[voice\]/)
+    expect(tring).toMatch(/three short sentences/)
+    agent.dispose()
+  })
+
   it('takes away the tools that do work, and asks before anything else', async () => {
     dir = mkdtempSync(path.join(os.tmpdir(), 'tring-agent-'))
     const { agent } = agentIn(dir)

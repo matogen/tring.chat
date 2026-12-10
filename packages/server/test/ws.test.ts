@@ -9,6 +9,7 @@ import { ProjectManager } from '../src/project-manager.ts'
 import { createOriginCheck, upgradeGuard } from '../src/security.ts'
 import { Hub } from '../src/ws.ts'
 import { Inbox } from '../src/inbox.ts'
+import type { OrchestratorAgent } from '../src/orchestrator-agent.ts'
 
 /** The daemon puts this on the upgrade; the rig has to as well to be honest. */
 const sameOrigin = createOriginCheck()
@@ -30,14 +31,14 @@ afterEach(async () => {
   }
 })
 
-async function rig(opts: { token?: string; inbox?: Inbox } = {}): Promise<Rig> {
+async function rig(opts: { token?: string; inbox?: Inbox; agent?: OrchestratorAgent } = {}): Promise<Rig> {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'tring-ws-'))
   const pm = await ProjectManager.open({
     url: 'http://127.0.0.1:0', scrollback: 200, idleMs: 200,
     statePath: path.join(dir, 'projects.json'), tickMs: 50,
   })
   const server = createServer()
-  const hub = new Hub({ pm, snapshotMs: 60, token: opts.token ?? null, inbox: opts.inbox ?? null })
+  const hub = new Hub({ pm, snapshotMs: 60, token: opts.token ?? null, inbox: opts.inbox ?? null, agent: opts.agent ?? null })
   hub.attach(new WebSocketServer({ server, verifyClient: upgradeGuard(sameOrigin) }))
   await new Promise<void>((res) => server.listen(0, '127.0.0.1', res))
   const port = (server.address() as { port: number }).port
@@ -76,6 +77,19 @@ async function waitFor(fn: () => boolean, ms = 8000): Promise<void> {
 
 const pick = <T extends ServerMessage['type']>(got: Collected, type: T) =>
   got.json.filter((m): m is Extract<ServerMessage, { type: T }> => m.type === type)
+
+/** The orchestrator agent with a stand-in session that records what was typed. */
+function fakeAgent(status: 'idle' | 'busy' | 'done' | 'exited' = 'idle', enabled = true) {
+  const typed: string[] = []
+  const session = { id: 'agent-1', tracker: { status }, write: (d: string) => { typed.push(d) } }
+  const agent = {
+    enabled,
+    session: enabled ? session : null,
+    find: (id: string) => (enabled && id === session.id ? session : undefined),
+    info: () => ({ enabled, id: enabled ? session.id : null, status: enabled ? status : null, error: null }),
+  } as unknown as OrchestratorAgent
+  return { agent, session, typed }
+}
 
 describe('WebSocket hub', () => {
   it('sends the current screen to a client that attaches after a session went quiet', async () => {
@@ -243,6 +257,41 @@ describe('WebSocket hub', () => {
       await waitFor(() => !inbox.get(item.id))
       await waitFor(() => s.tracker.status === 'idle')
     }
+    ws.close()
+  })
+
+  it('types a voice call\'s words into the orchestrator agent, marked as voice', async () => {
+    const { agent, typed } = fakeAgent()
+    const r = await rig({ agent })
+    const { ws, got } = await connect(r.port)
+    await waitFor(() => pick(got, 'state').length > 0)
+    ws.send(JSON.stringify({ type: 'agentPrompt', text: 'what is TENDERs doing?' }))
+    await waitFor(() => typed.length === 2)
+    expect(typed).toEqual(['\x1b[200~[voice] what is TENDERs doing?\x1b[201~', '\r'])
+    ws.close()
+  })
+
+  it('says why a voice prompt was not sent, rather than typing into a busy or absent agent', async () => {
+    for (const [fake, reason] of [[fakeAgent('busy'), 'busy'], [fakeAgent('idle', false), 'off']] as const) {
+      const r = await rig({ agent: fake.agent })
+      const { ws, got } = await connect(r.port)
+      await waitFor(() => pick(got, 'state').length > 0)
+      ws.send(JSON.stringify({ type: 'agentPrompt', text: 'hello' }))
+      await waitFor(() => pick(got, 'agentPromptRefused').length > 0)
+      expect(pick(got, 'agentPromptRefused')[0]!.reason).toBe(reason)
+      expect(fake.typed).toEqual([])
+      ws.close()
+    }
+  })
+
+  it('sends what the orchestrator agent said to every client', async () => {
+    const { agent } = fakeAgent()
+    const r = await rig({ agent })
+    const { ws, got } = await connect(r.port)
+    await waitFor(() => pick(got, 'state').length > 0)
+    r.hub.agentSaid('TENDERs is waiting on you.')
+    await waitFor(() => pick(got, 'agentSaid').length > 0)
+    expect(pick(got, 'agentSaid')[0]).toMatchObject({ text: 'TENDERs is waiting on you.' })
     ws.close()
   })
 
