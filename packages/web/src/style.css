@@ -713,7 +713,8 @@ body.tile-dragging, body.tile-dragging .tile { cursor: grabbing; }
 #switcher .current .chev { display: grid; color: var(--muted); }
 #switcher .next { flex: 0 0 64px; }
 /* The phone's way into orchestrator mode; mint while it is the view. */
-#switcher .inbox-btn { flex: 0 0 64px; }
+#switcher .inbox-btn, #switcher .call-btn { flex: 0 0 64px; }
+#switcher .call-btn { display: flex; align-items: center; justify-content: center; color: var(--mint); }
 #switcher .inbox-btn.on { border-color: var(--emerald); color: var(--text); }
 #switcher .inbox-btn .badge.asking { min-width: 17px; }
 #switcher .inbox-btn,
@@ -1511,3 +1512,47 @@ button.stack-integration { font: inherit; background: none; cursor: pointer; }
 .tab.fresh:not(.active) { color: var(--text); border-bottom-color: var(--mint); animation: tab-fresh 1.2s ease-in-out 3; }
 @keyframes tab-fresh { 50% { background: var(--panel); } }
 @media (prefers-reduced-motion: reduce) { .tab.fresh { animation: none; } }
+
+/* ---------- voice call (call/call-screen.ts) ---------- */
+
+.inbox-call { margin-left: auto; color: var(--mint); border-color: var(--emerald); }
+
+/* Read at arm's length in a car mount: big type, one big red button. */
+.call-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: max(24px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom));
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  overflow-y: auto;
+}
+.call-screen[hidden] { display: none; }
+.call-title { color: var(--muted); font-size: 15px; letter-spacing: 0.02em; }
+.call-state { font-size: 22px; font-weight: 600; color: var(--mint); }
+.call-screen[data-state="speaking"] .call-state { color: var(--text); }
+.call-screen[data-state="microphone-off"] .call-state { color: var(--amber); }
+.call-said { flex: 1 1 auto; margin: 0; font-size: clamp(20px, 5.2vw, 30px); line-height: 1.35; overflow-wrap: anywhere; }
+.call-heard { margin: 0; min-height: 1.4em; font-size: 17px; color: var(--muted); overflow-wrap: anywhere; }
+.call-buttons { display: flex; gap: 12px; }
+.call-buttons .btn { flex: 1 1 0; min-height: 56px; font-size: 18px; }
+.call-buttons .call-hangup { flex: 2 1 0; background: var(--red); border-color: var(--red); color: #fff; font-weight: 600; }
+.call-tips { margin: 0; font-size: 13px; color: var(--dim); }
+
+/* Settings → Spoken voice */
+.speech-settings select {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font: 12.5px var(--mono);
+}
+.speech-settings .btn { margin: 4px 8px 4px 0; }
+.speech-buttons { display: flex; flex-wrap: wrap; }
+#bar .call-iconbtn, .call-iconbtn { color: var(--mint); }

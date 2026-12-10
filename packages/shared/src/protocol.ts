@@ -90,6 +90,8 @@ export type ClientMessage =
   | { type: 'action'; itemId: string; actionId: string; text?: string; value?: number | string }
   /** Types a follow-up prompt into a session that finished and is waiting. */
   | { type: 'reply'; itemId: string; text: string }
+  /** Words spoken on a voice call, typed into the orchestrator agent marked `[voice]`. */
+  | { type: 'agentPrompt'; text: string }
   /** Turns the supervisor that approves routine permission prompts on or off. */
   | { type: 'autoAnswer'; enabled: boolean }
   /**
@@ -138,6 +140,10 @@ export type ServerMessage =
   | { type: 'autoAnswer'; enabled: boolean; history: AutoDecision[] }
   /** The orchestrator agent's switch and session, whenever either changes. */
   | { type: 'agent'; agent: AgentInfo }
+  /** What the orchestrator agent said when it stopped, for a voice call to read out. */
+  | { type: 'agentSaid'; text: string; at: number }
+  /** An `agentPrompt` that was not typed: the agent is off, not running, or still working. */
+  | { type: 'agentPromptRefused'; reason: 'off' | 'busy' | 'exited' | 'empty' }
 
 /**
  * Output travels as a binary frame — a UTF-8 session id, a 0x00 separator,

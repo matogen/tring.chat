@@ -33,6 +33,7 @@ import { Notifier } from './notifier.ts'
 import { pushApi } from './push-api.ts'
 import { sendPush } from './web-push.ts'
 import { vocabulary, Whisper } from './whisper.ts'
+import { Speech } from './speech.ts'
 import { realGit } from './git-worktrees.ts'
 import { WorkflowSettingsStore } from './workflow/settings.ts'
 import { TicketStore } from './workflow/tickets.ts'
@@ -352,6 +353,10 @@ async function main(): Promise<void> {
   // and the branches they are on, with the ticket numbers in them.
   const whisper = new Whisper(path.join(configDir, 'whisper'), path.join(configDir, 'whisper.json'))
   await whisper.load()
+  // The voice a call speaks with: Piper on this machine unless a service with
+  // the user's own key is chosen in Settings.
+  const speech = new Speech(path.join(configDir, 'speech'), path.join(configDir, 'speech.json'))
+  await speech.load()
   let vocab = { at: 0, text: '' }
   const voiceVocabulary = async (): Promise<string> => {
     if (Date.now() - vocab.at < 60_000) return vocab.text
@@ -373,6 +378,8 @@ async function main(): Promise<void> {
     onPermission: (item) => { void auto.offer(item) },
     tools,
     agentSession: (id) => agent.find(id),
+    // `hub` is created below; a hook can only arrive once the daemon is listening.
+    onAgentSaid: (text) => hub.agentSaid(text),
     push: pushApi(pushStore, notifier),
     // Switching the workflow on or off changes the orchestrator's tools and
     // instructions, which Claude reads when it starts: so it starts again, in
@@ -394,6 +401,7 @@ async function main(): Promise<void> {
     driven: (id) => runner.drives(id),
     onUsage: (report) => { limits = report.limits },
     cleanup: { plan: (id) => runner.cleanupPlan(id), run: (id, items) => runner.cleanup(id, items) },
+    speech,
     voice: {
       status: () => whisper.status(),
       install: (model) => whisper.install(model),
