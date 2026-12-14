@@ -127,6 +127,7 @@ export class Notifier {
     // A ticket's status card changes all day; only its questions buzz a phone.
     if (item.kind === 'feature') return
     if (item.kind === 'workflow') return this.fireWorkflow(item)
+    if (item.kind === 'decision' || item.kind === 'team') return this.fireTeam(item)
     const label = this.o.label(item.sessionId)
     if (!label) return
     const tile = this.o.tile?.(item.sessionId) ?? item.sessionId
@@ -164,6 +165,27 @@ export class Notifier {
       if (!d.prefs.question) continue
       if (d.prefs.onlyWhenAway && !away) continue
       await this.deliver(d, payload, 'normal', item.ticketId ?? item.id)
+    }
+  }
+
+  /**
+   * A Super-Orchestrator card: an agent's decision request or a task plan to
+   * approve. Sent as a question is, saying what kind of call it is and nothing
+   * from its content.
+   */
+  private async fireTeam(item: InboxItem): Promise<void> {
+    const payload: Payload = {
+      title: 'Super-Orchestrator',
+      body: item.kind === 'decision' ? 'An agent needs your decision' : 'A task plan is waiting for your approval',
+      tag: item.id,
+      url: '/?inbox=1',
+    }
+    const away = !this.o.anyoneActive()
+    for (const d of this.o.devices()) {
+      if (d.phone === false || legacyDesktop(d)) continue
+      if (!d.prefs.question) continue
+      if (d.prefs.onlyWhenAway && !away) continue
+      await this.deliver(d, payload, 'normal', item.id)
     }
   }
 

@@ -1,0 +1,293 @@
+/**
+ * Super-Orchestrator: feature workspaces, their Kanban tasks, and the agent
+ * team working on them (docs/superpowers/specs/2026-12-14-super-orchestrator-design.md).
+ *
+ * Two kinds of facts live side by side and are never mixed:
+ * - **Managed** facts (a task's column, its assignee, a comment) are written
+ *   by someone — the user, the orchestrator agent or a tile's agent — and
+ *   always carry who (`Actor`). The board is their source of truth.
+ * - **Reported** facts (an agent's status, open cards, its model, git state)
+ *   come from the running system: hooks, PTYs, transcripts, git. They are
+ *   shown next to tasks but never move a task by themselves.
+ */
+
+import type { SessionStatus } from './status.ts'
+
+export type TaskColumn = 'backlog' | 'in-progress' | 'review' | 'done' | 'blocked'
+export const TASK_COLUMNS: readonly TaskColumn[] = ['backlog', 'in-progress', 'review', 'done', 'blocked']
+
+export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent'
+export const TASK_PRIORITIES: readonly TaskPriority[] = ['low', 'medium', 'high', 'urgent']
+
+/** Suggested role labels; a task or agent may carry any other short label. */
+export const TEAM_ROLES: readonly string[] = [
+  'architect', 'researcher', 'developer', 'tester', 'code-reviewer', 'security-reviewer',
+]
+
+/** Who wrote a managed fact. `system` is tring itself (discovery, git watcher). */
+export interface Actor {
+  kind: 'user' | 'orchestrator' | 'agent' | 'system'
+  /** agent: the tile's session. */
+  sessionId?: string
+  /** For display: "you", "orchestrator", the tile's name or "slot 3". */
+  label: string
+}
+
+/**
+ * A tile, found again after a restart by project + slot + Claude conversation
+ * (as cards and ticket PRs are). `sessionId` is the live session, null while
+ * the tile is closed.
+ */
+export interface TileRef {
+  projectId: string
+  slot: number
+  sessionId: string | null
+  claude: string | null
+  name: string | null
+}
+
+/** What an agent last said about its own work on a task. Reported, not managed. */
+export interface TaskReport {
+  /** 0–100 when the agent gave one; null for a note only. */
+  percent: number | null
+  note: string
+  by: Actor
+  at: number
+}
+
+export interface TeamTask {
+  id: string
+  workspaceId: string
+  /** Short and unique in the workspace: "T1", "T2"… */
+  key: string
+  title: string
+  description: string
+  column: TaskColumn
+  /** Position within its column, ascending. */
+  order: number
+  priority: TaskPriority
+  /** A role label (TEAM_ROLES or free text), or null. */
+  role: string | null
+  assignee: TileRef | null
+  /** Set when the task is in `blocked`: why, in words. */
+  blockedReason: string | null
+  report: TaskReport | null
+  createdBy: Actor
+  createdAt: number
+  updatedAt: number
+  /** First moved to in-progress. */
+  startedAt: number | null
+  /** Moved to done. */
+  completedAt: number | null
+}
+
+export interface TeamComment {
+  id: string
+  workspaceId: string
+  /** Null: on the workspace, not one task. */
+  taskId: string | null
+  author: Actor
+  text: string
+  /** Lower-cased names or roles mentioned with @ (`@tester`, `@slot-3`, `@orchestrator`, `@user`). */
+  mentions: string[]
+  at: number
+}
+
+export interface TeamDecision {
+  id: string
+  workspaceId: string
+  taskId: string | null
+  askedBy: Actor
+  question: string
+  /** Choices offered; the user may also answer in words. */
+  options: string[]
+  /** Why it matters, markdown. Untrusted text. */
+  context: string
+  status: 'open' | 'answered' | 'withdrawn'
+  answer: string | null
+  answeredAt: number | null
+  /** The answer was typed into the asking agent's tile. */
+  deliveredAt: number | null
+  createdAt: number
+}
+
+export type NoteKind = 'requirement' | 'plan' | 'decision' | 'discovery' | 'handover' | 'note'
+export const NOTE_KINDS: readonly NoteKind[] = ['requirement', 'plan', 'decision', 'discovery', 'handover', 'note']
+
+/** Workspace memory: what agents should not have to find out again. */
+export interface WorkspaceNote {
+  id: string
+  kind: NoteKind
+  text: string
+  by: Actor
+  at: number
+  taskId: string | null
+}
+
+export type ActivityKind =
+  | 'workspace-created' | 'workspace-updated' | 'workspace-deleted' | 'plan-proposed' | 'plan-approved'
+  | 'task-created' | 'task-updated' | 'task-moved' | 'task-assigned' | 'task-deleted'
+  | 'comment' | 'note'
+  | 'decision-requested' | 'decision-answered' | 'decision-withdrawn'
+  | 'agent-started' | 'agent-stopped' | 'agent-exited' | 'agent-error'
+  | 'approval-requested'
+  | 'commit' | 'branch-changed'
+
+export interface ActivityEvent {
+  id: string
+  workspaceId: string | null
+  at: number
+  kind: ActivityKind
+  actor: Actor
+  /** One line, for the feed. */
+  text: string
+  taskId?: string
+  sessionId?: string
+}
+
+/**
+ * Where a workspace came from:
+ * - `derived`: tiles of one tab on one repo + branch, found by discovery.
+ * - `ticket`: a multi-PR workflow ticket (read-only mirror of its tab).
+ * - `team`: started by the orchestrator agent from a ticket (`start_workspace`).
+ * - `manual`: created by the user.
+ */
+export type WorkspaceSource = 'derived' | 'ticket' | 'team' | 'manual'
+
+export type WorkspacePhase = 'planning' | 'awaiting-approval' | 'active' | 'done' | 'archived'
+
+export interface WorkspaceRepo {
+  /** Repository name (its common git dir's folder). */
+  repo: string
+  /** The main checkout. */
+  root: string
+  branch: string | null
+  /** The checkout agents work in, when it is a linked worktree. */
+  worktree: string | null
+  baseBranch: string | null
+}
+
+/** A workspace as stored (workspaces.json). Derived ones are stored once anything is attached to them. */
+export interface Workspace {
+  id: string
+  name: string
+  /** The tab it belongs to; null when that tab was closed. */
+  projectId: string | null
+  source: WorkspaceSource
+  /** derived: `<projectId>|<repo>|<branch>`, how discovery finds it again. */
+  derivedKey: string | null
+  ticketId: string | null
+  /** The real ticket's key and text it was started from, when it has one. */
+  ticketKey: string | null
+  brief: string
+  repos: WorkspaceRepo[]
+  /** Tiles attached by hand or by assignment, beyond those discovery finds. */
+  tiles: TileRef[]
+  /** Discovered tiles the user took out of it. */
+  detached: TileRef[]
+  phase: WorkspacePhase
+  /** Agents the orchestrator may run at once in it. */
+  maxAgents: number
+  /** Role label per tile, keyed `<projectId>:<slot>`. */
+  roles: Record<string, string>
+  createdBy: Actor
+  createdAt: number
+  updatedAt: number
+  /** The number of the last task key handed out ("T<n>"), so a deleted task's key is never reused. */
+  taskSeq?: number
+  /** Named by someone: a derived workspace no longer follows its branch or tab name. */
+  renamed?: boolean
+}
+
+/** What the running system says about one tile. Reported only. */
+export interface AgentView {
+  sessionId: string
+  projectId: string
+  projectName: string
+  slot: number
+  name: string | null
+  /** A Claude Code conversation runs in it (SessionStart hook seen). */
+  claude: boolean
+  status: SessionStatus
+  parked: boolean
+  exitCode: number | null
+  /** From its transcript's last assistant turn; null when unknown. */
+  model: string | null
+  role: string | null
+  workspaceId: string | null
+  /** Tasks assigned to it, any column. */
+  taskIds: string[]
+  repo: string | null
+  branch: string | null
+  cwd: string
+  /** Last prompt, stop or output burst. */
+  lastActivityAt: number
+  /** What it waits on you for, from its open cards. */
+  waiting: 'permission' | 'question' | 'reply' | 'decision' | null
+  openCards: number
+  /** Last tool failure or non-zero exit, in words. */
+  error: string | null
+}
+
+export interface WorkspaceView extends Workspace {
+  projectName: string | null
+  /** Live tiles in it: discovered plus attached, minus detached. */
+  sessionIds: string[]
+  counts: Record<TaskColumn, number>
+  activeAgents: number
+  /** Open permission / question / decision cards of its agents. */
+  approvals: number
+  errors: number
+  /** Most urgent reported state of its agents. */
+  status: 'working' | 'waiting' | 'idle' | 'error' | 'empty'
+}
+
+/** The whole board, broadcast as `team` on every change while the setting is on. */
+export interface TeamState {
+  enabled: boolean
+  workspaces: WorkspaceView[]
+  tasks: TeamTask[]
+  comments: TeamComment[]
+  decisions: TeamDecision[]
+  notes: Record<string, WorkspaceNote[]>
+  agents: AgentView[]
+  /** Newest first, capped. */
+  activity: ActivityEvent[]
+}
+
+export interface GitCommit { sha: string; subject: string; author: string; at: number }
+
+/** GET /api/team/workspaces/:id/git — read on demand, never broadcast. */
+export interface WorkspaceGit {
+  repos: Array<{
+    repo: string
+    root: string
+    worktree: string | null
+    branch: string | null
+    baseBranch: string | null
+    ahead: number | null
+    behind: number | null
+    commits: GitCommit[]
+    uncommitted: Array<{ path: string; added: number; removed: number }>
+    pr: { url: string; state: string } | null
+    error: string | null
+  }>
+}
+
+/** Everything the user changes on the board, as one client message `{type: 'team', op}`. */
+export type TeamOp =
+  | { op: 'createWorkspace'; name: string; projectId: string | null; brief?: string }
+  | { op: 'updateWorkspace'; workspaceId: string; name?: string; brief?: string; phase?: WorkspacePhase; maxAgents?: number }
+  | { op: 'deleteWorkspace'; workspaceId: string }
+  | { op: 'attachTile'; workspaceId: string; sessionId: string }
+  | { op: 'detachTile'; workspaceId: string; sessionId: string }
+  | { op: 'setRole'; workspaceId: string; sessionId: string; role: string | null }
+  | { op: 'createTask'; workspaceId: string; title: string; description?: string; priority?: TaskPriority; role?: string | null; column?: TaskColumn }
+  | { op: 'updateTask'; taskId: string; title?: string; description?: string; priority?: TaskPriority; role?: string | null; blockedReason?: string | null }
+  | { op: 'moveTask'; taskId: string; column: TaskColumn; index: number; blockedReason?: string }
+  | { op: 'assignTask'; taskId: string; sessionId: string | null }
+  | { op: 'deleteTask'; taskId: string }
+  | { op: 'comment'; workspaceId: string; taskId: string | null; text: string }
+  | { op: 'answerDecision'; decisionId: string; answer: string }
+  | { op: 'addNote'; workspaceId: string; kind: NoteKind; text: string; taskId?: string | null }
+  | { op: 'approvePlan'; workspaceId: string }

@@ -10,6 +10,7 @@
     "./status": "./src/status.ts",
     "./keymap": "./src/keymap.ts",
     "./protocol": "./src/protocol.ts",
-    "./workflow": "./src/workflow.ts"
+    "./workflow": "./src/workflow.ts",
+    "./team": "./src/team.ts"
   }
 }

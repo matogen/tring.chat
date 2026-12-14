@@ -18,6 +18,7 @@ describe('workflow settings', () => {
     const { s } = await store()
     expect(s.get()).toEqual({
       autoMerge: true, maxActiveAgents: 8, maxChecks: 2, closeIdleAgents: true, reapOrphans: true, parkIdleMinutes: 30, parkAwayMinutes: 10, wakeAtOnce: 2,
+      superOrchestrator: false,
       multiPr: false,
       requireFreshReview: true,
       autoRestack: 'auto',
@@ -64,6 +65,14 @@ describe('workflow settings', () => {
     expect(await s.update({ maxActiveAgents: 0, maxChecks: 99 })).toMatchObject({ maxActiveAgents: 1, maxChecks: 8 })
     expect(await s.update({ maxActiveAgents: 5.4, maxChecks: 'two' })).toMatchObject({ maxActiveAgents: 5, maxChecks: 8 })
     expect(await s.update({ closeIdleAgents: false, reapOrphans: 'no' })).toMatchObject({ closeIdleAgents: false, reapOrphans: true })
+  })
+
+  it('keeps Super-Orchestrator off until it is switched on with a boolean', async () => {
+    const { s } = await store()
+    expect(s.get().superOrchestrator).toBe(false)
+    expect(await s.update({ superOrchestrator: 'yes' })).toMatchObject({ superOrchestrator: false })
+    expect(await s.update({ superOrchestrator: true })).toMatchObject({ superOrchestrator: true })
+    expect(await s.update({ superOrchestrator: 1 })).toMatchObject({ superOrchestrator: true })
   })
 
   it('ignores values of the wrong kind and keys it does not know', async () => {
