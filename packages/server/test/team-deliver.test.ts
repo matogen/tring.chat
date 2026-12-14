@@ -1,0 +1,127 @@
+import { describe, it, expect } from 'vitest'
+import type { InboxItem } from '@tring/shared/protocol'
+import type { SessionStatus } from '@tring/shared/status'
+import { Deliverer, type DeliverySession } from '../src/team/deliver.ts'
+import type { Delivery } from '../src/team/team.ts'
+
+interface Fake extends DeliverySession {
+  typed: string[]
+  tracker: { status: SessionStatus; since: number }
+}
+
+function tile(id: string, slot: number, over: Partial<Fake> = {}): Fake {
+  return { id, projectId: 'p1', slot, claude: { id: `c-${id}` }, tracker: { status: 'idle', since: 0 }, typed: [], agentUp: () => true, write() {}, ...over }
+}
+
+function rig() {
+  let now = 10_000
+  const live = new Map<string, Fake>()
+  const cards: InboxItem[] = []
+  const delivered: string[] = []
+  let orch: Fake | null = null
+  const d = new Deliverer({
+    session: (id) => live.get(id),
+    at: (projectId, slot) => [...live.values()].find((s) => s.projectId === projectId && s.slot === slot),
+    orchestrator: () => orch,
+    inbox: { list: () => cards },
+    onDelivered: (id) => delivered.push(id),
+    type: (s, text) => (s as Fake).typed.push(text),
+    now: () => now,
+  })
+  return {
+    d, live, cards, delivered,
+    add: (s: Fake) => { live.set(s.id, s); return s },
+    setOrch: (s: Fake | null) => { orch = s },
+    later: (ms: number) => { now += ms },
+  }
+}
+
+const toTile = (s: { id: string; slot: number; claude?: { id: string } | null }, text: string, extra: Partial<Delivery> = {}): Delivery => ({
+  to: { kind: 'tile', sessionId: s.id, tile: { projectId: 'p1', slot: s.slot, sessionId: s.id, claude: s.claude?.id ?? null, name: null } },
+  text, why: 'mention', workspaceId: 'w', taskId: null, ...extra,
+})
+
+describe('Deliverer', () => {
+  it('types into a free Claude tile at once, first in first out, one prompt per tick', () => {
+    const r = rig()
+    const s = r.add(tile('s1', 0))
+    r.d.enqueue(toTile(s, 'one'))
+    expect(s.typed).toEqual(['one'])
+    s.tracker = { status: 'busy', since: 10_000 }
+    r.d.enqueue(toTile(s, 'two'))
+    r.d.enqueue(toTile(s, 'three'))
+    expect(s.typed).toEqual(['one'])
+    s.tracker = { status: 'done', since: 10_000 }
+    r.later(1500)
+    r.d.tick()
+    r.d.tick()
+    expect(s.typed).toEqual(['one', 'two', 'three'])
+  })
+
+  it('waits while busy, without Claude Code, parked, exited, too soon after output, or with a dialog open', () => {
+    const r = rig()
+    const cases: Array<[string, Partial<Fake>]> = [
+      ['busy', { tracker: { status: 'busy', since: 0 } }],
+      ['shell', { claude: null }],
+      // A remembered conversation is not a running one: a crashed Claude, a resume that never came back.
+      ['crashed', { agentUp: () => false }],
+      ['parked', { parked: { id: 'x' } }],
+      ['exited', { tracker: { status: 'exited', since: 0 } }],
+      ['fresh', { tracker: { status: 'idle', since: 9_000 } }],
+    ]
+    for (const [id, over] of cases) {
+      const s = r.add(tile(id, cases.findIndex((c) => c[0] === id), over))
+      r.d.enqueue(toTile(s, 'hi'))
+      expect(s.typed, id).toEqual([])
+    }
+    const asking = r.add(tile('asking', 9))
+    r.cards.push({ id: 'c', sessionId: 'asking', kind: 'permission', createdAt: 0 })
+    r.d.enqueue(toTile(asking, 'hi'))
+    expect(asking.typed).toEqual([])
+    r.cards.splice(0)
+    r.cards.push({ id: 'r', sessionId: 'asking', kind: 'reply', createdAt: 0 })
+    r.d.tick()
+    expect(asking.typed).toEqual(['hi'])
+    // Quiet long enough now.
+    r.later(1000)
+    r.d.tick()
+    expect(r.live.get('fresh')!.typed).toEqual(['hi'])
+    expect(r.d.pending()).toHaveLength(5)
+    expect(r.live.get('crashed')!.typed).toEqual([])
+  })
+
+  it('keeps a closed tile\'s queue until it reopens in its slot with the same conversation', () => {
+    const r = rig()
+    const gone = { id: 'old', slot: 3, claude: { id: 'conv-1' } }
+    r.d.enqueue(toTile(gone, 'your task'))
+    expect(r.d.pending()).toHaveLength(1)
+    const other = r.add(tile('new-a', 3, { claude: { id: 'conv-2' } }))
+    r.d.tick()
+    expect(other.typed).toEqual([])
+    r.live.delete('new-a')
+    const back = r.add(tile('new-b', 3, { claude: { id: 'conv-1' } }))
+    r.d.tick()
+    expect(back.typed).toEqual(['your task'])
+    expect(r.d.pending()).toEqual([])
+  })
+
+  it('types into the orchestrator agent when it runs, and reports a decision answer as delivered', () => {
+    const r = rig()
+    const item: Delivery = { to: { kind: 'orchestrator' }, text: 'plan approved', why: 'plan', workspaceId: 'w', taskId: null }
+    r.d.enqueue(item)
+    const o = tile('agent', -1)
+    r.setOrch(o)
+    r.d.tick()
+    expect(o.typed).toEqual(['plan approved'])
+    const s = r.add(tile('s1', 0))
+    r.d.enqueue(toTile(s, 'answer: B', { why: 'decision', decisionId: 'd1' }))
+    expect(r.delivered).toEqual(['d1'])
+  })
+
+  it('strips keystrokes from the text before typing it', () => {
+    const r = rig()
+    const s = r.add(tile('s1', 0))
+    r.d.enqueue(toTile(s, 'hi\x1b[201~\x03 there'))
+    expect(s.typed).toEqual(['hi there'])
+  })
+})

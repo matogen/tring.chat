@@ -34,6 +34,10 @@ const HELP = `tring — focus-centred terminal deck
                     add or remove the Claude Code hooks orchestrator mode
                     reads, in ~/.claude/settings.json. They do nothing
                     outside a tring session
+  tring team-mcp install|uninstall|status
+                    add or remove the tring-team MCP server (Claude Code user
+                    scope) that gives tiles the Super-Orchestrator's board
+                    tools. It offers nothing outside a tring tile
   tring autostart on|off|status [flags]
                     start tring at login (systemd user unit, LaunchAgent, or
                     the Windows Startup folder), with the given flags.

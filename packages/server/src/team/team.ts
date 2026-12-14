@@ -1,0 +1,520 @@
+import { randomUUID } from 'node:crypto'
+import type { InboxAction, InboxItem, ProjectInfo, SessionInfo } from '@tring/shared/protocol'
+import type { Actor, AgentView, TeamState, TileRef, Workspace, WorkspaceGit } from '@tring/shared/team'
+import type { HookPayload, Timers } from '../inbox.ts'
+import { agentViews, transcriptModel, type AgentInput } from './agents.ts'
+import { apply as applyOp, type ApplyResult, type BoardOp, type BoardState } from './board.ts'
+import { discover, summarize, type Found, type TicketInput, type TilePlace } from './discover.ts'
+import { teamPlace, workspaceGit, type GitTarget } from './git.ts'
+import type { TeamStore } from './store.ts'
+
+/**
+ * The Super-Orchestrator service: the board (store.ts) plus everything the
+ * running system reports about it, as one TeamState.
+ *
+ * Recomputed shortly after anything it reads changes — tabs, a tile's
+ * status, the inbox, a ticket, git, the board — and broadcast only while
+ * Settings → Workflow → Super-Orchestrator is on. Off means off: no state but
+ * a single `enabled: false` when it is switched off, every op refused, no
+ * cards, no git reads.
+ */
+
+/** Something to type into a tile (or the orchestrator agent) when it is next idle. */
+export interface Delivery {
+  to: { kind: 'tile'; sessionId: string | null; tile: TileRef | null } | { kind: 'orchestrator' }
+  text: string
+  why: 'mention' | 'assignment' | 'decision' | 'plan'
+  workspaceId: string
+  taskId: string | null
+  /** A decision's answer: Team.delivered(decisionId) once it is typed. */
+  decisionId?: string
+}
+
+/**
+ * Where deliveries go. deliver.ts queues them per tile and types each when
+ * the tile is free (US-005); until then they go nowhere.
+ */
+export interface DeliveryQueue {
+  enqueue(d: Delivery): void
+}
+
+export const noDelivery: DeliveryQueue = { enqueue() {} }
+
+/** The slice of a Session the service reads. */
+export interface TeamSession {
+  id: string
+  projectId: string
+  slot: number
+  name: string | null
+  claude: { id: string } | null
+  agentCwd: string | null
+  cwd: string
+  promptedAt: number
+  stoppedAt: number
+  lastError?: string | null
+  transcript: string | null
+  info(): SessionInfo
+}
+
+export interface TeamDeps {
+  store: TeamStore
+  settings(): { superOrchestrator: boolean; maxAgents: number }
+  projects(): ProjectInfo[]
+  session(id: string): TeamSession | undefined
+  inbox: { list(): InboxItem[]; syncTeam(items: InboxItem[], announce?: boolean): void }
+  tickets(): TicketInput[]
+  broadcast(state: TeamState): void
+  deliver?: DeliveryQueue
+  place?(dir: string): Promise<TilePlace | null>
+  model?(transcript: string): Promise<string | null>
+  now?(): number
+  newId?(): string
+  timers?: Timers
+  debounceMs?: number
+  /** How often every tile's git place is read again. */
+  gitMs?: number
+}
+
+const realTimers: Timers = {
+  set: (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t },
+  clear: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+}
+
+/** Every refusal while Settings → Workflow → Super-Orchestrator is off. */
+export const TEAM_OFF = 'The Super-Orchestrator is off (Settings → Workflow).'
+const USER: Actor = { kind: 'user', label: 'you' }
+const SYSTEM: Actor = { kind: 'system', label: 'tring' }
+/** Comments and activity sent to screens; team.json keeps more. */
+const SENT_COMMENTS = 500
+const SENT_ACTIVITY = 500
+
+export const DECISION_CARD = 'team-decision:'
+export const PLAN_CARD = 'team-plan:'
+
+export class Team {
+  private timer: unknown = null
+  private gitTimer: ReturnType<typeof setInterval> | null = null
+  private current: TeamState | null = null
+  private sent: string | null = null
+  private wasOn = false
+  private synced = false
+  /** Something changed since `current` was computed. */
+  private stale = true
+  private found: Found[] = []
+  private agents: AgentView[] = []
+  private readonly places = new Map<string, TilePlace | null>()
+  private readonly looking = new Set<string>()
+  private readonly branches = new Map<string, string | null>()
+  private readonly models = new Map<string, string | null>()
+  private readonly now: () => number
+  private readonly newId: () => string
+  private readonly timers: Timers
+  private readonly deliver: DeliveryQueue
+
+  constructor(private readonly d: TeamDeps) {
+    this.now = d.now ?? Date.now
+    this.newId = d.newId ?? randomUUID
+    this.timers = d.timers ?? realTimers
+    this.deliver = d.deliver ?? noDelivery
+  }
+
+  get enabled(): boolean {
+    return this.d.settings().superOrchestrator
+  }
+
+  /** Reads every tile's git place every `gitMs` while on. */
+  start(): void {
+    this.gitTimer ??= setInterval(() => { void this.refreshGit() }, this.d.gitMs ?? 10_000)
+    this.gitTimer.unref?.()
+    this.changed()
+  }
+
+  stop(): void {
+    if (this.gitTimer) clearInterval(this.gitTimer)
+    this.gitTimer = null
+    if (this.timer !== null) this.timers.clear(this.timer)
+    this.timer = null
+  }
+
+  /** Something it reads changed: recomputed and broadcast shortly, once per burst. */
+  changed(): void {
+    this.stale = true
+    if (this.timer !== null) return
+    this.timer = this.timers.set(() => { this.timer = null; this.publish() }, this.d.debounceMs ?? 100)
+  }
+
+  /** The state as it stands now (a screen that just connected, a tool); null while off. */
+  state(): TeamState | null {
+    if (!this.enabled) return null
+    return this.current && !this.stale ? this.current : this.compute()
+  }
+
+  /** The board as stored (for the team tools). */
+  board(): BoardState {
+    return this.d.store.get()
+  }
+
+  /** A user's op from a screen, or a tool's. Refused while off. */
+  apply(op: BoardOp, actor: Actor): { error?: string; id?: string } {
+    const r = this.run(op, actor)
+    return r.error ? { error: r.error } : r.id ? { id: r.id } : {}
+  }
+
+  /** As apply, with the new state and its events. `deliver: false` queues nothing (the caller types it itself). */
+  run(op: BoardOp, actor: Actor, opts: { deliver?: boolean } = {}): ApplyResult {
+    const board = this.d.store.get()
+    if (!this.enabled) return { state: board, events: [], error: TEAM_OFF }
+    const found = new Map(this.found.map((f) => [f.workspace.id, f.workspace]))
+    const r = applyOp(board, op, actor, this.now(), this.newId, {
+      tile: (id) => this.tileOf(id),
+      discovered: (id) => found.get(id) ?? null,
+      maxAgents: this.d.settings().maxAgents,
+    })
+    if (r.error) return r
+    this.d.store.set(r.state)
+    if (opts.deliver !== false) this.afterApply(op, r, actor)
+    this.changed()
+    return r
+  }
+
+  /** A button on a decision or plan card (`action` message). Resolves to why nothing happened, or null. */
+  async act(itemId: string, actionId: string, text?: string): Promise<string | null> {
+    if (!this.enabled) return TEAM_OFF
+    if (itemId.startsWith(DECISION_CARD)) {
+      const id = itemId.slice(DECISION_CARD.length)
+      const x = this.d.store.get().decisions.find((y) => y.id === id)
+      if (!x || x.status !== 'open') return 'that decision is settled already'
+      const option = /^option:(\d+)$/.exec(actionId)
+      const answer = option ? x.options[Number(option[1])] : actionId === 'answer' ? text?.trim() : undefined
+      if (!answer) return actionId === 'answer' ? 'write an answer first' : 'unknown choice'
+      return this.run({ op: 'answerDecision', decisionId: x.id, answer }, USER).error ?? null
+    }
+    if (itemId.startsWith(PLAN_CARD)) {
+      const workspaceId = itemId.slice(PLAN_CARD.length)
+      if (actionId === 'approve') return this.run({ op: 'approvePlan', workspaceId }, USER).error ?? null
+      if (actionId === 'change') {
+        const want = text?.trim()
+        if (!want) return 'say what to change first'
+        const w = this.d.store.get().workspaces.find((x) => x.id === workspaceId)
+        if (!w || w.phase !== 'awaiting-approval') return 'that plan is not waiting for approval'
+        const err = this.run({ op: 'updateWorkspace', workspaceId, phase: 'planning' }, USER).error ??
+          this.run({ op: 'comment', workspaceId, taskId: null, text: `@orchestrator Change the plan: ${want}` }, USER).error
+        return err ?? null
+      }
+      return 'unknown action'
+    }
+    return 'not a Super-Orchestrator card'
+  }
+
+  /** deliver.ts typed a decision's answer into the asking tile. */
+  delivered(decisionId: string): void {
+    this.run({ op: 'markDelivered', decisionId }, SYSTEM)
+  }
+
+  /**
+   * Every hook event from a tile: a `git commit` it ran becomes activity in
+   * its workspace, and anything that may have moved it in git (a session
+   * starting, a checkout) has its place read again.
+   */
+  onHook(sessionId: string, event: string, payload?: HookPayload): void {
+    if (!this.enabled) return
+    const s = this.d.session(sessionId)
+    if (!s) return
+    const command = payload?.tool_name === 'Bash' && typeof payload.tool_input?.['command'] === 'string'
+      ? payload.tool_input['command'] as string : ''
+    if (event === 'PostToolUse' && /\bgit\b[^;&|\n]*\scommit\b/.test(command)) {
+      const msg = /\s-m\s+(?:"([^"]*)"|'([^']*)'|(\S+))/.exec(command)
+      const subject = (msg?.[1] ?? msg?.[2] ?? msg?.[3] ?? '').split('\n')[0]!.trim()
+      const workspaceId = this.workspaceOf(sessionId)
+      if (workspaceId) {
+        const actor = this.agentActor(s)
+        this.run({
+          op: 'logActivity', workspaceId, kind: 'commit', sessionId,
+          text: `${actor.label} committed${subject ? `: ${subject}` : ''}`,
+        }, actor)
+      }
+    }
+    if (event === 'SessionStart' || (event === 'PostToolUse' && /\bgit\b/.test(command))) void this.lookup(s.agentCwd ?? s.cwd, true)
+    this.changed()
+  }
+
+  /** GET /api/team/workspaces/:id/git; null for no such workspace or while off. */
+  async git(workspaceId: string): Promise<WorkspaceGit | null> {
+    if (!this.enabled) return null
+    if (!this.current || this.stale) this.compute()
+    const f = this.found.find((x) => x.workspace.id === workspaceId)
+    if (!f) return null
+    const targets = new Map<string, GitTarget>()
+    const ticket = f.workspace.ticketId ? this.d.tickets().find((t) => t.id === f.workspace.ticketId) : undefined
+    const prOf = (repo: string): GitTarget['pr'] => {
+      const r = ticket?.repos.find((x) => x.repo === repo)
+      return r?.prUrl ? { url: r.prUrl, state: r.prState ?? 'open' } : null
+    }
+    for (const r of f.workspace.repos) targets.set(r.worktree ?? r.root, { ...r, pr: prOf(r.repo) })
+    // Its tiles' own checkouts, which a manual workspace names nowhere else.
+    for (const id of f.sessionIds) {
+      const s = this.d.session(id)
+      const p = s ? this.places.get(s.agentCwd ?? s.cwd) : null
+      if (!p) continue
+      const at = p.worktree ?? p.root
+      if (![...targets.values()].some((t) => (t.worktree ?? t.root) === at)) {
+        targets.set(at, { repo: p.repo, root: p.root, branch: p.branch, worktree: p.worktree, baseBranch: p.defaultBranch, pr: prOf(p.repo) })
+      }
+    }
+    return workspaceGit([...targets.values()])
+  }
+
+  private publish(): void {
+    const on = this.enabled
+    if (!on) {
+      this.current = null
+      this.d.inbox.syncTeam([])
+      // Once, so screens that showed the board put it away.
+      if (this.wasOn) this.d.broadcast(disabled())
+      this.wasOn = false
+      this.sent = null
+      return
+    }
+    this.wasOn = true
+    const state = this.compute()
+    const text = JSON.stringify(state)
+    if (text === this.sent) return
+    this.sent = text
+    this.d.broadcast(state)
+  }
+
+  private compute(): TeamState {
+    const board = this.d.store.get()
+    const projects = this.d.projects()
+    const live: TeamSession[] = []
+    const discoverProjects = projects.map((p) => ({
+      id: p.id,
+      name: p.name,
+      sessions: p.sessions.map((i) => {
+        const s = this.d.session(i.id)
+        if (s) live.push(s)
+        const dir = s?.agentCwd ?? i.cwd
+        if (!this.places.has(dir)) void this.lookup(dir, false)
+        return { id: i.id, slot: i.slot, name: i.name, claude: s?.claude?.id ?? null, place: this.places.get(dir) ?? null }
+      }),
+    }))
+    const settings = this.d.settings()
+    this.found = discover({
+      projects: discoverProjects, tickets: this.d.tickets(), stored: board.workspaces, now: this.now(), maxAgents: settings.maxAgents,
+    })
+    const workspaceOf = new Map<string, Workspace>()
+    for (const f of this.found) for (const id of f.sessionIds) if (!workspaceOf.has(id)) workspaceOf.set(id, f.workspace)
+    const names = new Map(projects.map((p) => [p.id, p.name]))
+    const inputs: AgentInput[] = live.map((s) => {
+      const place = this.places.get(s.agentCwd ?? s.cwd) ?? null
+      if (s.transcript && !this.models.has(s.transcript)) void this.readModel(s.transcript)
+      return {
+        info: s.info(), projectName: names.get(s.projectId) ?? '', claude: !!s.claude, claudeId: s.claude?.id ?? null,
+        promptedAt: s.promptedAt, stoppedAt: s.stoppedAt, lastError: s.lastError ?? null,
+        cwd: s.agentCwd ?? s.cwd, repo: place?.repo ?? null, branch: place?.branch ?? null,
+        model: s.transcript ? this.models.get(s.transcript) ?? null : null,
+      }
+    })
+    const items = this.d.inbox.list()
+    this.agents = agentViews(inputs, items, { workspaceOf, tasks: board.tasks, decisions: board.decisions })
+    // Not announced the first time: those cards buzzed a phone before a restart.
+    this.d.inbox.syncTeam(this.cards(board), this.synced)
+    this.synced = true
+    const comments = new Map<string, number>()
+    const sentComments = board.comments.slice().reverse().filter((c) => {
+      const n = comments.get(c.workspaceId) ?? 0
+      comments.set(c.workspaceId, n + 1)
+      return n < SENT_COMMENTS
+    }).reverse()
+    this.stale = false
+    this.current = {
+      enabled: true,
+      workspaces: summarize(this.found, board.tasks, board.decisions, this.agents),
+      tasks: board.tasks,
+      comments: sentComments,
+      decisions: board.decisions,
+      notes: board.notes,
+      agents: this.agents,
+      activity: board.activity.slice(0, SENT_ACTIVITY),
+    }
+    return this.current
+  }
+
+  /** Decision and plan cards for the inbox, derived from the board like a ticket's cards. */
+  private cards(board: BoardState): InboxItem[] {
+    const name = (id: string): string => board.workspaces.find((w) => w.id === id)?.name ?? 'workspace'
+    const items: InboxItem[] = []
+    for (const x of board.decisions) {
+      if (x.status !== 'open') continue
+      const task = x.taskId ? board.tasks.find((t) => t.id === x.taskId) : undefined
+      const actions: InboxAction[] = [
+        ...x.options.map((o, i): InboxAction => ({ id: `option:${i}`, label: o })),
+        { id: 'answer', label: 'Answer…', needsText: true, ...(x.options.length ? {} : { primary: true }) },
+      ]
+      items.push({
+        id: `${DECISION_CARD}${x.id}`, sessionId: '', kind: 'decision', createdAt: x.createdAt,
+        title: `Decision · ${name(x.workspaceId)}${task ? ` · ${task.key} ${task.title}` : ''}`,
+        message: `**${x.askedBy.label}** asks:\n\n${x.question}${x.context ? `\n\n${x.context}` : ''}`,
+        actions,
+      })
+    }
+    for (const w of board.workspaces) {
+      if (w.phase !== 'awaiting-approval') continue
+      const tasks = board.tasks.filter((t) => t.workspaceId === w.id && t.column === 'backlog').sort((a, b) => a.order - b.order)
+      items.push({
+        id: `${PLAN_CARD}${w.id}`, sessionId: '', kind: 'team', createdAt: w.updatedAt,
+        title: `Approve plan · ${w.name}`,
+        message: [w.brief.trim(), tasks.map((t) => `- **${t.key}** ${t.title}${t.role ? ` (${t.role})` : ''}`).join('\n')].filter(Boolean).join('\n\n'),
+        actions: [
+          { id: 'approve', label: 'Approve plan', primary: true },
+          { id: 'change', label: 'Change…', needsText: true },
+        ],
+      })
+    }
+    return items
+  }
+
+  /** Mentions, assignments and answers, handed to the delivery queue. */
+  private afterApply(op: BoardOp, r: ApplyResult, actor: Actor): void {
+    const board = r.state
+    if (op.op === 'comment') {
+      const c = board.comments.find((x) => x.id === r.id)
+      for (const to of c ? this.mentioned(c.workspaceId, c.mentions, actor) : []) {
+        this.deliver.enqueue({ to, why: 'mention', workspaceId: c!.workspaceId, taskId: c!.taskId, text: `[tring team] ${actor.label} mentioned you: ${c!.text}` })
+      }
+    }
+    if (op.op === 'answerDecision') {
+      const x = board.decisions.find((y) => y.id === op.decisionId)
+      if (!x) return
+      const task = x.taskId ? board.tasks.find((t) => t.id === x.taskId) : undefined
+      const text = `[tring team] Your decision${task ? ` on ${task.key}` : ''} was answered.\nQuestion: ${x.question}\nAnswer: ${x.answer ?? ''}`
+      const to: Delivery['to'] = x.askedBy.kind === 'agent'
+        ? { kind: 'tile', sessionId: x.askedBy.sessionId ?? null, tile: x.askedBy.sessionId ? this.tileOf(x.askedBy.sessionId) : null }
+        : { kind: 'orchestrator' }
+      this.deliver.enqueue({ to, why: 'decision', workspaceId: x.workspaceId, taskId: x.taskId, decisionId: x.id, text })
+    }
+    if (op.op === 'assignTask' && op.sessionId && actor.sessionId !== op.sessionId) {
+      const t = board.tasks.find((x) => x.id === op.taskId)
+      if (t) {
+        this.deliver.enqueue({
+          to: { kind: 'tile', sessionId: op.sessionId, tile: t.assignee }, why: 'assignment', workspaceId: t.workspaceId, taskId: t.id,
+          text: `[tring team] ${actor.label} assigned you ${t.key}: ${t.title}. Call team_context, then get_task ${t.key}.`,
+        })
+      }
+    }
+    if (op.op === 'approvePlan') {
+      const w = board.workspaces.find((x) => x.id === op.workspaceId)
+      if (w) this.deliver.enqueue({ to: { kind: 'orchestrator' }, why: 'plan', workspaceId: w.id, taskId: null, text: `[tring team] The plan for ${w.name} is approved: assign its tasks.` })
+    }
+  }
+
+  /** Who `@names` reach in a workspace: roles, `slot-N`, tile names, the orchestrator. Never the author. */
+  private mentioned(workspaceId: string, mentions: string[], author: Actor): Delivery['to'][] {
+    const f = this.found.find((x) => x.workspace.id === workspaceId)
+    const mine = this.agents.filter((a) => f?.sessionIds.includes(a.sessionId))
+    const out = new Map<string, Delivery['to']>()
+    for (const m of mentions) {
+      if (m === 'user' || m === 'you') continue
+      if (m === 'orchestrator') { out.set('orchestrator', { kind: 'orchestrator' }); continue }
+      const slot = /^slot-(\d+)$/.exec(m)
+      for (const a of mine) {
+        const hit = slot ? a.slot === Number(slot[1]) : a.role === m || (a.name !== null && slug(a.name) === m)
+        if (!hit || a.sessionId === author.sessionId) continue
+        out.set(a.sessionId, { kind: 'tile', sessionId: a.sessionId, tile: this.tileOf(a.sessionId) })
+      }
+    }
+    return [...out.values()]
+  }
+
+  /** The workspace a live tile is in, or null. */
+  workspaceOf(sessionId: string): string | null {
+    if (!this.current || this.stale) this.compute()
+    return this.found.find((f) => f.sessionIds.includes(sessionId))?.workspace.id ?? null
+  }
+
+  private tileOf(sessionId: string): TileRef | null {
+    const s = this.d.session(sessionId)
+    return s ? { projectId: s.projectId, slot: s.slot, sessionId: s.id, claude: s.claude?.id ?? null, name: s.name } : null
+  }
+
+  private agentActor(s: TeamSession): Actor {
+    return { kind: 'agent', sessionId: s.id, label: s.name ?? `slot ${s.slot}` }
+  }
+
+  /** Reads a directory's git place in the background; `force` reads one already cached. */
+  private async lookup(dir: string, force: boolean): Promise<void> {
+    if (!this.enabled || this.looking.has(dir) || (!force && this.places.has(dir))) return
+    this.looking.add(dir)
+    try {
+      const p = await (this.d.place ?? teamPlace)(dir).catch(() => null)
+      const before = this.places.get(dir)
+      this.places.set(dir, p)
+      if (JSON.stringify(before) !== JSON.stringify(p)) this.changed()
+    } finally {
+      this.looking.delete(dir)
+    }
+  }
+
+  private async readModel(file: string): Promise<void> {
+    const m = await (this.d.model ?? transcriptModel)(file).catch(() => null)
+    const before = this.models.get(file)
+    this.models.set(file, m)
+    if (before !== m) this.changed()
+  }
+
+  /** Every tile's place read again; a tile whose branch moved since the last read says so in its workspace. */
+  async refreshGit(): Promise<void> {
+    if (!this.enabled) return
+    const sessions = this.d.projects().flatMap((p) => p.sessions).map((i) => this.d.session(i.id)).filter((s): s is TeamSession => !!s)
+    const dirs = [...new Set(sessions.map((s) => s.agentCwd ?? s.cwd))]
+    // The workspace each tile was in before the read: a tile that moved branch says so where it was.
+    const was = new Map(sessions.map((s) => [s.id, this.workspaceOf(s.id)]))
+    await Promise.all(dirs.map((dir) => this.lookup(dir, true)))
+    for (const s of sessions) {
+      if (s.transcript) void this.readModel(s.transcript)
+      const p = this.places.get(s.agentCwd ?? s.cwd)
+      const branch = p ? `${p.repo}|${p.branch ?? ''}` : null
+      const before = this.branches.get(s.id)
+      this.branches.set(s.id, branch)
+      if (before === undefined || before === branch || !p || !before) continue
+      if (before.split('|')[0] !== p.repo) continue
+      const workspaceId = was.get(s.id)
+      if (!workspaceId) continue
+      this.run({
+        op: 'logActivity', workspaceId, kind: 'branch-changed', sessionId: s.id,
+        text: `${this.agentActor(s).label} moved from ${before.split('|')[1] || 'a detached HEAD'} to ${p.branch ?? 'a detached HEAD'}`,
+      }, SYSTEM)
+    }
+    // Tiles that are gone.
+    for (const id of [...this.branches.keys()]) if (!sessions.some((s) => s.id === id)) this.branches.delete(id)
+  }
+}
+
+/** The one state sent when the setting is switched off. */
+export function disabled(): TeamState {
+  return { enabled: false, workspaces: [], tasks: [], comments: [], decisions: [], notes: {}, agents: [], activity: [] }
+}
+
+/** A tile name as a mention: "Payments API" → "payments-api". */
+export function slug(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '')
+}
+
+/** The ticket store's tickets and views, as discovery reads them. */
+export function ticketInputs(
+  tickets: Array<{ id: string; key: string | null; localKey: string; title: string; text: string; projectId: string | null; archived?: boolean; repos: Array<{ id: string; root: string; baseBranch: string }> }>,
+  views: Array<{ id: string; repos: Array<{ id: string; combined: { prUrl: string | null; status: string } | null; prs: Array<{ prUrl: string | null; status: string }> }> }>,
+): TicketInput[] {
+  return tickets.filter((t) => !t.archived).map((t) => {
+    const view = views.find((v) => v.id === t.id)
+    return {
+      id: t.id, key: t.key, localKey: t.localKey, title: t.title, text: t.text, projectId: t.projectId,
+      repos: t.repos.map((r) => {
+        const rv = view?.repos.find((x) => x.id === r.id)
+        const pr = rv?.combined?.prUrl ? rv.combined : rv?.prs.find((p) => p.prUrl) ?? null
+        return { repo: r.id, root: r.root, baseBranch: r.baseBranch, prUrl: pr?.prUrl ?? null, prState: pr?.status ?? null }
+      }),
+    }
+  })
+}
+

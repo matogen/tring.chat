@@ -150,6 +150,8 @@ export class Session {
   agentCwd: string | null = null
   /** The conversation's transcript (`transcript_path` in every hook); null until one reports. */
   transcript: string | null = null
+  /** Its last tool failure (PostToolUseFailure hook), in words; null again once a prompt goes in. */
+  lastError: string | null = null
 
   readonly tracker: ActivityTracker
 
@@ -492,6 +494,11 @@ export class Session {
     this.wakeTimer = null
     if (this.disposed) return
     for (const type of queue) type()
+  }
+
+  /** A tool failed (hook-route.ts); null clears it. */
+  failed(error: string | null): void {
+    this.lastError = error
   }
 
   /** Where the running conversation is recorded. Only an absolute .jsonl is kept. */

@@ -5,7 +5,7 @@ import { gitDiff } from './git-diff.ts'
 import {
   defaultWorktreePath, normal, realGit, repoName, samePath, type GitOps, type GitPlace, type Worktree,
 } from './git-worktrees.ts'
-import { cleanPrompt, submitPrompt, typePrompt } from './type-prompt.ts'
+import { cleanPrompt, submitPrompt, typeBlock, typePrompt } from './type-prompt.ts'
 import { findTranscript, readTranscript, type Transcript, type Turn } from './transcript.ts'
 import { defaultTranscriptDir } from './usage.ts'
 
@@ -90,6 +90,16 @@ export interface ToolDeps {
   submitTiming?: Partial<import('./type-prompt.ts').SubmitTiming>
   /** The multi-PR workflow (workflow/runner.ts); its tools are listed only while it is switched on. */
   workflow?: WorkflowTools | null
+  /** The Super-Orchestrator's team flow (team/orchestrate.ts); listed only while it is switched on. */
+  team?: TeamFlowTools | null
+}
+
+/** What the orchestrator's workspace and board tools call. */
+export interface TeamFlowTools {
+  enabled(): boolean
+  tools(): ToolDef[]
+  has(name: string): boolean
+  call(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string>
 }
 
 /** A tile saved before a restart, in a project that has not been opened since. */
@@ -381,10 +391,12 @@ export class OrchestratorTools {
 
   /** The tools to offer: the ticket tools only while the workflow is on, so off means off. */
   list(): ToolDef[] {
-    return this.d.workflow?.enabled() ? [...TOOLS, ...TICKET_TOOLS] : TOOLS
+    const base = this.d.workflow?.enabled() ? [...TOOLS, ...TICKET_TOOLS] : TOOLS
+    return this.d.team?.enabled() ? [...base, ...this.d.team.tools()] : base
   }
 
   async call(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+    if (this.d.team?.has(name)) return this.d.team.call(name, args, signal)
     const wf = this.d.workflow
     if (TICKET_TOOLS.some((t) => t.name === name)) {
       if (!wf?.enabled()) throw new ToolError('the multi-PR workflow is off (Settings → Workflow)')
@@ -808,18 +820,19 @@ export class OrchestratorTools {
 
   /** Why this tile cannot take a prompt now, or null when it can. */
   private refusal(s: ToolSession): string | null {
-    if (s.tracker.status === 'exited') return `${this.label(s)} has exited`
+    const waiting = this.waiting(s)
+    const block = typeBlock(s, waiting)
+    if (block === 'exited') return `${this.label(s)} has exited`
     const ticket = this.d.workflow?.ticketOf(s.id) ?? null
     if (ticket) {
       return `${this.label(s)} is managed by ticket ${ticket}. Use ticket_action with action "tell" to pass it a message; ` +
         'its work is sequenced by the ticket, not by prompts.'
     }
-    if (!s.claude) {
+    if (block === 'no-agent') {
       return `${this.label(s)} is not running Claude Code (or tring's hooks are not installed, so it cannot tell). ` +
         'send_prompt only talks to agents; use create_session to start one.'
     }
-    const waiting = this.waiting(s)
-    if (waiting.length) {
+    if (block === 'dialog') {
       return `${this.label(s)} is waiting on the user (${waiting.map(summary).join('; ')}). ` +
         'Ask the user to answer it in the inbox first; typing now would land in that dialog.'
     }
@@ -870,11 +883,19 @@ export class OrchestratorTools {
       `Use wait_for with "${s.id}" for the answer.`
   }
 
+  /** Types `text` into a tile once its Claude Code is ready, as create_session's first prompt is. False when it never was. */
+  async promptWhenReady(s: ToolSession, text: string, signal?: AbortSignal): Promise<boolean> {
+    const prompt = cleanPrompt(text)
+    if (!prompt || !await this.ready(s, signal)) return false
+    this.deliver(s, prompt)
+    return true
+  }
+
   /**
    * The worktree for `branch`: the one it is already checked out in, or a new
    * one. Returns the directory to start in, and what was done, in words.
    */
-  private async worktreeFor(repoDir: string, args: Record<string, unknown>): Promise<{ dir: string; note: string }> {
+  async worktreeFor(repoDir: string, args: Record<string, unknown>): Promise<{ dir: string; note: string }> {
     const branch = str(args['branch'])!
     const git = this.git
     const place = await git.place(repoDir)

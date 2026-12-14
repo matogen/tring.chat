@@ -21,6 +21,28 @@ export function cleanPrompt(text: string): string {
     .trimEnd()
 }
 
+/** The slice of a tile `typeBlock` reads. */
+export interface PromptTarget {
+  /** The conversation it would reopen: not proof Claude Code is running. */
+  claude: unknown
+  tracker: { status: string }
+  /** Claude Code is running there now (Session.agentUp); absent on a stub, which counts as up. */
+  agentUp?(): boolean
+}
+
+/**
+ * Why an agent's words must not be typed into this tile now, or null when
+ * they may: they would land in a shell as a command (no Claude Code running,
+ * whatever conversation the tile remembers), or in a permission prompt or
+ * question as a choice. One rule for send_prompt and team deliveries alike.
+ */
+export function typeBlock(s: PromptTarget, cards: ReadonlyArray<{ kind: string }>): 'exited' | 'no-agent' | 'dialog' | null {
+  if (s.tracker.status === 'exited') return 'exited'
+  if (!s.claude || s.agentUp?.() === false) return 'no-agent'
+  if (cards.some((c) => c.kind === 'permission' || c.kind === 'question')) return 'dialog'
+  return null
+}
+
 /**
  * A tile whose Claude Code sleeps (Session.whenUp) is brought back first, and
  * the prompt typed once it is up: into a sleeping tile it would be lost.

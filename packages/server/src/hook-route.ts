@@ -17,6 +17,8 @@ export interface HookSession {
   agentAt?(dir: string | null): void
   /** Where its conversation is recorded (hook `transcript_path`). */
   transcriptAt?(file: string): void
+  /** A tool failed with this error (PostToolUseFailure); null once a new prompt goes in. */
+  failed?(error: string | null): void
 }
 
 /**
@@ -144,6 +146,7 @@ export function routeHook(req: HookRequest): Promise<Record<string, unknown> | n
     // were asking has been dealt with there.
     case 'UserPromptSubmit':
       session.prompted?.()
+      session.failed?.(null)
       inbox.dropSession(session.id)
       return Promise.resolve(null)
 
@@ -152,12 +155,21 @@ export function routeHook(req: HookRequest): Promise<Record<string, unknown> | n
     // parallel, and another tool finishing says nothing about this one.
     case 'PostToolUse':
     case 'PostToolUseFailure':
+      // Kept for the Super-Orchestrator's agent view until the next prompt.
+      if (event === 'PostToolUseFailure') session.failed?.(failure(tool, payload.error))
       inbox.drop((i) =>
         i.sessionId === session.id && i.kind === 'permission' &&
         i.tool === tool && sameInput(i.input, input))
       return Promise.resolve(null)
   }
   return Promise.resolve(null)
+}
+
+/** A tool failure in one line, for an agent's error: the tool and its error's first line, cut short. */
+function failure(tool: string | undefined, error: unknown): string {
+  const first = typeof error === 'string' ? error.trim().split(/\r?\n/)[0]!.trim() : ''
+  const line = first.length > 200 ? `${first.slice(0, 199)}…` : first
+  return `${tool ?? 'a tool'} failed${line ? `: ${line}` : ''}`
 }
 
 function hold(

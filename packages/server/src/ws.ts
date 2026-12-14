@@ -9,8 +9,10 @@ import type { Inbox } from './inbox.ts'
 import type { AutoAnswerer } from './auto-answer.ts'
 import type { OrchestratorAgent } from './orchestrator-agent.ts'
 import type { TicketView } from '@tring/shared/workflow'
+import type { Actor, TeamOp, TeamState } from '@tring/shared/team'
 import { cleanPrompt, typePrompt } from './type-prompt.ts'
 import { SizeOwners } from './size-owner.ts'
+import { TEAM_OPS } from './team/board.ts'
 
 export interface HubOptions {
   pm: ProjectManager
@@ -29,6 +31,13 @@ export interface HubOptions {
     /** Leaves a ticket's card out of the inbox; the ticket itself is untouched (WorkflowRunner.dismiss). */
     dismiss?(ticketId: string, cardId: string): Promise<string | null>
     ticketViews(): TicketView[]
+  } | null
+  /** The Super-Orchestrator (team/team.ts): its board ops and its cards' buttons. */
+  team?: {
+    /** Null while the setting is off: nothing is sent. */
+    state(): TeamState | null
+    apply(op: TeamOp, actor: Actor): { error?: string }
+    act(itemId: string, actionId: string, text?: string): Promise<string | null>
   } | null
 }
 
@@ -49,6 +58,12 @@ function validSize(cols: unknown, rows: unknown): { cols: number; rows: number }
   const ok = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= 2000
   return ok(cols) && ok(rows) ? { cols, rows } : null
 }
+
+/** Cards derived from a ticket or the team board, which belong to no tile (sessionId ''). */
+const BOARD_CARDS = new Set(['workflow', 'feature', 'decision', 'team'])
+
+/** Who a board change from a screen is by. */
+const USER: Actor = { kind: 'user', label: 'you' }
 
 /** How long a presence message counts for; the browser repeats it every minute. */
 const PRESENCE_MS = 90_000
@@ -78,7 +93,7 @@ export class Hub {
       // ticket's cards: they belong to no tile (sessionId ''), and go when
       // the ticket moves on (Inbox.syncWorkflow). Dropped here, every tab
       // switch took the plan card away until the ticket next changed.
-      opts.inbox?.drop((i) => i.kind !== 'workflow' && i.kind !== 'feature' && !pm.findSession(i.sessionId))
+      opts.inbox?.drop((i) => !BOARD_CARDS.has(i.kind) && !pm.findSession(i.sessionId))
       for (const id of opts.inbox?.settlingSessions() ?? []) if (!pm.findSession(id)) opts.inbox?.cancelReply(id)
       this.broadcastState()
     }
@@ -174,6 +189,8 @@ export class Hub {
       if (this.opts.inbox) this.send(c, { type: 'inbox', items: this.opts.inbox.list() })
       if (this.opts.auto) this.send(c, this.autoMessage(this.opts.auto))
       if (this.opts.agent) this.send(c, { type: 'agent', agent: this.opts.agent.info() })
+      const team = this.opts.team?.state()
+      if (team) this.send(c, { type: 'team', state: team })
       return
     }
     if (!c.authed) return this.send(c, { type: 'error', message: 'expected hello' })
@@ -281,6 +298,12 @@ export class Hub {
         break
       case 'action': {
         const item = this.opts.inbox?.get(msg.itemId)
+        if ((item?.kind === 'decision' || item?.kind === 'team') && this.opts.team && typeof msg.actionId === 'string') {
+          void this.opts.team.act(item.id, msg.actionId, typeof msg.text === 'string' ? msg.text : undefined).then((notice) => {
+            if (notice) this.send(c, { type: 'error', message: notice })
+          }, (err: Error) => this.send(c, { type: 'error', message: err.message }))
+          break
+        }
         const wf = this.opts.workflow
         if (!item?.ticketId || !wf || typeof msg.actionId !== 'string') break
         const text = typeof msg.text === 'string' ? msg.text : undefined
@@ -306,6 +329,8 @@ export class Hub {
           if (msg.decision === 'terminal' && item.ticketId) void this.opts.workflow?.dismiss?.(item.ticketId, item.id)
           break
         }
+        // The board's cards are settled by their buttons, never dismissed into a tile.
+        if (item.kind === 'decision' || item.kind === 'team') break
         if (msg.decision !== 'allow' && msg.decision !== 'deny' && msg.decision !== 'terminal') break
         // A reply card can only be dismissed; its answer is typed, via `reply`.
         if (item.kind === 'reply' && msg.decision !== 'terminal') break
@@ -333,6 +358,15 @@ export class Hub {
         if (s.tracker.status === 'busy') { refuse('busy'); break }
         if (s.tracker.status === 'exited') { refuse('exited'); break }
         typePrompt(s, `[voice] ${text}`)
+        break
+      }
+      case 'team': {
+        const team = this.opts.team
+        if (!team) { this.send(c, { type: 'error', message: 'the Super-Orchestrator is not available' }); break }
+        const op = msg.op as TeamOp | undefined
+        if (!op || typeof op !== 'object' || !TEAM_OPS.has(op.op)) { this.send(c, { type: 'error', message: 'malformed team op' }); break }
+        const r = team.apply(op, USER)
+        if (r.error) this.send(c, { type: 'error', message: r.error })
         break
       }
       case 'autoAnswer':
@@ -483,6 +517,11 @@ export class Hub {
 
   private broadcastState(): void {
     for (const c of this.clients) if (c.authed) this.sendState(c)
+  }
+
+  /** The Super-Orchestrator board changed (team/team.ts decides when, and only while it is on). */
+  broadcastTeam(state: TeamState): void {
+    this.broadcast({ type: 'team', state })
   }
 
   /** The orchestrator agent stopped with these words; a voice call reads them out. */

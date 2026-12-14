@@ -59,6 +59,8 @@ export interface HookPayload {
   session_crons?: SessionCron[]
   /** SubagentStop: which subagent. */
   agent_id?: string
+  /** PostToolUseFailure: what went wrong. */
+  error?: string
 }
 
 /** Timers, so tests can run the settle delay by hand. */
@@ -150,10 +152,19 @@ export class Inbox {
    * `announce` false for the first sync after a restart: those were announced before it.
    */
   syncWorkflow(items: InboxItem[], announce = true): void {
+    this.sync(['workflow', 'feature'], items, announce)
+  }
+
+  /** The Super-Orchestrator's decision and plan cards, kept to `items` the same way (team/team.ts). */
+  syncTeam(items: InboxItem[], announce = true): void {
+    this.sync(['decision', 'team'], items, announce)
+  }
+
+  private sync(kinds: InboxItem['kind'][], items: InboxItem[], announce: boolean): void {
     const want = new Map(items.map((i) => [i.id, i]))
     let changed = false
     for (const [id, e] of this.entries) {
-      if (e.item.kind !== 'workflow' && e.item.kind !== 'feature') continue
+      if (!kinds.includes(e.item.kind)) continue
       if (!want.has(id)) { this.entries.delete(id); changed = true }
     }
     const added: InboxItem[] = []

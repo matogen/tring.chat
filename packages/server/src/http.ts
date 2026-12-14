@@ -22,6 +22,7 @@ import { claudeConversation } from './session.ts'
 import type { PushApi } from './push-api.ts'
 import { isModel, type ModelId, type WhisperStatus } from './whisper.ts'
 import { isPiperVoice, MAX_TEXT, type PiperVoice, type SpeechStatus } from './speech.ts'
+import type { WorkspaceGit } from '@tring/shared/team'
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -86,6 +87,20 @@ export interface HttpOptions {
   forges?: () => { bitbucket: boolean; file: string }
   /** Settings' "Bitbucket: connected as …": who the token is (never the token). */
   forgeCheck?: () => Promise<{ bitbucket: { user: string; from: string } | { error: string } }>
+  /** The Super-Orchestrator (team/team.ts). Null answers 503. */
+  team?: {
+    /** A workspace's git, read now; null for no such workspace or while the setting is off. */
+    git(workspaceId: string): Promise<WorkspaceGit | null>
+    /** A tile's board tools (`tring-mcp --api team`, header x-tring-session); none while off or for an unknown session. */
+    tools?(sessionId: string | null): ToolDef[]
+    call?(sessionId: string | null, name: string, args: Record<string, unknown>): string | Promise<string>
+    /** The `tring-team` MCP server in Claude Code's user scope (team/mcp-install.ts). */
+    mcp?: {
+      status(): Promise<{ installed: boolean; error: string | null }>
+      install(): Promise<{ installed: boolean; error: string | null }>
+      uninstall(): Promise<{ installed: boolean; error: string | null }>
+    }
+  } | null
 }
 
 /**
@@ -118,6 +133,13 @@ export interface SpeechApi {
 
 /** About eight minutes of 16 kHz mono speech: a dictated prompt, never a recording session. */
 const MAX_AUDIO_BYTES = 16 * 2 ** 20
+
+/** A request header as one string; null when absent or empty. */
+function headerOf(req: IncomingMessage, name: string): string | null {
+  const v = req.headers[name]
+  const s = Array.isArray(v) ? v[0] : v
+  return s?.trim() || null
+}
 
 /** No response leaves without the header block — a 404 is framable too. */
 const head = (res: ServerResponse, code: number, type: string): void => {
@@ -475,6 +497,60 @@ export function createHandler(opts: HttpOptions) {
       } catch (err) {
         return json(res, 404, { error: (err as Error).message })
       }
+    }
+
+    /**
+     * A tile's Super-Orchestrator tools, relayed by its `tring-team` MCP
+     * server. Behind the daemon's token, which every tile already holds; the
+     * header only says which tile is asking, and an unknown one gets nothing.
+     */
+    if (url.pathname === '/api/team/tools' && req.method === 'GET') {
+      const session = headerOf(req, 'x-tring-session')
+      return json(res, 200, { tools: opts.team?.tools?.(session) ?? [] })
+    }
+    if (url.pathname === '/api/team/call' && req.method === 'POST') {
+      const team = opts.team
+      if (!team?.call) return json(res, 503, { error: 'the Super-Orchestrator is not available' })
+      const raw = await readBody(req)
+      if (raw === null) return tooLarge(req, res, 'body too large')
+      let body: { name?: unknown; arguments?: unknown }
+      try {
+        body = JSON.parse(raw || '{}') as typeof body
+      } catch {
+        return json(res, 400, { error: 'malformed body' })
+      }
+      if (typeof body.name !== 'string') return json(res, 400, { error: 'name is required' })
+      const args = (body.arguments && typeof body.arguments === 'object' ? body.arguments : {}) as Record<string, unknown>
+      try {
+        return json(res, 200, { text: await team.call(headerOf(req, 'x-tring-session'), body.name, args), isError: false })
+      } catch (err) {
+        if (err instanceof ToolError) return json(res, 200, { text: err.message, isError: true })
+        return json(res, 200, { text: `tring could not do that: ${(err as Error).message}`, isError: true })
+      }
+    }
+
+    /** Settings → Workflow's tring-team MCP: its status, and installing or removing it. */
+    if (url.pathname === '/api/team/mcp') {
+      const mcp = opts.team?.mcp
+      if (!mcp) return json(res, 503, { error: 'not available' })
+      if (req.method === 'GET') return json(res, 200, await mcp.status())
+      if (req.method === 'POST') {
+        const raw = await readBody(req)
+        if (raw === null) return tooLarge(req, res, 'body too large')
+        let body: { action?: unknown }
+        try { body = JSON.parse(raw || '{}') as typeof body } catch { return json(res, 400, { error: 'malformed body' }) }
+        if (body.action !== 'install' && body.action !== 'uninstall') return json(res, 400, { error: 'action must be install or uninstall' })
+        const st = body.action === 'install' ? await mcp.install() : await mcp.uninstall()
+        return st.error ? json(res, 500, { error: st.error, installed: st.installed }) : json(res, 200, st)
+      }
+    }
+
+    /** A Super-Orchestrator workspace's branch, commits and changes, read when its Context view asks. */
+    const teamGit = url.pathname.match(/^\/api\/team\/workspaces\/([^/]+)\/git$/)
+    if (teamGit && req.method === 'GET') {
+      if (!opts.team) return json(res, 503, { error: 'the Super-Orchestrator is not available' })
+      const got = await opts.team.git(decodeURIComponent(teamGit[1]!))
+      return got ? json(res, 200, got) : json(res, 404, { error: 'no such workspace, or the Super-Orchestrator is off' })
     }
 
     if (url.pathname === '/api/workflow/forges/check' && req.method === 'GET') {

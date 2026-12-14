@@ -25,6 +25,16 @@ export const PRE_ALLOWED = ['list_sessions', 'list_worktrees', 'find_work', 'ses
 export const TICKET_PRE_ALLOWED = ['list_tickets', 'ticket_status'].map((t) => `mcp__tring__${t}`)
 
 /**
+ * With the Super-Orchestrator on: reading workspaces and talking on their
+ * boards. Starting a workspace and opening agents (start_workspace,
+ * assign_task) still ask, as create_session does.
+ */
+export const TEAM_PRE_ALLOWED = [
+  'list_workspaces', 'workspace_context', 'list_tasks', 'get_task', 'comment', 'answer_comment', 'add_note',
+  'propose_plan', 'create_task', 'update_task',
+].map((t) => `mcp__tring__${t}`)
+
+/**
  * The orchestrator allocates work and looks things up. It never does the work:
  * caught testing in the browser itself after "use the browser to test", in
  * auto mode, where nothing asked first. Instructions alone did not hold, so
@@ -66,6 +76,8 @@ export interface AgentOptions {
   spawn?: (opts: ConstructorParameters<typeof Session>[0]) => Session
   /** Whether the multi-PR workflow is on: its instructions and tools are added only then. */
   multiPr?: () => boolean
+  /** Whether the Super-Orchestrator is on: the same for its team flow. */
+  superOrchestrator?: () => boolean
 }
 
 interface Saved {
@@ -246,8 +258,9 @@ export class OrchestratorAgent {
     }
     await writeFile(path.join(dir, 'tring-mcp.json'), JSON.stringify(mcp, null, 2) + '\n', 'utf8')
     const multiPr = this.opts.multiPr?.() ?? false
-    await writeFile(path.join(dir, '.claude', 'settings.json'), JSON.stringify(workspaceSettings(multiPr), null, 2) + '\n', 'utf8')
-    await writeFile(path.join(dir, 'TRING.md'), multiPr ? INSTRUCTIONS + TICKET_INSTRUCTIONS : INSTRUCTIONS, 'utf8')
+    const team = this.opts.superOrchestrator?.() ?? false
+    await writeFile(path.join(dir, '.claude', 'settings.json'), JSON.stringify(workspaceSettings(multiPr, team), null, 2) + '\n', 'utf8')
+    await writeFile(path.join(dir, 'TRING.md'), INSTRUCTIONS + (multiPr ? TICKET_INSTRUCTIONS : '') + (team ? TEAM_INSTRUCTIONS : ''), 'utf8')
     const claudeMd = path.join(dir, 'CLAUDE.md')
     try {
       await access(claudeMd)
@@ -262,9 +275,42 @@ export class OrchestratorAgent {
  * a global auto mode (project settings win over user settings), so anything
  * neither allowed here nor in the user's settings.local.json asks first.
  */
-export function workspaceSettings(multiPr = false): Record<string, unknown> {
-  return { permissions: { defaultMode: 'default', allow: multiPr ? [...PRE_ALLOWED, ...TICKET_PRE_ALLOWED] : PRE_ALLOWED, deny: DENIED } }
+export function workspaceSettings(multiPr = false, team = false): Record<string, unknown> {
+  const allow = [...PRE_ALLOWED, ...(multiPr ? TICKET_PRE_ALLOWED : []), ...(team ? TEAM_PRE_ALLOWED : [])]
+  return { permissions: { defaultMode: 'default', allow, deny: DENIED } }
 }
+
+/** Added to TRING.md while the Super-Orchestrator is on. */
+export const TEAM_INSTRUCTIONS = `
+## Super-Orchestrator: running a ticket as a team (on)
+
+When the user gives you a ticket to run as a team (or a feature to build that
+way), it gets a workspace of its own: a tab, one feature branch and worktree
+per repository, a task board, and agents that each take a role.
+
+1. Get the ticket's text (the lookups the user allows, or ask them to paste
+   it) and the local repositories it touches. Never search the disk.
+2. \`start_workspace\` with its name, key, full text as the brief, and the
+   repositories. The user approves it, as with create_session.
+3. \`propose_plan\`: small tasks, each with a role (architect, researcher,
+   developer, tester, code-reviewer, security-reviewer, or another label).
+   The user approves the plan once, on an "Approve plan" card. Assign nothing
+   before that; you are told when it is approved, or what to change.
+4. \`assign_task\` per task, at most the workspace's agent limit at a time.
+   Each opens a tile in the workspace's tab with its role brief. Agents may
+   use OMC skills such as ralph or team inside their tile when installed.
+
+Then follow it with \`list_workspaces\`, \`workspace_context\` and \`get_task\`.
+The agents keep their tasks' columns true, comment, @mention each other and
+ask the user for decisions themselves; their tools are the tring-team MCP
+server (Settings → Workflow installs it). Pass the user's words on with
+\`comment\` (an @mention reaches that agent) or \`answer_comment\`, and assign
+the next task when an agent finishes. Nothing is pushed and no pull request
+is opened without the user asking: tell the agents so, and never do it
+yourself. Workspaces the user made, or tring found from the tiles, appear too;
+you may add tasks and comments there, but start agents only where the user
+asked.
+`
 
 /** Added to TRING.md while the multi-PR workflow is on. */
 export const TICKET_INSTRUCTIONS = `

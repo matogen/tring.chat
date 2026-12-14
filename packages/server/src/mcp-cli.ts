@@ -9,9 +9,15 @@
  *
  *   tring-mcp --url http://127.0.0.1:7331 --token-file ~/.config/tring/orchestrator/.token
  *
- * $TRING_URL and $TRING_TOKEN work too. No imports from the rest of the
- * daemon: this is bundled on its own and runs in a checkout with only types
- * stripped.
+ * $TRING_URL and $TRING_TOKEN work too.
+ *
+ * `--api team` is the `tring-team` server installed in Claude Code's user
+ * scope (team/mcp-install.ts), so it starts in every Claude Code: inside a
+ * tring tile it names the tile ($TRING_SESSION_ID) and relays the
+ * Super-Orchestrator's board tools; anywhere else it offers no tools at all.
+ *
+ * No imports from the rest of the daemon: this is bundled on its own and runs
+ * in a checkout with only types stripped.
  */
 import { readFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
@@ -30,8 +36,13 @@ function flag(name: string): string | undefined {
 // started from inside a tile) belongs to a different daemon than --url.
 const urlFlag = flag('--url')
 // `--api stack`: a multi-PR workflow tile's tools, behind its own token.
-const api = flag('--api') === 'stack' ? 'stack' : 'orchestrator'
+// `--api team`: a tile's Super-Orchestrator tools, as that tile.
+const apiFlag = flag('--api')
+const api = apiFlag === 'stack' || apiFlag === 'team' ? apiFlag : 'orchestrator'
 const base = urlFlag ?? process.env['TRING_URL'] ?? ''
+const sessionId = process.env['TRING_SESSION_ID'] ?? ''
+/** Claude Code outside a tring tile: the team server is there, with nothing in it. */
+const outside = api === 'team' && (!sessionId || !base)
 const token = ((): string | undefined => {
   const file = flag('--token-file')
   if (file) {
@@ -53,6 +64,7 @@ function call(method: 'GET' | 'POST', route: string, payload?: unknown, signal?:
       headers: {
         ...(body ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } : {}),
         ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...(api === 'team' ? { 'x-tring-session': sessionId } : {}),
       },
       // A self-signed --tls-cert on this machine is still our daemon.
       ...(https && LOOPBACK.has(url.hostname) ? { rejectUnauthorized: false } : {}),
@@ -87,10 +99,12 @@ async function handle(req: Request): Promise<void> {
       return reply({
         protocolVersion: typeof params?.['protocolVersion'] === 'string' ? params['protocolVersion'] : PROTOCOL,
         capabilities: { tools: {} },
-        serverInfo: { name: api === 'stack' ? 'tring-stack' : 'tring', version: '1' },
+        serverInfo: { name: api === 'stack' ? 'tring-stack' : api === 'team' ? 'tring-team' : 'tring', version: '1' },
         instructions: api === 'stack'
           ? 'Your place in a multi-PR ticket: your brief, the stack, and how you report to it.'
-          : 'Tools for the tiles in tring: list them, read them, prompt their agents, start new ones, wait for them.',
+          : api === 'team'
+            ? 'The board of your tring workspace: call team_context first, then keep your task true, comment, and ask the user for decisions.'
+            : 'Tools for the tiles in tring: list them, read them, prompt their agents, start new ones, wait for them.',
       })
     case 'ping':
       return reply({})
@@ -100,15 +114,19 @@ async function handle(req: Request): Promise<void> {
       return
     }
     case 'tools/list': {
+      // Never an error: a Claude Code that is not in a tile, or a daemon that is not running, just has no team tools.
+      if (outside) return reply({ tools: [] })
       try {
         const r = await call('GET', `/api/${api}/tools`)
-        if (r.status !== 200) return fail(-32603, `tring answered ${r.status}`)
+        if (r.status !== 200) return api === 'team' ? reply({ tools: [] }) : fail(-32603, `tring answered ${r.status}`)
         return reply({ tools: (JSON.parse(r.body) as { tools: unknown[] }).tools })
       } catch (err) {
+        if (api === 'team') return reply({ tools: [] })
         return fail(-32603, `cannot reach tring at ${base}: ${(err as Error).message}`)
       }
     }
     case 'tools/call': {
+      if (outside) return reply({ content: [{ type: 'text', text: 'Not in a tring tile, so there are no team tools here.' }], isError: true })
       const abort = new AbortController()
       if (id !== undefined) pending.set(id, abort)
       try {
