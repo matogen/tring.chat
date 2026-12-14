@@ -825,6 +825,79 @@ opening and retargeting, and only reads the rest. It knows the forge from each r
   base on `origin`: a merge commit, a fast-forward, or a squash or rebase that left nothing of
   it to merge.
 
+### Super-Orchestrator
+
+A command centre for every project, every feature you are working on, and the agents on
+it. Switch it on in **Settings → Workflow → Super-Orchestrator** (off by default; off,
+nothing of it runs or shows). With it on, opening the Orchestrator shows the command
+centre over the ring instead; the tab bar stays, and closing the Orchestrator brings the
+ring back exactly as it was. The switch acts at once, with no reload.
+
+Work is grouped into **workspaces**: the tiles of one tab on one repo and branch (found by
+themselves), each multi-PR ticket, a team the orchestrator agent started, or one you
+created. You can rename them and attach or detach tiles, and give each tile a role
+(developer, tester, code-reviewer…).
+
+- **Overview**: every workspace, grouped by tab: repo and branch, terminals, active
+  agents, status, tasks done, and approvals or errors waiting. Search by name, branch,
+  repo or task, and filter by status, source or *has approvals*.
+- **Workspace**, with a breadcrumb (*Super-Orchestrator › tab › workspace › view*) always
+  on screen:
+  - **Board**: Backlog, In Progress, Review, Done and Blocked. Drag cards between and
+    within columns (or `M` on a card for *Move to…*); moving to Blocked asks why. A
+    card opens a drawer to edit the task, assign it to a tile, block it, mark it done or
+    delete it, answer its decisions, and read or add comments.
+  - **Terminals**: the workspace's tiles; pick one and it opens large in the real
+    terminal. Back to the Board, the board is where you left it.
+  - **Activity**: what happened, newest first, filtered by kind.
+  - **Context**: the brief, the workspace's memory notes (add your own), open decisions,
+    and git: branch, ahead and behind, recent commits, uncommitted files and the PR,
+    read every 15 seconds while you look.
+- **Agents**: every agent, with its tab, workspace, task, role, model, status, what it
+  waits on, its last error and when it last did something. Click one to see its terminal.
+- **Approvals**: the Orchestrator's own cards, as before, plus *decision* cards (an
+  agent's question, with its options and *Answer…*) and *Approve plan* cards.
+
+**Managed and reported are kept apart.** Where a task is on the board, who it is assigned
+to and the comments are written by someone (you, the orchestrator agent or a tile's agent),
+and each change records who. What the running system says (an agent's status, its
+model, git, and the progress an agent *reports* on its task) is shown beside the task,
+labelled *reported*, and never moves a task by itself.
+
+**Team tools for agents.** Agents in tiles reach the board through a small MCP server,
+`tring-team`. Install it with the button in Settings → Workflow, or:
+
+```
+tring team-mcp install     # claude mcp add --scope user tring-team …
+tring team-mcp status
+tring team-mcp uninstall
+```
+
+Claude Code tiles started after that can read the workspace and its board
+(`team_context`), list, create, claim and update tasks, report progress, comment with
+`@role`, `@slot-3`, a tile's name or `@orchestrator` (a mention, or a task assigned to a
+tile, is typed into that tile when it is next idle; `@user` only flags it for you), ask you with `request_decision` (a card in
+Approvals, pushed to your phone; the answer comes back as a comment and a prompt), add
+notes, and hand a task over. Outside tring, and while the setting is off, it lists no
+tools.
+
+**A team from a ticket.** Tell the orchestrator agent *work on ticket CHV-3193 as a team*.
+It calls `start_workspace` (a tab, a workspace and one feature branch and worktree per
+repo), then `propose_plan` with the tasks: backend, frontend, security, tests… You get one
+*Approve plan* card (also a banner on the board). After that it may `assign_task` each
+task to a role agent in a new tile, up to the workspace's agent limit (Settings'
+agents limit, 4 by default). *Change…* on the plan card sends your words back to it instead.
+The agents may use OMC's `ralph` or `team` skills inside a tile when they are installed.
+
+**On a phone** it is one column: the overview, then the workspace with its columns as
+chips and *Move to…* instead of dragging, then Agents and Approvals. A terminal opens in
+the normal phone view.
+
+Limits: subagents are not tracked; a model is shown only when the agent's transcript says
+which (plain shells show "—"); there are no task dependencies or automation beyond what
+the agents do with their tools; tring never infers progress from terminal output; and
+nothing is pushed or opened as a PR without you.
+
 ## Claude Code
 
 `tring hooks install` (see [Orchestrator](#orchestrator)) includes a Stop hook, so
