@@ -139,6 +139,8 @@ export const SECURITY_HEADERS: Readonly<Record<string, string>> = Object.freeze(
     // The favicon is an inline SVG; blob: is a reply's attached image shown
     // as a thumbnail before it is sent, a URL only this page's script can make.
     "img-src 'self' data: blob:",
+    // A call's spoken voice plays from a blob: URL (call/speaker.ts), and its unlock from a data: one.
+    "media-src 'self' data: blob:",
     "font-src 'self'",
     "connect-src 'self'", // ws:// to this same host is 'self' under CSP 3
     "worker-src 'self'", // the PWA service worker

@@ -21,6 +21,7 @@ import type { Session } from './session.ts'
 import { claudeConversation } from './session.ts'
 import type { PushApi } from './push-api.ts'
 import { isModel, type ModelId, type WhisperStatus } from './whisper.ts'
+import { isPiperVoice, MAX_TEXT, type PiperVoice, type SpeechStatus } from './speech.ts'
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -56,10 +57,14 @@ export interface HttpOptions {
   tools?: OrchestratorTools | null
   /** The orchestrator agent's own session, which is in no project. */
   agentSession?: (id: string) => Session | undefined
+  /** The orchestrator agent stopped and said this (its Stop hook). */
+  onAgentSaid?: (text: string) => void
   /** Phone notifications for orchestrator cards. Null answers 503. */
   push?: PushApi | null
   /** Local speech recognition for the desktop microphone (whisper.ts). Null answers 503. */
   voice?: VoiceApi | null
+  /** The voice a call speaks with (speech.ts). Null answers 503. */
+  speech?: SpeechApi | null
   /** The multi-PR workflow's tiles: their tools, behind a token per tile. Null answers 503. */
   stack?: StackApi | null
   /** The multi-PR workflow's say on a tool call in one of its tiles (see hook-route.ts). */
@@ -101,6 +106,14 @@ export interface VoiceApi {
   install(model?: ModelId): boolean
   setEnabled(on: boolean): Promise<void>
   transcribe(wav: Buffer): Promise<string>
+}
+
+export interface SpeechApi {
+  status(): Promise<SpeechStatus>
+  update(patch: unknown): Promise<SpeechStatus>
+  /** False when an install is already running. */
+  install(voice?: PiperVoice): boolean
+  synthesize(text: string): Promise<{ bytes: Buffer; type: string }>
 }
 
 /** About eight minutes of 16 kHz mono speech: a dictated prompt, never a recording session. */
@@ -341,6 +354,8 @@ export function createHandler(opts: HttpOptions) {
       if (agent) {
         const conv = body.event === 'SessionStart' ? claudeConversation({ id: payload.session_id, cwd: payload.cwd }) : null
         if (conv) agent.setClaude(conv)
+        const said = body.event === 'Stop' ? payload.last_assistant_message?.trim() : ''
+        if (said) opts.onAgentSaid?.(said)
         return json(res, 200, { output: null })
       }
       if (!s) return json(res, 404, { error: 'no such session' })
@@ -486,6 +501,38 @@ export function createHandler(opts: HttpOptions) {
           return json(res, 400, { error: 'malformed body' })
         }
         return json(res, 200, await workflow.update(patch))
+      }
+    }
+
+    /**
+     * The voice a call speaks with: its settings (never the API keys, which
+     * only go in), installing Piper, and a line of text turned into audio.
+     */
+    if (url.pathname === '/api/speech' || url.pathname.startsWith('/api/speech/')) {
+      const speech = opts.speech
+      if (!speech) return json(res, 503, { error: 'spoken voices are not available' })
+      if (url.pathname === '/api/speech' && req.method === 'GET') return json(res, 200, await speech.status())
+      if (req.method === 'POST') {
+        const raw = await readBody(req)
+        if (raw === null) return tooLarge(req, res, 'body too large')
+        let body: Record<string, unknown>
+        try { body = JSON.parse(raw || '{}') as Record<string, unknown> } catch { return json(res, 400, { error: 'malformed body' }) }
+        if (url.pathname === '/api/speech/settings') return json(res, 200, await speech.update(body))
+        if (url.pathname === '/api/speech/install') {
+          return json(res, 200, { started: speech.install(isPiperVoice(body['voice']) ? body['voice'] : undefined) })
+        }
+        if (url.pathname === '/api/speech/say') {
+          const say = typeof body['text'] === 'string' ? body['text'].trim() : ''
+          if (!say) return json(res, 400, { error: 'nothing to say' })
+          if (say.length > MAX_TEXT) return json(res, 413, { error: 'too much to say at once' })
+          try {
+            const audio = await speech.synthesize(say)
+            res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': audio.type, 'content-length': audio.bytes.length, 'cache-control': 'no-store' })
+            return void res.end(audio.bytes)
+          } catch (err) {
+            return json(res, 502, { error: (err as Error).message })
+          }
+        }
       }
     }
 

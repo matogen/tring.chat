@@ -117,5 +117,6 @@ describe('security headers', () => {
 
   it('shows images only from this origin, inline data and the page’s own blobs (reply thumbnails)', () => {
     expect(SECURITY_HEADERS['content-security-policy']).toContain("img-src 'self' data: blob:;")
+    expect(SECURITY_HEADERS['content-security-policy']).toContain("media-src 'self' data: blob:;")
   })
 })

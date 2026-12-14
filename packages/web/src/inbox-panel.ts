@@ -39,6 +39,8 @@ export interface InboxCallbacks {
   onAnswer: (itemId: string, decision: InboxDecision, extra?: { answers?: Record<string, string>; message?: string }) => void
   onReply: (itemId: string, text: string) => void
   onOpen: (sessionId: string) => void
+  /** Starts a hands-free voice call (call/call-screen.ts); absent where the browser cannot. */
+  onCall?: () => void
   /** Hooks are what fill the inbox; null while unknown. */
   hooks: () => Promise<{ installed: boolean; path: string }>
   installHooks: () => Promise<void>
@@ -182,6 +184,14 @@ export class InboxPanel {
       'Permission prompts stay here, with you.'
     agentLabel.append(this.agentBox, el('span', undefined, 'Agent'))
     head.append(agentLabel, autoLabel)
+    if (this.cb.onCall) {
+      const onCall = this.cb.onCall
+      const call = el('button', 'btn inbox-call', 'Call')
+      call.type = 'button'
+      call.title = 'A hands-free voice call: tring reads out what the agents say and ask, and you answer by voice'
+      call.onclick = () => onCall()
+      head.append(call)
+    }
     this.history.hidden = true
     this.history.append(this.historySummary, this.historyList)
     this.banner.hidden = true

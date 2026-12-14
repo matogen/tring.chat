@@ -320,6 +320,21 @@ export class Hub {
         pm.findSession(item.sessionId)?.ack()
         break
       }
+      case 'agentPrompt': {
+        const refuse = (reason: 'off' | 'busy' | 'exited' | 'empty'): void =>
+          this.send(c, { type: 'agentPromptRefused', reason })
+        const agent = this.opts.agent
+        const s = agent?.enabled ? agent.session : null
+        const text = cleanPrompt(msg.text)
+        if (!s) { refuse('off'); break }
+        if (!text) { refuse('empty'); break }
+        // Typed into a turn already running, it would wait unseen behind it,
+        // and the call would read out the answer to something else first.
+        if (s.tracker.status === 'busy') { refuse('busy'); break }
+        if (s.tracker.status === 'exited') { refuse('exited'); break }
+        typePrompt(s, `[voice] ${text}`)
+        break
+      }
       case 'autoAnswer':
         void this.opts.auto?.setEnabled(msg.enabled === true)
         break
@@ -468,6 +483,11 @@ export class Hub {
 
   private broadcastState(): void {
     for (const c of this.clients) if (c.authed) this.sendState(c)
+  }
+
+  /** The orchestrator agent stopped with these words; a voice call reads them out. */
+  agentSaid(text: string): void {
+    this.broadcast({ type: 'agentSaid', text, at: Date.now() })
   }
 
   private broadcast(msg: ServerMessage): void {

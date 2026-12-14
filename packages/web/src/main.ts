@@ -19,6 +19,7 @@ import { attachFileDrop, filePicker, insertFiles, refuseStrayDrops } from './dro
 import { Dictation, recognitionFactory } from './dictation.ts'
 import { Voice, type VoiceTarget } from './voice.ts'
 import { voiceSection } from './voice-settings.ts'
+import { speechSection } from './speech-settings.ts'
 import { workflowSection } from './workflow-settings.ts'
 import { arrivedTabs, tabBadges, ticketTileLabels, workRows, workTitle } from './workflow-view.ts'
 import type { TicketView } from '@tring/shared/workflow'
@@ -38,6 +39,7 @@ import * as ui from './overlay.ts'
 import { detectPhone, dropDesktopSubscription, notificationsSection } from './notifications.ts'
 import { isEnabled as soundOn, tring } from './sound.ts'
 import { Chimes, ticketTabs } from './chime.ts'
+import { CallScreen } from './call/call-screen.ts'
 
 const barEl = document.getElementById('bar') as HTMLElement
 const switcherEl = document.getElementById('switcher') as HTMLElement
@@ -123,7 +125,36 @@ const inboxPanel = new InboxPanel(focusCell, {
   onAgent: (change) => ws.send({ type: 'agent', ...change }),
   onLayout: () => fitTerminal(),
   onVoice: detectPhone() ? undefined : (box, button) => cardVoice(box, button),
+  onCall: () => startCall(),
 })
+
+/*
+ * A hands-free voice call with tring (call/): cards are read out as they
+ * arrive and answered by voice; anything else goes to the orchestrator agent,
+ * whose answers are read out too.
+ */
+const callScreen = new CallScreen({
+  answer: (itemId, decision, answers) => ws.send({ type: 'answer', itemId, decision, ...(answers ? { answers } : {}) }),
+  reply: (itemId, text) => ws.send({ type: 'reply', itemId, text }),
+  agentPrompt: (text) => ws.send({ type: 'agentPrompt', text }),
+  label: (id) => spokenName(id),
+  items: () => inboxItems,
+  agentOn: () => agent.enabled && agent.id !== null,
+  toast: (m) => { showToast(m) },
+  beforeStart: () => { dictation?.cancel(); voice.cancel() },
+})
+function startCall(): void {
+  callScreen.start()
+}
+/** A tile's name as it is said: its project too when another tile has the same name. */
+function spokenName(id: string): string {
+  const s = sessionById(id)
+  if (!s) return 'a tile that has gone'
+  const name = s.name ?? s.title ?? `slot ${s.slot}`
+  const twins = projects.flatMap((p) => p.sessions).filter((o) => (o.name ?? o.title) === name).length
+  const project = projects.find((p) => p.id === s.projectId)
+  return twins > 1 && project ? `${name} in ${project.name}` : name
+}
 /** The first `inbox` after connecting is the backlog, not news worth a chime. */
 let inboxSeen = false
 /** When the tring sounds: not for a ticket's tiles, once for cards arriving together (chime.ts). */
@@ -373,14 +404,22 @@ function handleMessage(msg: ServerMessage): void {
     case 'autoAnswer':
       inboxPanel.setAuto(msg.enabled, msg.history)
       break
+    case 'agentSaid':
+      callScreen.agentSaid(msg.text)
+      break
+    case 'agentPromptRefused':
+      callScreen.refused(msg.reason)
+      break
     case 'agent':
       agent = msg.agent
+      callScreen.setAgent(agent.enabled && agent.id !== null)
       inboxPanel.setAgent(agent)
       applyCentre()
       paintSwitcher()
       break
     case 'inbox': {
       inboxItems = msg.items
+      callScreen.inbox(msg.items)
       const fresh = inboxPanel.setItems(msg.items)
       if (inboxSeen) chimes.cards(fresh)
       inboxSeen = true
@@ -399,6 +438,7 @@ const barCallbacks = () => ({
   onUpdate: (u: UpdateInfo) => ui.openUpdateNotice(u.current, u.latest),
   onSoundToggle: () => paintStatuses(),
   onSettings: () => openSettings(),
+  onCall: () => startCall(),
   onUsage: () => showUsage(),
   onInbox: () => toggleInbox(),
 })
@@ -771,6 +811,7 @@ function paintSwitcher(): void {
     onPaste: pasteFromButton, onAttach: pickFiles, onCopy: copyFromButton,
     onMic: dictation ? () => dictation.toggle() : undefined,
     onInbox: toggleInbox,
+    onCall: callScreen.supported ? startCall : undefined,
   })
 }
 
@@ -1087,11 +1128,11 @@ function openSettings(): void {
     if (v.ring !== ringSize()) changeRingSize(v.ring)
     else { paintBar(); void refreshUsage() }
     // Notifications are a phone's: a desktop is not offered them at all.
-    // The workflow is the daemon's, so both are offered it.
-  }, detectPhone() ? [notificationsSection(), uprightSection(keepUpright), workflowSection()] : [voiceSection(() => {
+    // The workflow and a call's spoken voice are the daemon's, so both are offered them.
+  }, detectPhone() ? [notificationsSection(), uprightSection(keepUpright), speechSection(), workflowSection()] : [voiceSection(() => {
     voice.forget()
     void voice.engine().then((engine) => document.body.classList.toggle('no-voice', engine === null))
-  }), workflowSection()])
+  }), speechSection(), workflowSection()])
 }
 
 function changeRingSize(size: RingSize): void {
