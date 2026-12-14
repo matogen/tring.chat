@@ -547,6 +547,69 @@ export function openConfirm(title: string, body: string, onYes: () => void, yes 
 }
 
 /**
+ * Asks for words: a name, a reason, a brief. `multiline` gives a textarea
+ * (Ctrl+Enter submits). Nothing is sent for an empty answer unless `allowEmpty`.
+ */
+export function openTextPrompt(
+  opts: { title: string; hint?: string; label: string; value?: string; placeholder?: string; multiline?: boolean; ok?: string; allowEmpty?: boolean },
+  onSubmit: (text: string) => void,
+): void {
+  const panel = el('div', 'panel')
+  panel.append(el('h2', undefined, opts.title))
+  if (opts.hint) panel.append(el('p', 'hint', opts.hint))
+  const form = el('form')
+  const input = opts.multiline ? el('textarea', 'prompt-area') : el('input')
+  input.value = opts.value ?? ''
+  input.placeholder = opts.placeholder ?? ''
+  const field = el('label', 'field')
+  field.append(el('span', undefined, opts.label), input)
+  const actions = el('div', 'actions')
+  const cancel = el('button', 'btn', 'Cancel') as HTMLButtonElement
+  cancel.type = 'button'
+  cancel.onclick = () => close()
+  const ok = el('button', 'btn primary', opts.ok ?? 'Save') as HTMLButtonElement
+  ok.type = 'submit'
+  actions.append(cancel, ok)
+  form.append(field, actions)
+  const submit = (): void => {
+    const text = input.value.trim()
+    if (!text && !opts.allowEmpty) return
+    close()
+    onSubmit(text)
+  }
+  form.onsubmit = (e) => { e.preventDefault(); submit() }
+  if (opts.multiline) {
+    input.addEventListener('keydown', (e) => {
+      if (e instanceof KeyboardEvent && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit() }
+    })
+  }
+  panel.append(form)
+  open(panel)
+  input.focus()
+  if (input instanceof HTMLInputElement) input.select()
+}
+
+/** A short list to pick one from: Move to…, Assign to…, Attach a tile. */
+export function openMenu(title: string, hint: string, items: Array<{ label: string; tag?: string; disabled?: boolean; onPick: () => void }>): void {
+  const panel = el('div', 'panel picker')
+  panel.append(el('h2', undefined, title))
+  if (hint) panel.append(el('p', 'hint', hint))
+  const rows = el('div', 'rows')
+  for (const item of items) {
+    const row = el('button', `row${item.disabled ? ' dim' : ''}`) as HTMLButtonElement
+    row.type = 'button'
+    row.disabled = !!item.disabled
+    row.append(el('span', 'nm', item.label))
+    if (item.tag) row.append(el('span', 'tag', item.tag))
+    row.onclick = () => { close(); item.onPick() }
+    rows.append(row)
+  }
+  if (items.length === 0) rows.append(el('p', 'hint', 'Nothing to choose from.'))
+  panel.append(rows)
+  open(panel)
+}
+
+/**
  * The fallback for the paste button (spec §5.11): a textarea big enough to
  * long-press, for a browser that will not read the clipboard on request. A
  * pasted image is taken the moment it lands, the way a drop is; text waits

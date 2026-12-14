@@ -29,7 +29,10 @@ export function workflowSection(): HTMLElement {
   const paint = (s: WorkflowSettings): void => {
     state.textContent = ''
     body.replaceChildren(...workflowControls(s).map((c) => control(c, set)))
+    if (s.superOrchestrator) body.insertBefore(teamMcpNote(), body.children[2] ?? null)
     if (s.multiPr) body.append(forgesNote())
+    // The Super-Orchestrator follows the switch at once, without a reload (main.ts).
+    window.dispatchEvent(new CustomEvent<WorkflowSettings>('tring-workflow', { detail: s }))
   }
 
   void api<WorkflowSettings>('/api/workflow').then(paint, (err: Error) => {
@@ -52,6 +55,37 @@ function forgesNote(): HTMLElement {
   void api<{ bitbucket: { user: string; from: string } | { error: string } }>('/api/workflow/forges/check').then((f) => {
     bb.textContent = bitbucketLine(f.bitbucket)
   }, () => { bb.textContent = '' })
+  return wrap
+}
+
+type TeamMcpState = { installed: boolean; error?: string | null }
+
+/**
+ * The tring-team MCP server, which gives tile agents the board's tools:
+ * installed with one click into Claude Code's user scope, like the hooks.
+ */
+function teamMcpNote(): HTMLElement {
+  const wrap = el('div', 'workflow-control')
+  wrap.append(el('span', 'workflow-label', 'Team tools for agents (tring-team MCP)'))
+  const line = el('p', 'hint', 'checking…')
+  const btn = el('button', 'btn')
+  btn.type = 'button'
+  btn.hidden = true
+  wrap.append(line, btn)
+  const paint = (st: TeamMcpState): void => {
+    line.textContent = st.error ? `Not available: ${st.error}`
+      : st.installed ? 'Installed: Claude Code tiles started from now on can read the board, claim tasks, comment and ask you for decisions.'
+        : 'Not installed: tile agents cannot see the board. It lists no tools outside tring and uninstalls cleanly.'
+    btn.hidden = !!st.error
+    btn.textContent = st.installed ? 'Uninstall' : 'Install'
+    btn.onclick = () => {
+      btn.disabled = true
+      void apiPost<TeamMcpState>('/api/team/mcp', { action: st.installed ? 'uninstall' : 'install' })
+        .then(paint, (err: Error) => { line.textContent = `Could not change it: ${err.message}` })
+        .finally(() => { btn.disabled = false })
+    }
+  }
+  void api<TeamMcpState>('/api/team/mcp').then(paint, (err: Error) => paint({ installed: false, error: err.message }))
   return wrap
 }
 
