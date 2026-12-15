@@ -150,6 +150,44 @@ describe('Session', () => {
     expect(typeBlock(s, [])).toBe('exited')
   })
 
+  it('a resume that finds no conversation is said, and the tile no longer passes for a Claude tile', async () => {
+    const s = make()
+    const conv = { id: '0f8e2a6c-1b2d-4c3e-9f4a-5b6c7d8e9f0a', cwd: process.cwd() }
+    // `claude` here is a shell function answering as Claude Code does for a missing
+    // conversation (the phrase split, so the typed definition's echo does not carry it).
+    s.write(process.platform === 'win32'
+      ? `function claude { Write-Output ('No conversation' + ' found with session ID: ' + $args[-1]) }\r`
+      : `claude() { echo "No conversation"" found with session ID: \${@: -1}"; }\n`)
+    s.setClaude(conv)
+    expect(s.park()).toBe(true)
+    let changes = 0
+    s.onClaudeChange = () => { changes++ }
+    // Brought back: `claude --resume <id>` is typed into the shell.
+    expect(s.unpark()).toBe(true)
+    await waitFor(() => s.claude === null, 20_000)
+    expect(s.lastError).toBe(`claude --resume found no conversation ${conv.id}`)
+    expect(s.waking).toBe(false)
+    expect(changes).toBeGreaterThan(0)
+  })
+
+  it('stops watching once Claude Code has reported in: the words in its own output are not a failed resume', async () => {
+    const s = make()
+    const conv = { id: '0f8e2a6c-1b2d-4c3e-9f4a-5b6c7d8e9f0a', cwd: process.cwd() }
+    s.write(process.platform === 'win32' ? 'function claude { Write-Output resumed }\r' : 'claude() { echo resumed; }\n')
+    s.setClaude(conv)
+    s.park()
+    s.unpark()
+    await waitFor(() => s.serialize().includes('resumed'))
+    // Its SessionStart hook: Claude Code is up.
+    s.agentAt(process.cwd())
+    s.write(process.platform === 'win32'
+      ? `Write-Output ('No conversation' + ' found, said the agent')\r`
+      : `echo "No conversation"" found, said the agent"\n`)
+    await waitFor(() => s.serialize().includes('said the agent'))
+    expect(s.claude).toEqual(conv)
+    expect(s.lastError).toBeNull()
+  })
+
   it('ignores a resize once its shell has exited, keeping the screen it ended with', async () => {
     const s = make('exit 3')
     await waitFor(() => s.tracker.status === 'exited')

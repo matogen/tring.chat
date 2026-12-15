@@ -196,9 +196,11 @@ describe('send_prompt', () => {
     const msg = await live.call('send_prompt', { session: 'a', text: 'log the time' })
     expect(wrote.filter((w) => w === '\r')).toHaveLength(2)
     expect(msg).not.toMatch(/did not show it took/)
-    // Never taken: said, after three Enters.
+    // Never taken: said, after every Enter, with what to do about it.
     sessions[0]!.write = (d: string) => { wrote.push(d) }
-    expect(await live.call('send_prompt', { session: 'a', text: 'again' })).toMatch(/did not show it took the prompt after three Enters/)
+    const never = await live.call('send_prompt', { session: 'a', text: 'again' })
+    expect(never).toMatch(/did not show it took the prompt after 3 Enters/)
+    expect(never).toMatch(/ask the user to press Enter in that tile/)
   })
   it('brings a parked tile\'s Claude Code back, then types the prompt into it', async () => {
     // Claude Code takes a few polls to come back.
@@ -253,7 +255,89 @@ describe('create_session', () => {
   it('says so instead of typing blind when Claude never reports in', async () => {
     const msg = await tools.call('create_session', { prompt: 'x' })
     expect(msg).toMatch(/NOT sent/)
+    expect(msg).toMatch(/within 30s/)
     expect(sessions.find((x) => x.id === 'new1')!.typed).toEqual([])
+  })
+
+  /**
+   * create_session with real typing: `takes` says whether the nth Enter is the
+   * submit (its UserPromptSubmit hook), `screen` is what the new tile shows, and
+   * `agentUp` whether Claude Code has reported in. Without a screen, Claude
+   * Code starts (SessionStart) 2 s in.
+   */
+  function live(takes: (enters: number) => boolean, screen = '', agentUp: () => boolean = () => true) {
+    const wrote: string[] = []
+    const base = deps().pm
+    const t = new OrchestratorTools(deps({
+      type: undefined,
+      submitTiming: { confirmMs: 300, maxConfirmMs: 1200, tries: 5, sleep: async () => {} },
+      pm: {
+        ...base,
+        create: (projectId, spec) => {
+          const s = base.create(projectId, spec) as Stub
+          let enters = 0
+          s.claude = spec.resume ?? null
+          s.agentUp = agentUp
+          s.recentText = () => screen
+          s.write = (d: string) => { wrote.push(d); if (d === '\r' && takes(++enters)) { clock.t += 1; s.prompted() } }
+          return s
+        },
+      },
+      sleep: async (ms) => {
+        clock.t += ms
+        const s = sessions.find((x) => x.id === 'new1')
+        if (s && !screen && clock.t > 3000) s.claude ??= { id: 'c9', cwd: '/repo' }
+      },
+    }))
+    return { t, wrote }
+  }
+
+  it('submits a first prompt that names an image, pressing Enter until Claude Code takes it (GENERAL/4)', async () => {
+    // The paste becomes "[Image #1][Pasted text #2 +12 lines]"; the first two Enters land while it does.
+    const { t, wrote } = live((n) => n === 3)
+    const prompt = 'Read C:\\Users\\me\\.config\\tring\\uploads\\d9d70ed427f15664.png first.\n' +
+      Array.from({ length: 12 }, (_, i) => `${i + 1}. a step`).join('\n')
+    const msg = await t.call('create_session', { prompt })
+    expect(wrote[0]).toBe(`\x1b[200~${prompt}\x1b[201~`)
+    expect(wrote.filter((w) => w === '\r')).toHaveLength(3)
+    expect(msg).toMatch(/First prompt sent./)
+    expect(msg).not.toMatch(/did not show/)
+  })
+
+  it('tells the orchestrator when the first prompt was typed but never taken', async () => {
+    const { t, wrote } = live(() => false)
+    const msg = await t.call('create_session', { prompt: 'write the docs' })
+    expect(wrote.filter((w) => w === '\r')).toHaveLength(5)
+    expect(msg).toMatch(/First prompt typed, but Claude Code did not show it took the prompt after 5 Enters/)
+    expect(msg).not.toMatch(/First prompt sent/)
+  })
+
+  it('reports the folder-trust prompt instead of waiting it out', async () => {
+    const { t, wrote } = live(() => true, ' Do you trust the files in this folder?\n\n ❯ 1. Yes, proceed\n   2. No, exit')
+    const at = clock.t
+    const msg = await t.call('create_session', { prompt: 'x' })
+    expect(msg).toMatch(/NOT sent: Claude Code in tring.chat\/9 is asking whether to trust the folder/)
+    expect(msg).toMatch(/ask them to accept it in the tile/)
+    expect(clock.t - at).toBeLessThan(1000)
+    expect(wrote).toEqual([])
+  })
+
+  it('reports a resume that found no conversation, rather than a tile that never came up', async () => {
+    const id = '4829d509-83c4-4775-a266-f94c990d0e69'
+    // The conversation it was told to resume is set from the start; Claude Code itself never reports in.
+    const { t } = live(() => true, `PS C:\\repo> claude --resume ${id}\nNo conversation found with session ID: ${id}\nPS C:\\repo>`, () => false)
+    const msg = await t.call('create_session', { resume: id, prompt: 'carry on' })
+    expect(msg).toMatch(/claude --resume found no conversation 4829d509-83c4-4775-a266-f94c990d0e69/)
+    expect(msg).toMatch(/back at a plain shell/)
+  })
+
+  it('does not take a resumed conversation for a ready Claude Code before Claude Code reports in', async () => {
+    const id = '4829d509-83c4-4775-a266-f94c990d0e69'
+    // Its Claude Code reports in 6 s after the start.
+    const { t } = live(() => true, '', () => clock.t > 7000)
+    const msg = await t.call('create_session', { resume: id, prompt: 'carry on' })
+    expect(msg).toMatch(/First prompt sent/)
+    expect(clock.t).toBeGreaterThan(7000)
   })
 })
 

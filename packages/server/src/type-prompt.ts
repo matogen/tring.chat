@@ -56,43 +56,88 @@ export function typePrompt(target: { write(data: string): void; whenUp?(type: ()
   else type()
 }
 
-/** How long to give a paste of `length` characters before its Enter: a long multi-line one takes Claude Code a while. */
-export function pasteSettleMs(length: number): number {
-  return PASTE_SETTLE_MS + Math.min(1500, Math.round(length / 20))
+/**
+ * A path to an image file in a prompt. Claude Code turns a pasted one into an
+ * attachment ("[Image #1]"), reading the file while the paste lands, and an
+ * Enter sent meanwhile is lost (GENERAL/4).
+ */
+const IMAGE_PATH = /\.(?:png|jpe?g|gif|webp|bmp)(?=$|[\s"'`),;:\]])/im
+/** What an image attachment adds to a paste's settle. */
+export const IMAGE_SETTLE_MS = 1500
+
+export function hasImagePath(text: string): boolean {
+  return IMAGE_PATH.test(text)
+}
+
+/**
+ * How long to give a paste of `length` characters before its Enter: a long
+ * multi-line one takes Claude Code a while, and one naming an image longer.
+ */
+export function pasteSettleMs(length: number, image = false): number {
+  return PASTE_SETTLE_MS + Math.min(1500, Math.round(length / 20)) + (image ? IMAGE_SETTLE_MS : 0)
 }
 
 export interface SubmitTiming {
-  /** How long to wait for the submit to show after each Enter. */
+  /** How long to wait for the submit to show after the first Enter; doubled after each, up to `maxConfirmMs`. */
   confirmMs: number
+  maxConfirmMs: number
   /** Enters in all, the first included. */
   tries: number
   sleep: (ms: number) => Promise<void>
 }
 
+/** Enters after 1.5, 3, 6, 8 and 8 s of no submit: about 27 s in all. */
 const REAL_TIMING: SubmitTiming = {
-  confirmMs: 1500, tries: 3, sleep: (ms) => new Promise((res) => { setTimeout(res, ms).unref?.() }),
+  confirmMs: 1500, maxConfirmMs: 8000, tries: 5, sleep: (ms) => new Promise((res) => { setTimeout(res, ms).unref?.() }),
+}
+
+export interface Submitted {
+  /** Claude Code showed it took the prompt (its UserPromptSubmit hook). */
+  submitted: boolean
+  /** Enters pressed. */
+  enters: number
+  /** How long it waited on them, in ms. */
+  waitedMs: number
 }
 
 /**
  * typePrompt, then makes sure it was submitted: an Enter that lands while
- * Claude Code is still taking in a long paste is lost, and the prompt sits in
- * the input box (CYPHERVIEW/4, CYPHERVIEW/9). `submitted` says whether the
- * submit showed (Claude Code's UserPromptSubmit hook); until it does, Enter is
- * sent again, `tries` in all. An Enter on an empty input does nothing. Resolves
- * to whether the submit was seen.
+ * Claude Code is still taking in a long paste, or reading an image it names,
+ * is lost, and the prompt sits in the input box (CYPHERVIEW/4, CYPHERVIEW/9,
+ * GENERAL/4). `submitted` says whether the submit showed (Claude Code's
+ * UserPromptSubmit hook); until it does, Enter is sent again, backing off,
+ * `tries` in all. An Enter on an empty input does nothing.
  */
 export async function submitPrompt(target: { write(data: string): void }, text: string, submitted: () => boolean,
-  timing: Partial<SubmitTiming> = {}): Promise<boolean> {
+  timing: Partial<SubmitTiming> = {}): Promise<Submitted> {
   const t = { ...REAL_TIMING, ...timing }
   target.write(`\x1b[200~${text}\x1b[201~`)
-  await t.sleep(pasteSettleMs(text.length))
-  for (let n = 0; n < t.tries; n++) {
+  await t.sleep(pasteSettleMs(text.length, hasImagePath(text)))
+  let wait = t.confirmMs
+  let waitedMs = 0
+  for (let enters = 1; enters <= t.tries; enters++) {
     target.write('\r')
-    for (let waited = 0; waited < t.confirmMs; waited += 100) {
-      if (submitted()) return true
+    for (let waited = 0; waited < wait; waited += 100) {
+      if (submitted()) return { submitted: true, enters, waitedMs }
       await t.sleep(100)
+      waitedMs += 100
     }
-    if (submitted()) return true
+    if (submitted()) return { submitted: true, enters, waitedMs }
+    wait = Math.min(wait * 2, t.maxConfirmMs)
   }
-  return false
+  return { submitted: false, enters: t.tries, waitedMs }
 }
+
+/** What the orchestrator is told when a prompt was typed but its submit never showed. */
+export function unconfirmed(r: Submitted): string {
+  return `Claude Code did not show it took the prompt after ${r.enters} Enters over ${Math.round(r.waitedMs / 1000)}s: ` +
+    'it may still be in its input box. read_session to see: if it is there, ask the user to press Enter in that tile ' +
+    '(sending it again would paste it twice); if the input is empty, send it again.'
+}
+
+/**
+ * What `claude --resume <id>` prints for a conversation that is not there,
+ * before it exits back to the shell. Spaces may arrive as cursor moves, which
+ * leave nothing once escape sequences are stripped.
+ */
+export const NO_CONVERSATION = /No\s*conversation\s*found/i

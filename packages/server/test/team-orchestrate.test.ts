@@ -74,7 +74,11 @@ async function rig(on = true) {
       return { dir: path.join(`${repo}.worktrees`, branch.replace(/\//g, '-')), note: `Added a worktree for ${branch}.` }
     },
     baseOf: async (repo) => (repo === REPO ? 'develop' : 'origin/main'),
-    promptWhenReady: async (s, text) => { if (!ready) return false; typed.push({ id: s.id, text }); return true },
+    promptWhenReady: async (s, text) => {
+      if (!ready) return { typed: false, note: 'Claude Code did not report it was ready within 30s.' }
+      typed.push({ id: s.id, text })
+      return { typed: true, note: '' }
+    },
     deliver: { enqueue: (d) => delivered.push(d) },
     place: async (p) => places.get(path.resolve(p)) ?? null,
   })
@@ -220,7 +224,7 @@ describe('plan and assignment', () => {
     await r.call('propose_plan', { workspace: ws.id, tasks: [{ title: 'A' }] })
     await r.team.act(`${PLAN_CARD}${ws.id}`, 'approve')
     r.notReady()
-    expect(await r.call('assign_task', { workspace: ws.id, task: 'T1' })).toMatch(/typed once it is/)
+    expect(await r.call('assign_task', { workspace: ws.id, task: 'T1' })).toMatch(/not typed yet: Claude Code did not report it was ready within 30s. It will be typed once Claude Code is ready/)
     expect(r.delivered).toEqual([expect.objectContaining({ why: 'assignment', to: expect.objectContaining({ kind: 'tile', sessionId: 't1' }) })])
   })
 

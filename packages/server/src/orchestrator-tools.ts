@@ -5,7 +5,7 @@ import { gitDiff } from './git-diff.ts'
 import {
   defaultWorktreePath, normal, realGit, repoName, samePath, type GitOps, type GitPlace, type Worktree,
 } from './git-worktrees.ts'
-import { cleanPrompt, submitPrompt, typeBlock, typePrompt } from './type-prompt.ts'
+import { cleanPrompt, NO_CONVERSATION, submitPrompt, typeBlock, typePrompt, unconfirmed, type Submitted } from './type-prompt.ts'
 import { findTranscript, readTranscript, type Transcript, type Turn } from './transcript.ts'
 import { defaultTranscriptDir } from './usage.ts'
 
@@ -350,6 +350,22 @@ const MAX_PATCH_CHARS = 16_000
 const READY_TIMEOUT_MS = 30_000
 /** Claude draws its UI for a moment after SessionStart before the prompt takes input. */
 const READY_SETTLE_MS = 1500
+/**
+ * Claude Code's folder-trust dialog, which comes before SessionStart: only the
+ * user should answer it, so a tile showing it is reported rather than waited on.
+ */
+const TRUST_PROMPT = /Do you trust the files in this folder|Is this a project you (?:created|trust)|Yes,? I trust this folder/i
+
+/** Why Claude Code in a new tile is not ready for its first prompt. */
+export type NotReady = 'timeout' | 'trust' | 'no-conversation' | 'exited' | 'aborted'
+
+/** What became of a prompt typed once a tile's Claude Code was ready; `note` says it for the orchestrator. */
+export interface PromptOutcome {
+  /** It was typed in; `note` is empty once Claude Code took it, else says it may still sit in the input box. */
+  typed: boolean
+  /** Not typed: why not. */
+  note: string
+}
 /**
  * A prompt that never made the session busy and never got a Stop — hooks
  * missing, or a prompt Claude answered without a turn — counts as done after
@@ -848,7 +864,7 @@ export class OrchestratorTools {
   }
 
   /** Types and submits a prompt, and confirms the submit by the UserPromptSubmit hook that follows it. */
-  private async submitVerified(s: ToolSession, text: string): Promise<boolean> {
+  private async submitVerified(s: ToolSession, text: string): Promise<Submitted> {
     s.prompted()
     const sent = s.promptedAt
     return submitPrompt(s, text, () => s.promptedAt > sent, this.d.submitTiming ?? {})
@@ -879,19 +895,50 @@ export class OrchestratorTools {
     const busy = s.tracker.status === 'busy'
     const warning = await this.crowding(s)
     // Confirmed: Enter again until Claude Code shows it took the prompt (a busy tile queues it, so not then).
-    const taken = this.d.type || busy ? true : await this.submitVerified(s, text)
-    if (this.d.type || busy) this.deliver(s, text)
-    const unsure = taken ? '' : ' Claude Code did not show it took the prompt after three Enters: it may still be in its input box; read_session to see, or send it again.'
+    const taken = this.d.type || busy ? null : await this.submitVerified(s, text)
+    if (!taken) this.deliver(s, text)
+    const unsure = taken && !taken.submitted ? ` ${unconfirmed(taken)}` : ''
     return `Sent to ${this.label(s)}${busy ? ' (it was busy, so Claude Code queues it)' : ''}.${warning}${unsure} ` +
       `Use wait_for with "${s.id}" for the answer.`
   }
 
-  /** Types `text` into a tile once its Claude Code is ready, as create_session's first prompt is. False when it never was. */
-  async promptWhenReady(s: ToolSession, text: string, signal?: AbortSignal): Promise<boolean> {
+  /**
+   * Types `text` into a tile once its Claude Code is ready, as create_session's
+   * first prompt is, and confirms Claude Code took it. Not typed when it never
+   * was ready, and `note` says why.
+   */
+  async promptWhenReady(s: ToolSession, text: string, signal?: AbortSignal): Promise<PromptOutcome> {
     const prompt = cleanPrompt(text)
-    if (!prompt || !await this.ready(s, signal)) return false
-    this.deliver(s, prompt)
-    return true
+    if (!prompt) return { typed: false, note: 'There was no prompt to type.' }
+    const why = await this.ready(s, signal)
+    if (why) return { typed: false, note: this.notReady(s, why) }
+    return { typed: true, note: await this.submitFirst(s, prompt) ?? '' }
+  }
+
+  /** A first prompt into a tile that is ready, confirmed: null once Claude Code took it, else what to tell the orchestrator. */
+  private async submitFirst(s: ToolSession, prompt: string): Promise<string | null> {
+    if (this.d.type) { this.deliver(s, prompt); return null }
+    const r = await this.submitVerified(s, prompt)
+    return r.submitted ? null : unconfirmed(r)
+  }
+
+  /** Why a tile's Claude Code was not ready, in words for the orchestrator. */
+  private notReady(s: ToolSession, why: NotReady): string {
+    switch (why) {
+      case 'trust':
+        return `Claude Code in ${this.label(s)} is asking whether to trust the folder ${s.cwd}. That is the user's to answer: ` +
+          'ask them to accept it in the tile (or start the agent in a folder they already trust), then send the prompt with send_prompt.'
+      case 'no-conversation':
+        return `claude --resume found no conversation${s.claude ? ` ${s.claude.id}` : ''}, so ${this.label(s)} is back at a plain shell, ` +
+          'not an agent. Close it, or start a new conversation with create_session.'
+      case 'exited':
+        return `${this.label(s)} exited before Claude Code was ready; read_session shows how it ended.`
+      case 'aborted':
+        return 'The call was cancelled before Claude Code was ready.'
+      case 'timeout':
+        return `Claude Code did not report it was ready within ${READY_TIMEOUT_MS / 1000}s (are tring's hooks installed?). ` +
+          'Check with read_session, then use send_prompt.'
+    }
   }
 
   /**
@@ -965,30 +1012,36 @@ export class OrchestratorTools {
 
     const prompt = cleanPrompt(String(args['prompt'] ?? ''))
     if (!prompt) return started
-    const ready = await this.ready(s, signal)
-    if (!ready) {
-      return `${started} The first prompt was NOT sent: Claude Code did not report it was ready within ` +
-        `${READY_TIMEOUT_MS / 1000}s (are tring's hooks installed? is the folder trusted?). Check with read_session, then use send_prompt.`
-    }
-    this.deliver(s, prompt)
-    return `${started} First prompt sent. Use wait_for with "${s.id}" for the answer.`
+    const why = await this.ready(s, signal)
+    if (why) return `${started} The first prompt was NOT sent: ${this.notReady(s, why)}`
+    const unsure = await this.submitFirst(s, prompt)
+    return `${started} ${unsure ? `First prompt typed, but ${unsure}` : 'First prompt sent.'} Use wait_for with "${s.id}" for the answer.`
   }
 
-  /** Claude has started (SessionStart hook) and drawn its prompt. */
-  private async ready(s: ToolSession, signal?: AbortSignal): Promise<boolean> {
+  /**
+   * Null once Claude has started (a hook from it, not just a conversation the
+   * tile was told to resume) and drawn its prompt; else why not, read off the
+   * tile's screen where the screen says it: the folder-trust dialog, or a
+   * resume that found no conversation.
+   */
+  private async ready(s: ToolSession, signal?: AbortSignal): Promise<NotReady | null> {
     const until = this.now + READY_TIMEOUT_MS
     let since: number | null = null
-    while (this.now < until && !signal?.aborted) {
-      if (s.tracker.status === 'exited') return false
-      if (s.claude && s.tracker.status !== 'busy') {
+    while (this.now < until) {
+      if (signal?.aborted) return 'aborted'
+      if (s.tracker.status === 'exited') return 'exited'
+      if (s.claude && (s.agentUp?.() ?? true) && s.tracker.status !== 'busy') {
         since ??= this.now
-        if (this.now - since >= READY_SETTLE_MS) return true
+        if (this.now - since >= READY_SETTLE_MS) return null
       } else {
         since = null
+        const screen = s.recentText(40)
+        if (TRUST_PROMPT.test(screen)) return 'trust'
+        if (NO_CONVERSATION.test(screen)) return 'no-conversation'
       }
       await this.sleep(250)
     }
-    return false
+    return 'timeout'
   }
 
   private async waitFor(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {

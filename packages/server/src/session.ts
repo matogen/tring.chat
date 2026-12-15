@@ -11,6 +11,7 @@ import { snapshot } from './snapshot.ts'
 import { Pulse } from './parking.ts'
 import { useModernWidths } from './widths.ts'
 import { commandArgs, defaultShell, interactiveArgs, isShellPrompt, shQuote, usesPosixCd } from './shell.ts'
+import { NO_CONVERSATION } from './type-prompt.ts'
 
 // Both xterm packages are CJS bundles that assign their exports in a way
 // Node's ESM lexer cannot detect, so `import { Terminal }` resolves to
@@ -28,6 +29,13 @@ const CWD_ENFORCE_MS = 400
 const UP_SETTLE_MS = 1500
 /** A brought-back Claude Code that has not reported in by now is not coming: what waited is dropped, never typed into a shell. */
 const WAKE_GIVE_UP_MS = 90_000
+/** How long a typed `claude --resume` is watched for a conversation that is not there. */
+const RESUME_WATCH_MS = 60_000
+/** Output kept while watching: the message, and a line or two around it. */
+const RESUME_TAIL = 400
+/** Escape sequences (CSI, OSC), stripped before the resume watch reads the text. */
+// eslint-disable-next-line no-control-regex
+const ESCAPES = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g
 
 /**
  * Turns off what makes a terminal type on its own: focus reports (`?1004`)
@@ -193,6 +201,8 @@ export class Session {
   /** Brought back, and its Claude Code has not reported in yet: what waits to be typed until it has. */
   private wakeQueue: (() => void)[] | null = null
   private wakeTimer: NodeJS.Timeout | null = null
+  /** A `claude --resume` typed here and not yet up: its output is read for "No conversation found". */
+  private resumeWatch: { id: string; tail: string; until: number } | null = null
 
   /** A device is looking at it now (ws.ts focus). */
   looked(): void {
@@ -296,6 +306,7 @@ export class Session {
     this.pty.onData((chunk) => {
       if (this.pulse.feed(Buffer.byteLength(chunk), Date.now())) this.heardAt = Date.now()
       this.signal((t, now) => t.output(Buffer.byteLength(chunk), now))
+      if (this.resumeWatch) this.watchResume(chunk)
       this.term.write(chunk)
       this.onData?.(chunk)
     })
@@ -594,7 +605,39 @@ export class Session {
   private typeResume(conv: ClaudeConversation, posix: boolean): void {
     if (this.disposed || this.hasInput) return
     const cd = posix && conv.cwd && conv.cwd !== this.spawnCwd ? `cd -- ${shQuote(conv.cwd)} && ` : ''
+    this.resumeIn(conv, cd)
+  }
+
+  /** Types `claude --resume <id>`, and watches what it prints for a conversation that is not there. */
+  private resumeIn(conv: { id: string }, cd: string): void {
+    this.resumeWatch = { id: conv.id, tail: '', until: Date.now() + RESUME_WATCH_MS }
     this.pty.write(`${cd}claude ${this.claudeArgs ? `${this.claudeArgs} ` : ''}--resume ${conv.id}\r`)
+  }
+
+  /** Output while a resume is typed: until Claude Code reports in, or the watch ends. */
+  private watchResume(chunk: string): void {
+    const w = this.resumeWatch!
+    if (this.agentCwd || Date.now() > w.until) { this.resumeWatch = null; return }
+    w.tail = (w.tail + chunk.replace(ESCAPES, '')).slice(-RESUME_TAIL)
+    if (NO_CONVERSATION.test(w.tail)) this.resumeFailed(w.id)
+  }
+
+  /**
+   * `claude --resume` found no conversation and left the bare shell. Said,
+   * rather than left looking like a Claude tile that never came up: the
+   * conversation is forgotten (so no restart types it again), what waited to
+   * be typed is dropped, and the agent view notes why.
+   */
+  private resumeFailed(id: string): void {
+    this.resumeWatch = null
+    this.lastError = `claude --resume found no conversation ${id}`
+    console.warn(`tring: ${this.name ?? this.id}: claude --resume found no conversation ${id}` +
+      (this.wakeQueue?.length ? `; ${this.wakeQueue.length} prompt(s) not typed` : ''))
+    this.wakeQueue = null
+    if (this.wakeTimer) clearTimeout(this.wakeTimer)
+    this.wakeTimer = null
+    if (this.claude?.id === id) this.setClaude(null)
+    this.onStatusChange?.()
   }
 
   /** Marks it parked, before its Claude Code is ended (parking.ts). False when there is no conversation to bring back. */
@@ -627,7 +670,7 @@ export class Session {
     this.wakeTimer.unref?.()
     const posix = process.platform !== 'win32'
     const cd = posix && conv.cwd && conv.cwd !== this.spawnCwd ? `cd -- ${shQuote(conv.cwd)} && ` : ''
-    this.pty.write(`${cd}claude ${this.claudeArgs ? `${this.claudeArgs} ` : ''}--resume ${conv.id}\r`)
+    this.resumeIn(conv, cd)
     this.onClaudeChange?.()
     return true
   }

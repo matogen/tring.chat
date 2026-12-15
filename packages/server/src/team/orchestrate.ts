@@ -1,7 +1,7 @@
 import path from 'node:path'
 import type { ProjectInfo } from '@tring/shared/protocol'
 import { TASK_PRIORITIES, type Actor, type TaskPriority, type WorkspaceRepo, type WorkspaceView } from '@tring/shared/team'
-import { TAB_NAME_MAX, ToolError, type ToolDef, type ToolSession } from '../orchestrator-tools.ts'
+import { TAB_NAME_MAX, ToolError, type PromptOutcome, type ToolDef, type ToolSession } from '../orchestrator-tools.ts'
 import { branchSlug } from '../git-worktrees.ts'
 import { findTask, onUnfinishedWork } from './board.ts'
 import { roleBrief } from './brief.ts'
@@ -96,8 +96,8 @@ export interface TeamFlowDeps {
   worktree(repoDir: string, branch: string, base: string): Promise<{ dir: string; note: string }>
   /** What a new branch starts from in this repo: develop, else origin's default branch. */
   baseOf(repoDir: string): Promise<string>
-  /** Types `text` once Claude Code in `s` is ready (create_session's wait); false when it never was. */
-  promptWhenReady(s: ToolSession, text: string, signal?: AbortSignal): Promise<boolean>
+  /** Types `text` once Claude Code in `s` is ready (create_session's wait), confirmed; not typed when it never was, and why. */
+  promptWhenReady(s: ToolSession, text: string, signal?: AbortSignal): Promise<PromptOutcome>
   /** Where a brief goes when the tile was not ready in time: typed once it is. */
   deliver?: DeliveryQueue
   place?(dir: string): Promise<TilePlace | null>
@@ -257,12 +257,13 @@ export class TeamFlow {
     })
     const started = `Opened slot ${s.slot} (id ${s.id}) in ${ws.projectName ?? 'its tab'} running claude${model ? ` --model ${model}` : ''} in ${dir}, ` +
       `assigned ${task.key}${role ? ` as ${role}` : ''}.`
-    if (await this.d.promptWhenReady(s, text, signal)) return `${started} Its brief is typed in.`
+    const brief = await this.d.promptWhenReady(s, text, signal)
+    if (brief.typed) return `${started} Its brief is typed in.${brief.note ? ` ${brief.note}` : ''}`
     this.d.deliver?.enqueue({
       to: { kind: 'tile', sessionId: s.id, tile: { projectId: s.projectId, slot: s.slot, sessionId: s.id, claude: null, name: s.name } },
       why: 'assignment', workspaceId: ws.id, taskId: task.id, text,
     })
-    return `${started} Claude Code was not ready in time, so its brief will be typed once it is.`
+    return `${started} Its brief is not typed yet: ${brief.note} It will be typed once Claude Code is ready.`
   }
 
   /** Agents running in the workspace now, counting tiles assigned a moment ago that discovery has not seen yet. */
