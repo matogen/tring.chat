@@ -1,7 +1,7 @@
 import type { InboxItem } from '@tring/shared/protocol'
 import type { SessionStatus } from '@tring/shared/status'
 import type { TileRef } from '@tring/shared/team'
-import { cleanPrompt, typeBlock, typePrompt } from '../type-prompt.ts'
+import { cleanPrompt, submitPrompt, typeBlock, typePrompt, type SubmitTiming } from '../type-prompt.ts'
 import type { Delivery, DeliveryQueue } from './team.ts'
 
 /**
@@ -27,6 +27,11 @@ export interface DeliverySession {
   agentUp(): boolean
   write(data: string): void
   prompted?(): void
+  /**
+   * When a prompt last went in, moved again by its UserPromptSubmit hook: with
+   * it, a delivery is confirmed (submitPrompt) rather than typed blind.
+   */
+  promptedAt?: number
 }
 
 export interface DelivererDeps {
@@ -40,6 +45,8 @@ export interface DelivererDeps {
   /** A decision's answer was typed (Team.delivered). */
   onDelivered?(decisionId: string): void
   type?(s: DeliverySession, text: string): void
+  /** How a confirmed delivery waits for its submit; replaced in tests. */
+  submitTiming?: Partial<SubmitTiming>
   now?(): number
   /** How long a tile must have been quiet. */
   quietMs?: number
@@ -51,6 +58,8 @@ const MAX_QUEUED = 50
 export class Deliverer implements DeliveryQueue {
   private readonly queues = new Map<string, { to: Delivery['to']; items: Delivery[] }>()
   private timer: ReturnType<typeof setInterval> | null = null
+  /** Queues whose last item is still being submitted: the next waits until Claude Code took it, or gave up. */
+  private readonly typing = new Set<string>()
 
   constructor(private readonly d: DelivererDeps) {}
 
@@ -83,6 +92,7 @@ export class Deliverer implements DeliveryQueue {
   /** Types the next item of every queue whose tile is free now. */
   tick(): void {
     for (const [key, q] of this.queues) {
+      if (this.typing.has(key)) continue
       const s = this.target(q.to)
       if (!s || !this.free(s)) continue
       const item = q.items.shift()!
@@ -90,8 +100,14 @@ export class Deliverer implements DeliveryQueue {
       const text = cleanPrompt(item.text)
       if (!text) continue
       s.prompted?.()
-      ;(this.d.type ?? typePrompt)(s, text)
       if (item.decisionId) this.d.onDelivered?.(item.decisionId)
+      if (this.d.type || s.promptedAt === undefined) { (this.d.type ?? typePrompt)(s, text); continue }
+      // Confirmed, as create_session's first prompt is: a brief that names an image loses a lone Enter (Bug 4).
+      this.typing.add(key)
+      const sent = s.promptedAt
+      void submitPrompt(s, text, () => (s.promptedAt ?? 0) > sent, this.d.submitTiming).then((r) => {
+        if (!r.submitted) console.warn(`tring: a team ${item.why} was typed into ${key}, but Claude Code did not show it took it after ${r.enters} Enters`)
+      }, () => {}).finally(() => { this.typing.delete(key); this.tick() })
     }
   }
 

@@ -170,6 +170,28 @@ describe('Session', () => {
     expect(changes).toBeGreaterThan(0)
   })
 
+  it('a live resume redrawing history that holds the words, before its hook, keeps its conversation and queue', async () => {
+    const s = make()
+    const conv = { id: '0f8e2a6c-1b2d-4c3e-9f4a-5b6c7d8e9f0a', cwd: process.cwd() }
+    // `claude` redraws a conversation that once discussed a failed resume, then
+    // stays running (no shell prompt follows), and has not sent its first hook.
+    s.write(process.platform === 'win32'
+      ? `function claude { Write-Output ('> earlier: No conversation' + ' found with session ID: ' + $args[-1]); Write-Output 'history-drawn'; Start-Sleep -Seconds 30 }\r`
+      : `claude() { echo "> earlier: No conversation"" found with session ID: \${@: -1}"; echo history-drawn; sleep 30; }\n`)
+    s.setClaude(conv)
+    expect(s.park()).toBe(true)
+    expect(s.unpark()).toBe(true)
+    const queued: string[] = []
+    s.whenUp(() => queued.push('carry on'))
+    await waitFor(() => s.serialize().includes('history-drawn'), 20_000)
+    await new Promise((r) => setTimeout(r, 300))
+    expect(s.claude).toEqual(conv)
+    expect(s.lastError).toBeNull()
+    // Still waiting for its Claude Code to report in, the prompt with it.
+    expect(s.waking).toBe(true)
+    expect(queued).toEqual([])
+  })
+
   it('stops watching once Claude Code has reported in: the words in its own output are not a failed resume', async () => {
     const s = make()
     const conv = { id: '0f8e2a6c-1b2d-4c3e-9f4a-5b6c7d8e9f0a', cwd: process.cwd() }

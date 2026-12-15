@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { hasImagePath, IMAGE_SETTLE_MS, NO_CONVERSATION, pasteSettleMs, submitPrompt, unconfirmed, PASTE_SETTLE_MS } from '../src/type-prompt.ts'
+import { hasImagePath, IMAGE_SETTLE_MS, pasteSettleMs, resumeNotFound, submitPrompt, unconfirmed, PASTE_SETTLE_MS } from '../src/type-prompt.ts'
 
 /** A terminal that records what is written, and a clock that only moves when slept on. */
 function tile(takesEnter: (enters: number, at: number) => boolean) {
@@ -74,9 +74,30 @@ describe('submitting a prompt typed into a Claude tile', () => {
     expect(hasImagePath('run the tests')).toBe(false)
   })
 
-  it('reads claude --resume\'s "No conversation found", spaces or not', () => {
-    expect(NO_CONVERSATION.test('No conversation found with session ID: 4829d509')).toBe(true)
-    expect(NO_CONVERSATION.test('Noconversationfound')).toBe(true)
-    expect(NO_CONVERSATION.test('Resuming conversation')).toBe(false)
+})
+
+describe('resumeNotFound: claude --resume found no conversation', () => {
+  const id = '4829d509-83c4-4775-a266-f94c990d0e69'
+
+  it('is Claude Code\'s message naming the conversation, then the shell\'s prompt', () => {
+    expect(resumeNotFound(`PS C:\\repo> claude --resume ${id}\r\nNo conversation found with session ID: ${id}\r\nPS C:\\repo>`, id)).toBe(true)
+    expect(resumeNotFound(`me@box:~/repo$ claude --resume ${id}\nNo conversation found with session ID: ${id}\nme@box:~/repo$ `, id)).toBe(true)
+    // Spaces drawn as cursor moves leave none once escapes are stripped.
+    expect(resumeNotFound(`Noconversationfoundwithsession ID:${id}\nPS C:\\repo>`, id)).toBe(true)
+  })
+
+  it('is not a resumed conversation redrawing history that holds the words, before its hook', () => {
+    const history = [
+      `> claude --resume ${id} said: No conversation found with session ID: ${id}`,
+      '  So the tile was left at a bare shell. Let me fix that.',
+      '╭───────────────────────────────╮', '│ >                             │', '╰───────────────────────────────╯',
+    ].join('\n')
+    expect(resumeNotFound(history, id)).toBe(false)
+    expect(resumeNotFound('No conversation found', id)).toBe(false)
+  })
+
+  it('is not the message for another conversation, nor one the prompt has not followed yet', () => {
+    expect(resumeNotFound('No conversation found with session ID: 0f8e2a6c-1b2d-4c3e-9f4a-5b6c7d8e9f0a\nPS C:\\repo>', id)).toBe(false)
+    expect(resumeNotFound(`No conversation found with session ID: ${id}\n`, id)).toBe(false)
   })
 })

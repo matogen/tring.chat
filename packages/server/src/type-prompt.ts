@@ -1,3 +1,5 @@
+import { isShellPrompt } from './shell.ts'
+
 /**
  * A prompt typed into an agent's terminal, the way a person pasting it would.
  *
@@ -136,8 +138,20 @@ export function unconfirmed(r: Submitted): string {
 }
 
 /**
- * What `claude --resume <id>` prints for a conversation that is not there,
- * before it exits back to the shell. Spaces may arrive as cursor moves, which
- * leave nothing once escape sequences are stripped.
+ * Whether `text` (a tile's screen, or its output with escapes stripped) shows
+ * `claude --resume <id>` finding no conversation: Claude Code's own message,
+ * naming that id, and then the shell's prompt, since a resume that failed
+ * always drops back to the shell. The words alone are not enough: a resumed
+ * conversation redraws its history before it reports in, and that history can
+ * hold them. Spaces may arrive as cursor moves, which leave nothing once
+ * escapes are stripped.
  */
-export const NO_CONVERSATION = /No\s*conversation\s*found/i
+export function resumeNotFound(text: string, id: string): boolean {
+  const said = new RegExp(`No\\s*conversation\\s*found\\s*with\\s*session\\s*ID:?\\s*${id.replace(/[^0-9a-f-]/gi, '')}`, 'gi')
+  let end = -1
+  for (const m of text.matchAll(said)) end = m.index + m[0].length
+  if (end < 0) return false
+  const after = text.slice(end).split(/\r\n|\r|\n/).map((l) => l.trim()).filter(Boolean)
+  const last = after.at(-1)
+  return last !== undefined && isShellPrompt(last)
+}

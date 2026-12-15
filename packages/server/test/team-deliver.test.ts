@@ -139,3 +139,29 @@ describe('Deliverer', () => {
     expect(s.typed).toEqual(['hi there'])
   })
 })
+
+describe('Deliverer: a confirmed delivery (Bug 4)', () => {
+  it('presses Enter until Claude Code takes a brief that names an image, and holds the next one until then', async () => {
+    const wrote: string[] = []
+    let enters = 0
+    // A real tile: its UserPromptSubmit hook moves promptedAt. The first two Enters land while the image is read in.
+    const s: DeliverySession & { promptedAt: number } = {
+      id: 's1', projectId: 'p1', slot: 0, claude: { id: 'c-s1' }, tracker: { status: 'idle', since: 0 }, agentUp: () => true,
+      promptedAt: 0, prompted() { this.promptedAt = Date.now() },
+      write(d: string) { wrote.push(d); if (d === '\r' && ++enters === 3) s.promptedAt = s.promptedAt + 1 },
+    }
+    const d = new Deliverer({
+      session: (id) => (id === 's1' ? s : undefined), at: () => s, orchestrator: () => null, inbox: { list: () => [] },
+      now: () => 10_000, submitTiming: { confirmMs: 300, maxConfirmMs: 1200, tries: 5, sleep: async () => {} },
+    })
+    const brief = 'You are developer T1. Start from C:\\Users\\me\\.config\\tring\\uploads\\1b1ecb6f65cf9268.png.\nThen the rest of the brief.'
+    d.enqueue(toTile(s, brief, { why: 'assignment' }))
+    d.enqueue(toTile(s, 'a mention'))
+    // The mention waits while the brief is still being submitted.
+    expect(wrote.filter((w) => w.startsWith('\x1b[200~'))).toEqual([`\x1b[200~${brief}\x1b[201~`])
+    await new Promise((r) => setTimeout(r, 20))
+    expect(wrote.filter((w) => w === '\r').length).toBeGreaterThanOrEqual(3)
+    expect(d.pending().map((x) => x.text)).toEqual([])
+    expect(wrote.filter((w) => w.startsWith('\x1b[200~'))).toEqual([`\x1b[200~${brief}\x1b[201~`, '\x1b[200~a mention\x1b[201~'])
+  })
+})

@@ -5,7 +5,7 @@ import { gitDiff } from './git-diff.ts'
 import {
   defaultWorktreePath, normal, realGit, repoName, samePath, type GitOps, type GitPlace, type Worktree,
 } from './git-worktrees.ts'
-import { cleanPrompt, NO_CONVERSATION, submitPrompt, typeBlock, typePrompt, unconfirmed, type Submitted } from './type-prompt.ts'
+import { cleanPrompt, resumeNotFound, submitPrompt, typeBlock, typePrompt, unconfirmed, type Submitted } from './type-prompt.ts'
 import { findTranscript, readTranscript, type Transcript, type Turn } from './transcript.ts'
 import { defaultTranscriptDir } from './usage.ts'
 
@@ -1037,7 +1037,7 @@ export class OrchestratorTools {
         since = null
         const screen = s.recentText(40)
         if (TRUST_PROMPT.test(screen)) return 'trust'
-        if (NO_CONVERSATION.test(screen)) return 'no-conversation'
+        if (s.claude && resumeNotFound(screen, s.claude.id)) return 'no-conversation'
       }
       await this.sleep(250)
     }

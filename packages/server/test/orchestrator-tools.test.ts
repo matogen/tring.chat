@@ -331,6 +331,15 @@ describe('create_session', () => {
     expect(msg).toMatch(/back at a plain shell/)
   })
 
+  it('does not report a live resume whose redrawn history holds those words', async () => {
+    const id = '4829d509-83c4-4775-a266-f94c990d0e69'
+    const screen = `> it said No conversation found with session ID: ${id}\n  so I fixed the watch.\n│ >                     │`
+    // Its Claude Code reports in 6 s after the start.
+    const { t } = live(() => true, screen, () => clock.t > 7000)
+    const msg = await t.call('create_session', { resume: id, prompt: 'carry on' })
+    expect(msg).toMatch(/First prompt sent/)
+  })
+
   it('does not take a resumed conversation for a ready Claude Code before Claude Code reports in', async () => {
     const id = '4829d509-83c4-4775-a266-f94c990d0e69'
     // Its Claude Code reports in 6 s after the start.
