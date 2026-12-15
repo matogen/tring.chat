@@ -37,7 +37,7 @@ export function barSignature(i: BarInputs): string {
     i.projects.map((p) => [p.id, p.name, p.root, p.sessions.filter((s) => s.status === 'done').length]),
     i.viewedId, i.update ? [i.update.current, i.update.latest] : null, i.usageActive,
     i.inbox.open, i.inbox.count, Object.entries(i.tickets).sort(), [...i.fresh].sort(), i.sound, i.usage,
-    i.group ? [[...i.group.ids].sort(), i.group.grouped, i.group.open] : null,
+    i.group?.grouped ? [[...i.group.ids].sort(), i.group.open] : null,
   ])
 }
 

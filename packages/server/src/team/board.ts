@@ -211,6 +211,8 @@ function run(d: BoardState, op: BoardOp, actor: Actor, now: number, newId: () =>
       w.repos = (op.repos ?? []).map((r) => ({ ...r }))
       if (op.maxAgents !== undefined) w.maxAgents = agents(op.maxAgents)
       w.roster = seatRoster(w.id, ctx.rosterRoles?.length ? ctx.rosterRoles : rosterRoles(DEFAULT_TEAM_ROSTER))
+      // None yet: deleting it closes only what assign_task opens from here on (Team.removalOf).
+      w.spawned = []
       d.workspaces.push(w)
       log(w.id, 'workspace-created', `started workspace ${w.name} with ${w.roster.map(memberLabel).join(', ')}`)
       return w.id
@@ -466,9 +468,10 @@ function run(d: BoardState, op: BoardOp, actor: Actor, now: number, newId: () =>
       if (typeof op.sessionId !== 'string' || typeof op.claude !== 'string') return fail('sessionId and claude are required')
       for (const w of d.workspaces) for (const m of w.roster ?? []) if (m.tile?.sessionId === op.sessionId && !m.tile.claude) m.tile = { ...m.tile, claude: op.claude }
       for (const t of d.tasks) if (t.assignee?.sessionId === op.sessionId && !t.assignee.claude) t.assignee = { ...t.assignee, claude: op.claude }
+      // A spawned tile follows its conversation (a /clear starts another): a restart finds it by the one it runs now.
       for (const w of d.workspaces) {
-        if (w.spawned?.some((t) => t.sessionId === op.sessionId && !t.claude)) {
-          w.spawned = w.spawned.map((t) => (t.sessionId === op.sessionId && !t.claude ? { ...t, claude: op.claude } : t))
+        if (w.spawned?.some((t) => t.sessionId === op.sessionId && t.claude !== op.claude)) {
+          w.spawned = w.spawned.map((t) => (t.sessionId === op.sessionId ? { ...t, claude: op.claude } : t))
         }
       }
       return undefined

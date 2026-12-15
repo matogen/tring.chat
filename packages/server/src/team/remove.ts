@@ -18,6 +18,10 @@ export interface CloseDeps {
   kill(sessionId: string): void
   /** Forgets tiles of a tab not opened since the restart: they have no process. */
   forget(projectId: string, slots: number[]): void
+  /** The live tile in that slot running that conversation: an asleep one whose tab was opened meanwhile. */
+  liveAt(projectId: string, slot: number, claude: string | null): string | null
+  /** The tiles in a tab now, live and asleep: its slots. */
+  tabSlots(projectId: string): number[]
   deleteProject(projectId: string): void
   /** Every process, with its parent; read once. */
   processes(): Promise<Proc[]>
@@ -26,8 +30,15 @@ export interface CloseDeps {
 }
 
 export async function closeRemoval(r: WorkspaceRemoval, d: CloseDeps): Promise<void> {
-  const live = r.tiles.filter((t): t is typeof t & { sessionId: string } => t.sessionId !== null)
-  const procs = live.length ? await d.processes().catch((): Proc[] => []) : []
+  // An asleep tile whose tab was opened since the plan is a live one now.
+  const tiles = r.tiles.map((t) => (t.sessionId === null ? { ...t, sessionId: d.liveAt(t.projectId, t.slot, t.claude) } : t))
+  const live = tiles.filter((t): t is typeof t & { sessionId: string } => t.sessionId !== null)
+  const procs = live.length
+    ? await d.processes().catch((err: Error): Proc[] => {
+      console.warn('tring: listing processes to end a deleted workspace\'s agents; only their tiles close:', err.message)
+      return []
+    })
+    : []
   for (const t of live) {
     const shell = d.shellPid(t.sessionId)
     const agent = shell === null ? null : claudeUnder(procs, shell)
@@ -35,7 +46,8 @@ export async function closeRemoval(r: WorkspaceRemoval, d: CloseDeps): Promise<v
     d.kill(t.sessionId)
   }
   const asleep = new Map<string, number[]>()
-  for (const t of r.tiles) if (t.sessionId === null) asleep.set(t.projectId, [...asleep.get(t.projectId) ?? [], t.slot])
+  for (const t of tiles) if (t.sessionId === null) asleep.set(t.projectId, [...asleep.get(t.projectId) ?? [], t.slot])
   for (const [projectId, slots] of asleep) d.forget(projectId, slots)
-  if (r.tab) d.deleteProject(r.tab.id)
+  // Looked at again: a tile the user opened in it while the agents were ended keeps the tab, and itself.
+  if (r.tab && d.tabSlots(r.tab.id).length === 0) d.deleteProject(r.tab.id)
 }

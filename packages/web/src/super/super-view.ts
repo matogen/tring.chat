@@ -429,9 +429,9 @@ export class SuperView {
       title: `Delete ${w.name}?`, lines: t.lines, items: t.tiles, confirm: t.confirm, yes: 'Delete',
       pending: w.repos.length ? 'Checking its worktrees for uncommitted changes…' : '',
     }, () => {
+      // Not navigated from here: refused (an agent went busy since), it stays in view with the reason;
+      // deleted, its route falls back by itself once the board no longer has it (resolveRoute).
       ctx.host.send({ op: 'deleteWorkspace', workspaceId: w.id, ...(t.busy ? { busyOk: true } : {}) })
-      // Its tab may go with it.
-      this.go({ ...HOME, projectId: w.removal?.tab ? null : w.projectId })
     })
     if (!w.repos.length) return
     api<WorkspaceGit>(`/api/team/workspaces/${encodeURIComponent(w.id)}/git`).then((git) => {

@@ -57,6 +57,8 @@ async function rig(git?: { repo: string }) {
     { pid: t.pid + 5000, ppid: t.pid, started: '0', name: 'claude.exe' },
     { pid: t.pid + 9000, ppid: t.pid + 5000, started: '0', name: 'node.exe' },
   ])
+  /** Runs while the closer lists processes: what the user does in those seconds. */
+  const hooks: { listing?: () => Promise<void> | void } = {}
   const killedTrees: number[] = []
   const closedTiles: string[] = []
   const deletedTabs: string[] = []
@@ -81,9 +83,14 @@ async function rig(git?: { repo: string }) {
     close: (removal) => closeRemoval(removal, {
       shellPid: (id) => tiles.get(id)?.pid ?? null,
       kill: killTile,
-      forget: (projectId, slots) => forgotten.push({ projectId, slots }),
+      forget: (projectId, slots) => {
+        forgotten.push({ projectId, slots })
+        asleep.set(projectId, (asleep.get(projectId) ?? []).filter((a) => !slots.includes(a.slot)))
+      },
+      liveAt: (projectId, slot, claude) => [...tiles.values()].find((t) => t.projectId === projectId && t.slot === slot && !!claude && t.claude?.id === claude)?.id ?? null,
+      tabSlots: (projectId) => [...[...tiles.values()].filter((t) => t.projectId === projectId).map((t) => t.slot), ...(asleep.get(projectId) ?? []).map((a) => a.slot)],
       deleteProject: (id) => { deletedTabs.push(id); const i = projects.findIndex((p) => p.id === id); if (i >= 0) projects.splice(i, 1) },
-      processes: async () => procs(),
+      processes: async () => { await hooks.listing?.(); return procs() },
       killTree: async (pid) => { killedTrees.push(pid) },
     }),
   })
@@ -107,7 +114,7 @@ async function rig(git?: { repo: string }) {
   const call = (name: string, args: Record<string, unknown>) => flow.call(name, args)
   /** The closer runs in the background: lets it finish. */
   const settle = async (): Promise<void> => { for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)) }
-  return { team, flow, call, projects, tiles, create, asleep, killedTrees, closedTiles, deletedTabs, forgotten, settle, root }
+  return { team, flow, call, projects, tiles, create, asleep, killedTrees, closedTiles, deletedTabs, forgotten, settle, root, hooks }
 }
 
 /** A team workspace whose plan is approved and whose orchestrator has given T1 and T2 to two agents. */
@@ -248,6 +255,74 @@ describe('deleting a workspace', () => {
     expect(r.forgotten).toEqual([{ projectId: p.id, slots: agents.map((a) => a.slot) }])
     expect(r.killedTrees).toEqual([])
     expect(r.deletedTabs).toEqual([p.id])
+  })
+
+  it('closes no tile of a new workspace before its orchestrator opens one, though the user gave theirs a task', async () => {
+    const r = await rig()
+    await r.call('start_workspace', { name: 'Refunds', ticket_key: 'ABC-12', brief: 'Refunds in ZAR.', repos: [{ path: r.root }] })
+    const ws = r.team.board().workspaces[0]!
+    expect(ws.spawned).toEqual([])
+    await r.call('propose_plan', { workspace: ws.id, tasks: [{ title: 'Endpoint' }] })
+    await r.team.act(`${PLAN_CARD}${ws.id}`, 'approve')
+    // The user's own tile in the team's tab, given T1 on the board.
+    const mine = r.create(ws.projectId!, { cwd: '/src', command: 'claude', name: 'mine' })!
+    r.team.changed()
+    expect(r.team.apply({ op: 'attachTile', workspaceId: ws.id, sessionId: mine.id }, USER).error).toBeUndefined()
+    expect(r.team.apply({ op: 'assignTask', taskId: r.team.board().tasks[0]!.id, sessionId: mine.id }, USER).error).toBeUndefined()
+    expect(r.team.removal(ws.id)).toEqual({ tiles: [], tab: null, kept: 1 })
+    r.team.apply({ op: 'deleteWorkspace', workspaceId: ws.id }, USER)
+    await r.settle()
+    expect(r.closedTiles).toEqual([])
+    expect(r.deletedTabs).toEqual([])
+  })
+
+  it('keeps the tab when the user opens a tile in it while its agents are being ended', async () => {
+    const r = await rig()
+    const { ws } = await staffed(r)
+    let theirs: Tile | null = null
+    r.hooks.listing = () => { theirs = r.create(ws.projectId!, { cwd: '/src', command: 'claude', name: 'mine' }) }
+    r.team.apply({ op: 'deleteWorkspace', workspaceId: ws.id }, USER)
+    await r.settle()
+    expect(r.closedTiles).toHaveLength(2)
+    expect(r.tiles.has(theirs!.id)).toBe(true)
+    expect(r.deletedTabs).toEqual([])
+  })
+
+  it('closes an agent of a tab opened again since the restart, live, by its conversation', async () => {
+    const r = await rig()
+    const { ws, agents } = await staffed(r)
+    agents.forEach((a, i) => { a.claude = { id: `conv-${i}`, cwd: '/src' }; r.team.onHook(a.id, 'SessionStart', { session_id: `conv-${i}` }) })
+    const p = r.projects.find((x) => x.id === ws.projectId)!
+    r.asleep.set(p.id, agents.map((a, i) => ({ slot: a.slot, name: a.name, claude: { id: `conv-${i}` } })))
+    const back = agents.map((a) => { r.tiles.delete(a.id); return a })
+    p.sessions = []
+    r.team.changed()
+    expect(r.team.removal(ws.id)!.tiles.every((t) => t.sessionId === null)).toBe(true)
+    // The user opens the tab before the board has recomputed: its tiles come back live, same slots and conversations.
+    const woke = back.map((a, i) => { const t = r.create(p.id, { cwd: '/src', command: 'claude', name: a.name }, a.slot)!; t.claude = { id: `conv-${i}`, cwd: '/src' }; return t })
+    r.asleep.delete(p.id)
+    r.team.apply({ op: 'deleteWorkspace', workspaceId: ws.id }, USER)
+    await r.settle()
+    expect(r.closedTiles.sort()).toEqual(woke.map((t) => t.id).sort())
+    expect(r.killedTrees.sort()).toEqual(woke.map((t) => t.pid + 5000).sort())
+    expect(r.deletedTabs).toEqual([p.id])
+  })
+
+  it('follows an agent to its new conversation (a /clear), so a restart still finds it', async () => {
+    const r = await rig()
+    const { ws, agents } = await staffed(r)
+    const a = agents[0]!
+    a.claude = { id: 'first', cwd: '/src' }
+    r.team.onHook(a.id, 'SessionStart', { session_id: 'first' })
+    a.claude = { id: 'second', cwd: '/src' }
+    r.team.onHook(a.id, 'SessionStart', { session_id: 'second' })
+    expect(r.team.board().workspaces[0]!.spawned?.find((t) => t.sessionId === a.id)?.claude).toBe('second')
+    // Restarted: a new session id in the same slot, resuming the conversation it ran last.
+    r.tiles.delete(a.id)
+    const back = r.create(ws.projectId!, { cwd: '/src', command: 'claude', name: a.name }, a.slot)!
+    back.claude = { id: 'second', cwd: '/src' }
+    r.team.changed()
+    expect(r.team.removal(ws.id)!.tiles.map((t) => t.sessionId)).toContain(back.id)
   })
 
   it('a screen cannot mark a tile as the workspace\'s own', async () => {

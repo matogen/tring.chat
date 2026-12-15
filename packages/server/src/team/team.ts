@@ -366,7 +366,7 @@ export class Team {
     // Its conversation, now known, is how its seat and tasks know it after a resume in place (roster.ts memberOfTile).
     const conv = event === 'SessionStart' ? payload?.session_id : undefined
     if (conv && this.d.store.get().workspaces.some((w) => w.roster?.some((m) => m.tile?.sessionId === sessionId && !m.tile.claude) ||
-      w.spawned?.some((t) => t.sessionId === sessionId && !t.claude))) {
+      w.spawned?.some((t) => t.sessionId === sessionId && t.claude !== conv))) {
       this.run({ op: 'noteClaude', sessionId, claude: conv }, SYSTEM)
     }
     if (event === 'Stop') this.finished(s, payload ?? {})

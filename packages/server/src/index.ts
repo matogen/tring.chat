@@ -386,6 +386,11 @@ async function main(): Promise<void> {
       shellPid: (id) => pm.findSession(id)?.pid ?? null,
       kill: (id) => pm.findManager(id)?.kill(id),
       forget: (projectId, slots) => pm.forget(projectId, slots),
+      liveAt: (projectId, slot, claude) => {
+        const s = pm.managerFor(projectId)?.at(slot)
+        return s && claude && s.claude?.id === claude ? s.id : null
+      },
+      tabSlots: (projectId) => [...(pm.managerFor(projectId)?.list() ?? []).map((s) => s.slot), ...pm.asleep(projectId).map((p) => p.slot)],
       deleteProject: (id) => pm.deleteProject(id),
       processes: () => listProcesses(),
       killTree: (pid) => killTree(pid),

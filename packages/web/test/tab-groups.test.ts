@@ -68,7 +68,7 @@ describe('the workspace tab group', () => {
     expect(on.main.flatMap((x) => x.sessions)).toEqual([])
   })
 
-  it('repaints the bar when the group is turned on, folded or gains a tab', () => {
+  it('repaints the bar when the group is turned on, folded or gains a tab, and not for workspaces while it is off', () => {
     const base: BarInputs = {
       projects, viewedId: 'cv', update: null, usageActive: false, inbox: { open: false, count: 0 }, tickets: {}, fresh: new Set(), sound: true, usage: false,
     }
@@ -78,5 +78,8 @@ describe('the workspace tab group', () => {
     expect(at(g)).not.toBe(at({ ...g, open: true }))
     expect(at(g)).not.toBe(at({ ...g, ids: ['da57', 'ttr'] }))
     expect(at({ ...g, ids: ['ttr', 'da57'] })).toBe(at({ ...g, ids: ['da57', 'ttr'] }))
+    // Off, the group draws nothing: a workspace started or deleted does not rebuild the bar.
+    expect(at({ ids: ['da57'], grouped: false, open: false })).toBe(at({ ids: ['da57', 'ttr'], grouped: false, open: true }))
+    expect(at({ ids: ['da57'], grouped: false, open: false })).toBe(at(undefined))
   })
 })
