@@ -174,7 +174,7 @@ describe('prompts queued while a tile comes back (T15)', () => {
     pty.print(`${PROMPT}claude --resume ${UUID}\r\nNo conversation found with session ID: ${UUID}\r\n${PROMPT}`)
     expect(typed).toEqual([])
     expect(dropped).toHaveLength(2)
-    expect(dropped[0]).toMatch(/^one: claude --resume found no conversation 5922bf80/)
+    expect(dropped[0]).toBe(`one: claude --resume found no conversation ${UUID}, so its Claude Code did not come back`)
     expect(s.waking).toBe(false)
     // Nothing left to drop on exit.
     pty.exit(1)

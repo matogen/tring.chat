@@ -746,7 +746,7 @@ export class Session {
     this.lastError = `${NO_CONVERSATION} ${id}`
     console.warn(`tring: ${this.name ?? this.id}: ${NO_CONVERSATION} ${id}` +
       (this.wakeQueue?.length ? `; ${this.wakeQueue.length} prompt(s) not typed` : ''))
-    this.dropQueue(`claude --resume found no conversation ${id} ("${NO_CONVERSATION}"), so its Claude Code did not come back`)
+    this.dropQueue(`${NO_CONVERSATION} ${id}, so its Claude Code did not come back`)
     if (this.claude?.id === id) this.setClaude(null)
     this.onStatusChange?.()
   }
