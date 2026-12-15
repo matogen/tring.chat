@@ -33,6 +33,7 @@ import {
   applyRing, fitRing, placeInGrid, ringSize, setRingSize, type RingSize,
 } from './ring-layout.ts'
 import { renderBar } from './project-bar.ts'
+import { isGroupOpen, isGrouped, setGroupOpen, setGrouped, shownOrder, splitTabs, workspaceTabIds } from './tab-groups.ts'
 import { paintSwitcherLabel, renderSwitcher } from './switcher.ts'
 import { barSignature, overviewCovers, stackSignature, switcherSignature } from './repaint.ts'
 import { applyUpright, phoneQuery, readUpright, uprightSection } from './orientation.ts'
@@ -457,6 +458,9 @@ function handleMessage(msg: ServerMessage): void {
     case 'team':
       superView.setState(msg.state)
       setSuperSetting(msg.state.enabled)
+      // Which tabs are a workspace's, for the workspace tab group.
+      workspaceTabs = workspaceTabIds(msg.state)
+      paintBar()
       break
     case 'inbox': {
       inboxItems = msg.items
@@ -484,18 +488,28 @@ const barCallbacks = () => ({
   onInbox: () => toggleInbox(),
 })
 
+/** The tabs started for a Super-Orchestrator workspace (tab-groups.ts), from its last `team` state. */
+let workspaceTabs = new Set<string>()
+
+/** The tabs as the bar and the project picker show them: a workspace's in their group when it is on. */
+const shownTabs = (): ProjectInfo[] => shownOrder(splitTabs(projects, workspaceTabs, isGrouped()))
+
 /** Rebuilt only when what it shows changes: a finger may be on a tab (repaint.ts). */
 let barSig = ''
 function paintBar(): void {
   const inbox = { open: inboxPanel.isOpen, count: inboxPanel.count }
   const badges = tabBadges(tickets)
   const usageActive = viewMode === 'usage'
+  const group = { ids: [...workspaceTabs], grouped: isGrouped(), open: isGroupOpen() }
   const sig = barSignature({
-    projects, viewedId, update, usageActive, inbox, tickets: badges, fresh: freshTabs, sound: soundOn(), usage: usage.isEnabled(),
+    projects, viewedId, update, usageActive, inbox, tickets: badges, fresh: freshTabs, sound: soundOn(), usage: usage.isEnabled(), group,
   })
   if (sig === barSig) return
   barSig = sig
-  renderBar(barEl, projects, viewedId, barCallbacks(), update, usageActive, inbox, badges, freshTabs)
+  renderBar(barEl, projects, viewedId, barCallbacks(), update, usageActive, inbox, badges, freshTabs, {
+    workspaces: workspaceTabs, grouped: group.grouped, open: group.open,
+    onToggle: () => { setGroupOpen(!isGroupOpen()); paintBar() },
+  })
 }
 
 /** Which projects the last state had, to tell a tab that has just opened (arrivedTabs). */
@@ -509,7 +523,9 @@ const freshTabs = new Set<string>()
  * sideways, so it could open where nobody would see it.
  */
 function revealTab(id: string): void {
-  barEl.querySelector<HTMLElement>(`.tab[data-id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' })
+  // A workspace's tab in its folded group: the group's tab, marked fresh, is what there is to see.
+  const tab = barEl.querySelector<HTMLElement>(`.tab[data-id="${CSS.escape(id)}"]`) ?? barEl.querySelector<HTMLElement>('.tab-group')
+  tab?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' })
   setTimeout(() => { if (freshTabs.delete(id)) paintBar() }, 15_000)
 }
 
@@ -1227,7 +1243,8 @@ async function refreshUsage(): Promise<void> {
 }
 
 function openSettings(): void {
-  ui.openSettingsDialog({ ring: ringSize(), usage: usage.isEnabled() }, (v) => {
+  ui.openSettingsDialog({ ring: ringSize(), usage: usage.isEnabled(), workspaceGroup: isGrouped() }, (v) => {
+    if (v.workspaceGroup !== isGrouped()) setGrouped(v.workspaceGroup)
     if (v.usage !== usage.isEnabled()) {
       usage.setEnabled(v.usage)
       if (!v.usage) showRing()
@@ -1447,9 +1464,10 @@ function pickerKey(e: KeyboardEvent): void {
 
   if (overlayMode === 'projects') {
     const n = Number(e.key)
-    if (n >= 1 && n <= 9 && projects[n - 1]) {
+    const shown = shownTabs()
+    if (n >= 1 && n <= 9 && shown[n - 1]) {
       e.preventDefault()
-      const target = projects[n - 1]!
+      const target = shown[n - 1]!
       ui.close()
       overlayMode = null
       activateProject(target.id)
@@ -1491,7 +1509,8 @@ function pickerKey(e: KeyboardEvent): void {
     case 'projects':
       ui.close()
       overlayMode = 'projects'
-      ui.openProjectPicker(projects, (id) => { overlayMode = null; activateProject(id) })
+      ui.openProjectPicker(shownTabs(), (id) => { overlayMode = null; activateProject(id) },
+        isGrouped() ? projects.filter((p) => !workspaceTabs.has(p.id)).length : null)
       break
     case 'new-session':
       ui.close(); overlayMode = null

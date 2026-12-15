@@ -172,12 +172,14 @@ export function openPicker(
   panel.dataset['projects'] = String(projects.length)
 }
 
-export function openProjectPicker(projects: ProjectInfo[], onPick: (id: string) => void): void {
+/** `groupFrom`: the index the workspace tab group starts at (tab-groups.ts), under a heading of its own. */
+export function openProjectPicker(projects: ProjectInfo[], onPick: (id: string) => void, groupFrom: number | null = null): void {
   const panel = el('div', 'panel')
   panel.append(el('h2', undefined, 'Projects'))
   panel.append(el('p', 'hint', `Each project owns its own ${ringSize()} slots.`))
   const rows = el('div', 'rows')
   projects.forEach((p, i) => {
+    if (i === groupFrom) rows.append(el('div', 'rows-heading', 'Workspaces'))
     const done = p.sessions.filter((s) => s.status === 'done').length
     const row = el('button', 'row st-done')
     row.append(el('span', 'key', i < 9 ? String(i + 1) : '—'))
@@ -413,6 +415,8 @@ export function openSessionDialog(
 export interface Settings {
   ring: RingSize
   usage: boolean
+  /** Workspace tabs in a group of their own in the bar (tab-groups.ts). */
+  workspaceGroup: boolean
 }
 
 /**
@@ -460,6 +464,20 @@ export function openSettingsDialog(current: Settings, onApply: (next: Settings) 
     'answers locally and bills nothing. Nothing is read from your credentials, and ' +
     'nothing leaves this machine.'))
 
+  /* ---- workspace tabs ---- */
+
+  const groupField = el('label', 'field toggle')
+  const grouped = el('input') as HTMLInputElement
+  grouped.type = 'checkbox'
+  grouped.checked = current.workspaceGroup
+  groupField.append(grouped, el('span', undefined, 'Show workspaces in a separate tab group'))
+  panel.append(groupField)
+
+  panel.append(el('p', 'hint',
+    'The tabs the Super-Orchestrator opens for its workspaces sit together behind one ' +
+    'Workspaces tab, which unfolds like a folder, so your own project tabs stay a short row. ' +
+    'Off: every tab in one row, as before. This screen only.'))
+
   for (const section of extra) panel.append(section)
 
   const actions = el('div', 'actions')
@@ -469,7 +487,7 @@ export function openSettingsDialog(current: Settings, onApply: (next: Settings) 
   const ok = el('button', 'btn primary', 'Save') as HTMLButtonElement
   ok.onclick = () => {
     close()
-    onApply({ ring, usage: toggle.checked })
+    onApply({ ring, usage: toggle.checked, workspaceGroup: grouped.checked })
   }
   actions.append(cancel, ok)
   panel.append(actions)

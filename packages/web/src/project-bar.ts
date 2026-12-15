@@ -1,6 +1,7 @@
 import type { ProjectInfo, UpdateInfo } from '@tring/shared/protocol'
 import { isEnabled, setEnabled } from './sound.ts'
 import { isEnabled as usageEnabled } from './usage-panel.ts'
+import { groupLabel, splitTabs } from './tab-groups.ts'
 
 export interface BarCallbacks {
   onSelect: (projectId: string) => void
@@ -32,8 +33,12 @@ export function renderBar(
   tickets: Record<string, string> = {},
   /** Tabs that have just appeared (arrivedTabs), marked until they have been seen. */
   fresh: ReadonlySet<string> = new Set(),
+  /** Settings → workspace tab group: whether it is unfolded, and how to fold it (tab-groups.ts). */
+  group: { workspaces: ReadonlySet<string>; grouped: boolean; open: boolean; onToggle: () => void } =
+    { workspaces: new Set(), grouped: false, open: false, onToggle: () => {} },
 ): void {
   container.replaceChildren()
+  const layout = splitTabs(projects, group.workspaces, group.grouped)
 
   const logo = document.createElement('div')
   logo.className = 'logo'
@@ -41,11 +46,11 @@ export function renderBar(
   for (let i = 0; i < 9; i++) logo.append(document.createElement('i'))
   container.append(logo)
 
-  for (const p of projects) {
+  const tabOf = (p: ProjectInfo, extra = ''): HTMLButtonElement => {
     const done = p.sessions.filter((s) => s.status === 'done').length
     const tab = document.createElement('button')
     // Only one tab is active at a time, and the usage view is a tab.
-    tab.className = 'tab' + (!usageActive && p.id === viewedId ? ' active' : '') + (fresh.has(p.id) ? ' fresh' : '')
+    tab.className = 'tab' + extra + (!usageActive && p.id === viewedId ? ' active' : '') + (fresh.has(p.id) ? ' fresh' : '')
     tab.title = p.root
     tab.dataset['id'] = p.id
 
@@ -74,7 +79,40 @@ export function renderBar(
       e.preventDefault()
       cb.onContext(p.id, { x: e.clientX, y: e.clientY })
     }
-    container.append(tab)
+    return tab
+  }
+
+  for (const p of layout.main) container.append(tabOf(p))
+
+  // The Super-Orchestrator's workspace tabs, together behind one tab (tab-groups.ts).
+  if (layout.group.length) {
+    const label = groupLabel(layout, usageActive ? null : viewedId, group.open)
+    const done = layout.group.reduce((n, p) => n + p.sessions.filter((s) => s.status === 'done').length, 0)
+    const head = document.createElement('button')
+    head.className = 'tab tab-group' + (group.open ? ' open' : '') + (label.active && !group.open ? ' active' : '') +
+      (layout.group.some((p) => fresh.has(p.id)) && !group.open ? ' fresh' : '')
+    head.title = `${layout.group.length} workspace tab${layout.group.length === 1 ? '' : 's'}: click to ${group.open ? 'fold' : 'unfold'}`
+    head.setAttribute('aria-expanded', String(group.open))
+    const chev = document.createElement('span')
+    chev.className = 'chev'
+    chev.textContent = group.open ? '▾' : '▸'
+    const nm = document.createElement('span')
+    nm.className = 'nm'
+    nm.textContent = label.name
+    const count = document.createElement('span')
+    count.className = 'count'
+    count.textContent = String(layout.group.length)
+    head.append(chev, nm, count)
+    // Folded, its finished agents still show: the bar's badges are the point (spec §5.6).
+    if (done > 0 && !group.open) {
+      const badge = document.createElement('span')
+      badge.className = 'badge'
+      badge.textContent = String(done)
+      head.append(badge)
+    }
+    head.onclick = () => group.onToggle()
+    container.append(head)
+    if (group.open) for (const p of layout.group) container.append(tabOf(p, ' in-group'))
   }
 
   // Pinned, and never a project: it owns no slots, no root and no shells.

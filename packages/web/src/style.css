@@ -72,6 +72,17 @@ body {
 .tab.active { color: var(--text); border-bottom-color: var(--emerald); }
 .tab .nm { overflow: hidden; text-overflow: ellipsis; }
 
+/* Settings → workspace tab group (tab-groups.ts): the Super-Orchestrator's
+   workspace tabs behind one tab that unfolds in place, set apart by a rule
+   and a deeper ground so they never read as your own projects. */
+.tab.tab-group { flex-shrink: 0; min-width: 0; margin-left: 6px; border-left: 1px solid var(--line-2); }
+.tab.tab-group .chev { color: var(--dim); font-size: 10px; }
+.tab.tab-group .count { color: var(--dim); font: 11px var(--mono); }
+.tab.tab-group.open { color: var(--text); background: var(--panel-2); }
+.tab.in-group { background: var(--panel-2); min-width: 0; }
+.tab.in-group:hover { background: var(--panel); }
+.rows-heading { margin: 8px 0 2px; color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+
 /* The one place mint appears outside a done tile — and it means the same thing. */
 .badge {
   flex: 0 0 auto;
