@@ -127,3 +127,16 @@ describe('Team: who is a member is one answer for server and screen (T10 review)
     expect(r.team.apply({ op: 'assignTask', taskId: t, sessionId: 's3' }, { kind: 'user', label: 'you' }).error).toMatch(/is not in Search \(it is Payments's\)/)
   })
 })
+
+describe('Team: a tile is not moved away from unfinished work (T10 review)', () => {
+  it('refuses to attach a tile elsewhere while it holds an unfinished task, and allows it once that is done', async () => {
+    const r = await rig()
+    const t = r.task(r.search, 'Ranking')
+    r.team.apply({ op: 'assignTask', taskId: t, sessionId: 's3' }, { kind: 'user', label: 'you' })
+    expect(r.team.apply({ op: 'attachTile', workspaceId: r.payments, sessionId: 's3' }, { kind: 'user', label: 'you' }).error)
+      .toBe('tile3 (slot 3) still holds T1 in Search; hand it over (or finish) first')
+    expect(r.team.memberOf(r.search, 's3')).toBe(true)
+    r.team.apply({ op: 'moveTask', taskId: t, column: 'done', index: 0 }, { kind: 'user', label: 'you' })
+    expect(r.team.apply({ op: 'attachTile', workspaceId: r.payments, sessionId: 's3' }, { kind: 'user', label: 'you' }).error).toBeUndefined()
+  })
+})

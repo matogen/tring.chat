@@ -572,13 +572,19 @@ function renumber(d: BoardState, workspaceId: string, column: TaskColumn): void 
     .forEach((x, i) => { x.order = i })
 }
 
-/** One tile: the same tab and slot, whatever session it is running now. */
 /**
  * Puts a tile in workspace `w` and out of every other workspace it was
  * attached to: one workspace's agent at a time, so its tasks, mentions and
- * lists agree on whose it is (T10).
+ * lists agree on whose it is (T10). Refused while it holds unfinished tasks
+ * elsewhere: they would be left with an agent that is no longer that
+ * workspace's, out of its limit, mentions and stall watch.
  */
 function moveTile(d: BoardState, w: Workspace, t: TileRef): void {
+  const held = d.tasks.filter((x) => x.workspaceId !== w.id && x.column !== 'done' && x.assignee && sameTile(x.assignee, t))
+  if (held.length) {
+    const there = d.workspaces.find((x) => x.id === held[0]!.workspaceId)?.name ?? 'another workspace'
+    fail(`${tileLabel(t)} still holds ${held.map((x) => x.key).join(', ')} in ${there}; hand ${held.length === 1 ? 'it' : 'them'} over (or finish) first`)
+  }
   for (const other of d.workspaces) {
     if (other.id !== w.id && other.tiles.some((x) => sameTile(x, t))) other.tiles = other.tiles.filter((x) => !sameTile(x, t))
   }
@@ -586,6 +592,7 @@ function moveTile(d: BoardState, w: Workspace, t: TileRef): void {
   if (!w.tiles.some((x) => sameTile(x, t))) w.tiles.push(t)
 }
 
+/** One tile: the same tab and slot, whatever session it is running now. */
 export function sameTile(a: TileRef, b: TileRef): boolean {
   return a.projectId === b.projectId && a.slot === b.slot
 }
