@@ -93,6 +93,8 @@ export interface TeamDeps {
   stall?: { debounceMs?: number; escalateMs?: number; rewakeMs?: readonly number[]; graceMs?: number; checkMs?: number }
   /** How long the orchestrator has with an exited agent before the user is shown it (errors.ts). */
   errors?: { graceMs?: number }
+  /** How long a workspace's news is gathered before it goes as one wake (WAKE_MS). */
+  wakeMs?: number
 }
 
 const realTimers: Timers = {
@@ -107,6 +109,21 @@ const SYSTEM: Actor = { kind: 'system', label: 'tring' }
 /** Comments and activity sent to screens; team.json keeps more. */
 const SENT_COMMENTS = 500
 const SENT_ACTIVITY = 500
+
+/** A workspace's news is gathered this long, then goes as one wake with the board as it is then. */
+export const WAKE_MS = 30_000
+/** The newest events a wake lists; older ones in the same window are dropped. */
+const MAX_WAKE_EVENTS = 6
+
+/** What the orchestrator acts on in a workspace, to tell news from a turn that changed nothing. */
+interface BoardSig {
+  /** Each task's key and column, and whether it waits unassigned in the backlog. */
+  tasks: string
+  /** Under the agent limit with unassigned backlog: a place to fill. */
+  free: boolean
+  /** Agents whose error needs someone. */
+  errors: string
+}
 
 export const DECISION_CARD = 'team-decision:'
 export const PLAN_CARD = 'team-plan:'
@@ -145,6 +162,10 @@ export class Team {
   private readonly newId: () => string
   private readonly timers: Timers
   private readonly deliver: DeliveryQueue
+  /** Wakes gathering their window, per workspace: what happened, newest last. */
+  private readonly waking = new Map<string, { events: string[]; taskId: string | null; actionable: boolean }>()
+  /** Per workspace, the board as the orchestrator last heard of it. */
+  private readonly heard = new Map<string, BoardSig>()
 
   constructor(private readonly d: TeamDeps) {
     this.now = d.now ?? Date.now
@@ -220,6 +241,10 @@ export class Team {
     })
     if (r.error) return r
     this.d.store.set(r.state)
+    // Its own change is not news to it: a turn that ends on it wakes no one.
+    if (actor.kind === 'orchestrator') {
+      for (const id of new Set(r.events.map((e) => e.workspaceId))) if (id && !this.waking.has(id)) this.heard.set(id, this.boardSig(id))
+    }
     if (opts.deliver !== false) this.afterApply(op, r, actor)
     this.changed()
     return r
@@ -334,34 +359,81 @@ export class Team {
     const on = tasks.length ? ` on ${tasks.map((t) => `${t.key} (${t.column})`).join(', ')}` : ''
     const first = said.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? ''
     this.run({ op: 'logActivity', workspaceId: m.workspaceId, kind: 'agent-stopped', sessionId: s.id, text: `${actor.label} finished a turn${on}: ${cut(first, 200)}` }, actor)
-    const asks = asksUser(said) ? ' It ends with a question: answer it with a comment, or request_decision if only the user can.' : ''
-    this.wake(m.workspaceId, tasks[0]?.id ?? null, `agent:${s.id}`,
-      `${actor.label} finished a turn${on}.${asks} It said: "${cut(said.replace(/\s+/g, ' '), 600)}"`)
+    const asks = asksUser(said)
+    // A turn is news only when it moved the board or ends asking something: acknowledgements are not.
+    this.wake(m.workspaceId, tasks[0]?.id ?? null,
+      `${actor.label} finished a turn${on}.${asks ? ' It ends with a question: answer it with a comment, or request_decision if only the user can.' : ''} It said: "${cut(said.replace(/\s+/g, ' '), 600)}"`,
+      asks)
+  }
+
+  /** The orchestrator is up and this workspace is left to it ("Orchestrator manages this team"). */
+  private manages(workspaceId: string | null): boolean {
+    if (!this.orchestratorUp()) return false
+    return !workspaceId || this.d.store.get().workspaces.find((w) => w.id === workspaceId)?.managed !== false
   }
 
   /**
    * The orchestrator, told what happened in a workspace and what is left, so it
    * assigns the next task and hands review to the code-reviewer without the
-   * user prodding it. Queued per agent or task: only the latest of each waits.
+   * user prodding it. A workspace's news is gathered for `wakeMs` and goes as
+   * one wake with the board as it is then. `actionable: false` (a turn ending)
+   * goes only if the board changed since the orchestrator last heard of it.
    */
-  private wake(workspaceId: string, taskId: string | null, key: string, event: string): void {
-    if (!this.orchestratorUp()) return
+  private wake(workspaceId: string, taskId: string | null, event: string, actionable = true): void {
+    if (!this.manages(workspaceId)) return
+    const p = this.waking.get(workspaceId)
+    if (p) {
+      p.events = [...p.events.filter((e) => e !== event), event].slice(-MAX_WAKE_EVENTS)
+      p.taskId = taskId ?? p.taskId
+      p.actionable ||= actionable
+      return
+    }
+    this.waking.set(workspaceId, { events: [event], taskId, actionable })
+    this.timers.set(() => this.sendWake(workspaceId), this.d.wakeMs ?? WAKE_MS)
+  }
+
+  private sendWake(workspaceId: string): void {
+    if (this.enabled && (!this.current || this.stale)) this.compute()
+    const p = this.waking.get(workspaceId)
+    this.waking.delete(workspaceId)
+    if (!p || !this.enabled || !this.manages(workspaceId)) return
     const board = this.d.store.get()
     const w = this.found.find((f) => f.workspace.id === workspaceId)?.workspace ?? board.workspaces.find((x) => x.id === workspaceId)
     if (!w) return
+    const now = this.boardSig(workspaceId)
+    const before = this.heard.get(workspaceId)
+    this.heard.set(workspaceId, now)
+    const news = !before || now.tasks !== before.tasks || now.errors !== before.errors || (now.free && !before.free)
+    if (!p.actionable && !news) return
     const tasks = board.tasks.filter((t) => t.workspaceId === workspaceId).sort((a, b) => a.order - b.order)
     const keys = (xs: typeof tasks): string => xs.length ? xs.map((t) => t.key).join(', ') : 'none'
     const backlog = tasks.filter((t) => t.column === 'backlog' && !t.assignee)
     const review = tasks.filter((t) => t.column === 'review')
-    // The limit's rule (orchestrate.ts liveAgents): an agent whose every task is done frees its place.
-    const live = this.agents.filter((a) => a.workspaceId === workspaceId && a.claude && a.status !== 'exited' &&
-      onUnfinishedWork(board.tasks.filter((t) => a.taskIds.includes(t.id)))).length
     const text = [
-      `[tring team] ${w.name}: ${event}`,
-      `In review: ${keys(review)}. Unassigned backlog: ${keys(backlog)}. Agents: ${live} of ${w.maxAgents}.`,
+      `[tring team] ${w.name}: ${p.events.join(' ')}`,
+      `In review: ${keys(review)}. Unassigned backlog: ${keys(backlog)}. Agents: ${this.liveAgents(workspaceId)} of ${w.maxAgents}.`,
       'Hand review tasks to the code-reviewer, assign the next backlog task while under the limit, and request_decision only for what only the user can decide. If nothing needs doing, do nothing.',
     ].join(' ')
-    this.deliver.enqueue({ to: { kind: 'orchestrator' }, why: 'wake', workspaceId, taskId, text, replaces: key })
+    this.deliver.enqueue({ to: { kind: 'orchestrator' }, why: 'wake', workspaceId, taskId: p.taskId, text, replaces: `wake:${workspaceId}` })
+  }
+
+  /** The limit's rule (orchestrate.ts liveAgents): an agent whose every task is done frees its place. */
+  private liveAgents(workspaceId: string): number {
+    const tasks = this.d.store.get().tasks
+    return this.agents.filter((a) => a.workspaceId === workspaceId && a.claude && a.status !== 'exited' &&
+      onUnfinishedWork(tasks.filter((t) => a.taskIds.includes(t.id)))).length
+  }
+
+  private boardSig(workspaceId: string): BoardSig {
+    const board = this.d.store.get()
+    const max = (this.found.find((f) => f.workspace.id === workspaceId)?.workspace ?? board.workspaces.find((x) => x.id === workspaceId))?.maxAgents ?? 0
+    const tasks = board.tasks.filter((t) => t.workspaceId === workspaceId).sort((a, b) => a.key.localeCompare(b.key))
+    const backlog = tasks.some((t) => t.column === 'backlog' && !t.assignee)
+    return {
+      tasks: JSON.stringify(tasks.map((t) => [t.key, t.column, t.column === 'backlog' && !t.assignee])),
+      free: backlog && this.liveAgents(workspaceId) < max,
+      errors: this.agents.filter((a) => a.workspaceId === workspaceId && a.error).map((a) => a.sessionId).sort().join(','),
+    }
   }
 
   /** GET /api/team/workspaces/:id/git; null for no such workspace or while off. */
@@ -403,6 +475,8 @@ export class Team {
     }
     this.wasOn = true
     const state = this.compute()
+    // Where a turn that changes nothing is measured from, until a wake goes.
+    for (const v of state.workspaces) if (!this.heard.has(v.id)) this.heard.set(v.id, this.boardSig(v.id))
     this.logErrors()
     const text = JSON.stringify(state)
     if (text === this.sent) return
@@ -485,7 +559,7 @@ export class Team {
    * first; resolved, shown and dismissed errors are lines in Activity.
    */
   private watchErrors(agents: AgentView[], board: BoardState, claudeIds: ReadonlyMap<string, string | null>): AgentView[] {
-    const tick: ErrorTick = this.errorWatch.update(this.now(), agents, board.tasks, this.orchestratorUp(), claudeIds)
+    const tick: ErrorTick = this.errorWatch.update(this.now(), agents, board.tasks, (id) => this.manages(id), claudeIds)
     this.errorLines.push(...tick.log)
     // Logged on the next publish (logErrors), so it is never logged from a compute inside run().
     if (tick.log.length) this.changed()
@@ -493,7 +567,7 @@ export class Team {
       // By its taskIds (tab, slot and conversation): a restored or respawned tile has a new session id.
       const held = agents.find((a) => a.sessionId === r.sessionId)?.taskIds ?? []
       const task = board.tasks.find((t) => held.includes(t.id) && t.column === 'in-progress') ?? board.tasks.find((t) => held.includes(t.id) && t.column !== 'done')
-      this.wake(r.workspaceId, task?.id ?? null, `agent:${r.sessionId}`,
+      this.wake(r.workspaceId, task?.id ?? null,
         `${r.label} ${r.reason}${task ? ` on ${task.key}` : ''}. Resume its conversation in a new tile with create_session (resume), ` +
         `or give ${task ? task.key : 'its task'} to a new agent with assign_task; either clears its error. ` +
         `Left for ${Math.round(r.graceMs / 60_000)} min, it is shown to the user.`)
@@ -533,7 +607,7 @@ export class Team {
       const s = stallOf(v, board.tasks, this.agents)
       if (s) found.set(v.id, s)
     }
-    const tick = this.stallWatch.update(this.now(), found, this.orchestratorUp())
+    const tick = this.stallWatch.update(this.now(), found, (id) => this.manages(id))
     const out = views.map((v) => {
       const s = tick.stalled.get(v.id)
       // An error, or something waiting on the user, says more than "stalled".
@@ -541,7 +615,7 @@ export class Team {
     })
     for (const id of tick.wake) {
       const s = tick.stalled.get(id)!
-      this.wake(id, null, `stall:${id}`, `stall: ${s.reason}.\n${s.detail}`)
+      this.wake(id, null, `stall: ${s.reason}.\n${s.detail}`)
     }
     this.stallCards = new Map([...tick.cards].map(([id, stall]) => [id, { name: views.find((v) => v.id === id)?.name ?? 'workspace', stall }]))
     return out
@@ -582,7 +656,7 @@ export class Team {
       items.push({
         id: `${STALL_CARD}${id}`, sessionId: '', kind: 'team', createdAt: this.now(),
         title: `Workspace stalled · ${name}`,
-        message: `**${stall.reason}.** ${this.orchestratorUp() ? 'The orchestrator was told and has not moved it.' : 'The orchestrator agent is off.'}\n\n${stall.detail}`,
+        message: `**${stall.reason}.** ${this.manages(id) ? 'The orchestrator was told and has not moved it.' : this.orchestratorUp() ? 'The orchestrator does not manage this team.' : 'The orchestrator agent is off.'}\n\n${stall.detail}`,
         actions: [{ id: 'dismiss', label: 'Dismiss' }],
       })
     }
@@ -628,18 +702,18 @@ export class Team {
         })
       } else if (t && m && !t.assignee && actor.kind !== 'orchestrator' &&
         board.workspaces.find((x) => x.id === t.workspaceId)?.phase === 'active') {
-        this.wake(t.workspaceId, t.id, `task:${t.id}`, `${actor.label} gave ${t.key} ${t.title} to ${memberLabel(m)}, who has no agent running: ` +
+        this.wake(t.workspaceId, t.id, `${actor.label} gave ${t.key} ${t.title} to ${memberLabel(m)}, who has no agent running: ` +
           `start ${m.name} with assign_task (member "${m.name}").`)
       }
     }
     // Ready for review, or done: the orchestrator moves the work on (its own moves it knows of).
     if (op.op === 'moveTask' && (op.column === 'review' || op.column === 'done') && actor.kind !== 'orchestrator') {
       const t = board.tasks.find((x) => x.id === op.taskId)
-      if (t) this.wake(t.workspaceId, t.id, actor.sessionId ? `agent:${actor.sessionId}` : `task:${t.id}`, `${actor.label} moved ${t.key} ${t.title} to ${t.column}.`)
+      if (t) this.wake(t.workspaceId, t.id, `${actor.label} moved ${t.key} ${t.title} to ${t.column}.`)
     }
     if (op.op === 'approvePlan') {
       const w = board.workspaces.find((x) => x.id === op.workspaceId)
-      if (w) this.deliver.enqueue({ to: { kind: 'orchestrator' }, why: 'plan', workspaceId: w.id, taskId: null, text: `[tring team] The plan for ${w.name} is approved: assign its tasks.` })
+      if (w && this.manages(w.id)) this.deliver.enqueue({ to: { kind: 'orchestrator' }, why: 'plan', workspaceId: w.id, taskId: null, text: `[tring team] The plan for ${w.name} is approved: assign its tasks.` })
     }
   }
 

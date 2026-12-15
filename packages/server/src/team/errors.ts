@@ -96,10 +96,11 @@ export class ErrorWatch {
 
   /** `claudeIds`: each tile's Claude conversation, for an exited one resumed elsewhere. */
   update(
-    now: number, agents: readonly AgentView[], tasks: readonly TeamTask[], orchestratorUp: boolean,
+    now: number, agents: readonly AgentView[], tasks: readonly TeamTask[], orchestratorUp: boolean | ((workspaceId: string | null) => boolean),
     claudeIds: ReadonlyMap<string, string | null> = new Map(),
   ): ErrorTick {
     const grace = this.o.graceMs ?? ERROR_GRACE_MS
+    const managed = typeof orchestratorUp === 'function' ? orchestratorUp : () => orchestratorUp
     const tick: ErrorTick = { agents: [], raised: [], log: [] }
     const live = new Set(agents.filter((a) => a.status !== 'exited').map((a) => claudeIds.get(a.sessionId)).filter((c): c is string => !!c))
     const resumed = new Set(agents.filter((a) => a.status === 'exited' && live.has(claudeIds.get(a.sessionId) ?? '')).map((a) => a.sessionId))
@@ -128,7 +129,8 @@ export class ErrorWatch {
       e.member ||= memberNow
       const member = e.member
       const settled = settledBy(a, err, member, tasks, resumed)
-      if (fresh && err.kind === 'exited' && orchestratorUp && member && !settled) {
+      const up = managed(a.workspaceId ?? e.workspaceId)
+      if (fresh && err.kind === 'exited' && up && member && !settled) {
         tick.raised.push({ workspaceId: a.workspaceId!, sessionId: a.sessionId, label, reason: err.reason, graceMs: grace })
       }
       e.workspaceId = a.workspaceId ?? e.workspaceId
@@ -136,7 +138,7 @@ export class ErrorWatch {
         e.settled = true
         if (e.workspaceId) tick.log.push({ workspaceId: e.workspaceId, sessionId: a.sessionId, kind: 'agent-recovered', text: `${label}: ${err.reason}, resolved (${settled})` })
       }
-      const due = err.kind === 'no-conversation' || !member || !orchestratorUp || now - e.at >= grace
+      const due = err.kind === 'no-conversation' || !member || !up || now - e.at >= grace
       const needs = due && !settled && !e.dismissed
       if (needs && !e.shown) {
         e.shown = true

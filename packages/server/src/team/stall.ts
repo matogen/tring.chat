@@ -151,7 +151,9 @@ export class StallWatch {
 
   constructor(private readonly o: { debounceMs?: number; escalateMs?: number; rewakeMs?: readonly number[]; graceMs?: number } = {}) {}
 
-  update(now: number, found: ReadonlyMap<string, Stall>, orchestratorUp: boolean): StallTick {
+  /** `orchestratorUp`: per workspace, whether an orchestrator manages it (or one answer for all). */
+  update(now: number, found: ReadonlyMap<string, Stall>, orchestratorUp: boolean | ((workspaceId: string) => boolean)): StallTick {
+    const managed = typeof orchestratorUp === 'function' ? orchestratorUp : () => orchestratorUp
     const debounce = this.o.debounceMs ?? STALL_DEBOUNCE_MS
     const escalate = this.o.escalateMs ?? STALL_ESCALATE_MS
     const rewake = this.o.rewakeMs ?? STALL_REWAKE_MS
@@ -175,13 +177,14 @@ export class StallWatch {
       e.last = s
       if (now - e.since < debounce) continue
       tick.stalled.set(id, s)
-      if (orchestratorUp && now >= e.nextWakeAt) {
+      const up = managed(id)
+      if (up && now >= e.nextWakeAt) {
         tick.wake.push(id)
         e.firstWakeAt ??= now
         e.nextWakeAt = now + rewake[Math.min(e.wakes, rewake.length - 1)]!
         e.wakes++
       }
-      if (!orchestratorUp || (e.firstWakeAt !== null && now - e.firstWakeAt >= escalate)) e.card = true
+      if (!up || (e.firstWakeAt !== null && now - e.firstWakeAt >= escalate)) e.card = true
     }
     // A card stays up through a turn that clears its stall briefly, rather than going and
     // coming back as a new card; once work has gone on longer than that, it goes.

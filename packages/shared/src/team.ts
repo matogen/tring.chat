@@ -204,6 +204,12 @@ export interface Workspace {
   renamed?: boolean
   /** Its team's named members (a team workspace's); absent on one that has none yet. */
   roster?: RosterMember[]
+  /**
+   * The team lead (the orchestrator's background conversation) is woken for
+   * this workspace's news. False: "Orchestrator manages this team" is off in
+   * its header, and no wake is sent for it. Absent means on.
+   */
+  managed?: boolean
 }
 
 /**
@@ -343,7 +349,7 @@ export interface WorkspaceGit {
 /** Everything the user changes on the board, as one client message `{type: 'team', op}`. */
 export type TeamOp =
   | { op: 'createWorkspace'; name: string; projectId: string | null; brief?: string }
-  | { op: 'updateWorkspace'; workspaceId: string; name?: string; brief?: string; phase?: WorkspacePhase; maxAgents?: number }
+  | { op: 'updateWorkspace'; workspaceId: string; name?: string; brief?: string; phase?: WorkspacePhase; maxAgents?: number; managed?: boolean }
   | { op: 'deleteWorkspace'; workspaceId: string }
   | { op: 'attachTile'; workspaceId: string; sessionId: string }
   | { op: 'detachTile'; workspaceId: string; sessionId: string }

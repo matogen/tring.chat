@@ -195,7 +195,7 @@ async function rig() {
   for (const sessionId of ['s1', 's2']) team.apply({ op: 'attachTile', workspaceId: ws, sessionId }, orch)
   await settle()
   const view = (): WorkspaceView => sent.at(-1)!.workspaces.find((w) => w.id === ws)!
-  const stallWakes = (): Delivery[] => delivered.filter((d) => d.why === 'wake' && d.replaces === `stall:${ws}`)
+  const stallWakes = (): Delivery[] => delivered.filter((d) => d.why === 'wake' && d.text.includes(': stall: '))
   const cards = (): InboxItem[] => inbox.list().filter((i) => i.id.startsWith(STALL_CARD))
   const task = (title: string): string => team.apply({ op: 'createTask', workspaceId: ws, title }, orch).id!
   return { team, store, status, exitCode, inbox, added, delivered, ws, view, stallWakes, cards, task, after, settle, setUp: (v: boolean) => { up = v } }

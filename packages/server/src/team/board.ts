@@ -219,6 +219,10 @@ function run(d: BoardState, op: BoardOp, actor: Actor, now: number, newId: () =>
       if (op.brief !== undefined) { w.brief = text(op.brief, 'brief', true); changed.push('brief') }
       if (op.phase !== undefined) { w.phase = phase(op.phase); changed.push(`phase ${w.phase}`) }
       if (op.maxAgents !== undefined) { w.maxAgents = agents(op.maxAgents); changed.push(`agent limit ${w.maxAgents}`) }
+      if (op.managed !== undefined && (op.managed !== false) !== (w.managed !== false)) {
+        w.managed = op.managed !== false
+        changed.push(w.managed ? 'the orchestrator manages its team' : 'the orchestrator no longer manages its team')
+      }
       if (!changed.length) return fail('nothing to change')
       touch(w)
       log(w.id, 'workspace-updated', `changed ${w.name}: ${changed.join(', ')}`)

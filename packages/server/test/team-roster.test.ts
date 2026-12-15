@@ -265,6 +265,7 @@ describe('Team: a named team', () => {
     const t = r.team.run({ op: 'createTask', workspaceId: r.ws, title: 'Review refunds' }, orch).id!
     r.delivered.length = 0
     expect(r.team.apply({ op: 'assignMember', taskId: t, memberId: rev!.id }, user).error).toBeUndefined()
+    await r.settle()
     const wake = r.delivered.find((d) => d.why === 'wake')!
     expect(wake.text).toContain(`you gave T1 Review refunds to ${rev!.name} (code-reviewer), who has no agent running: start ${rev!.name} with assign_task (member "${rev!.name}").`)
   })

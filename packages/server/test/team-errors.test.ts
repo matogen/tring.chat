@@ -199,7 +199,7 @@ describe('Team: error badges', () => {
     // The orchestrator's to handle first: woken, nothing red yet.
     expect(r.view()).toMatchObject({ errors: 0 })
     expect(r.view().status).not.toBe('error')
-    expect(r.delivered.filter((d) => d.why === 'wake' && d.replaces === 'agent:s1').at(-1)!.text).toContain('tile0 exited with code 1 on T1. Resume its conversation in a new tile with create_session (resume), or give T1 to a new agent with assign_task')
+    expect(r.delivered.filter((d) => d.why === 'wake' && d.text.includes('tile0 exited')).at(-1)!.text).toContain('tile0 exited with code 1 on T1. Resume its conversation in a new tile with create_session (resume), or give T1 to a new agent with assign_task')
     await r.after(5)
     expect(r.view()).toMatchObject({ errors: 1, status: 'error' })
     expect(r.agentOf('s1')!.error).toBe('exited with code 1')

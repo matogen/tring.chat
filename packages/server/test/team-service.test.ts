@@ -383,7 +383,7 @@ describe('Team service: a team agent reports to the orchestrator, not the user',
   }
   const wakes = (d: Delivery[]): Delivery[] => d.filter((x) => x.why === 'wake')
 
-  it('its Stop with no question raises no card, logs activity and wakes the orchestrator', async () => {
+  it('its Stop with no question raises no card and logs activity; with the board unchanged it wakes no one', async () => {
     const r = await team()
     expect(r.team.teamAgent('s1')).toBe(true)
     const said = 'My plan does not clash with T1. Committed in 9cc68f5; T1 stays in review. Nothing is needed from you.'
@@ -393,13 +393,78 @@ describe('Team service: a team agent reports to the orchestrator, not the user',
       signal: new AbortController().signal, teamAgent: r.team.teamAgent('s1'),
     })
     await new Promise((res) => setTimeout(res, 1600))
+    await r.settle()
     expect(r.inbox.list().filter((i) => i.kind === 'reply')).toEqual([])
+    expect(r.store.get().activity[0]).toMatchObject({ kind: 'agent-stopped', workspaceId: r.ws })
+    expect(wakes(r.delivered)).toEqual([])
+  })
+
+  it('agents acknowledging each other: turn after turn on the same board wakes no one', async () => {
+    const r = await team()
+    r.team.onHook('s1', 'Stop', { last_assistant_message: 'Thanks, noted. I will keep T1 as it is.' })
+    r.team.onHook('s2', 'Stop', { last_assistant_message: 'Acknowledged.' })
+    await r.settle()
+    r.team.onHook('s1', 'Stop', { last_assistant_message: 'Sounds good.' })
+    await r.settle()
+    expect(wakes(r.delivered)).toEqual([])
+  })
+
+  it('a Stop after its agent moved the board wakes the orchestrator, with what it said', async () => {
+    const r = await team()
+    r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'in-progress', index: 0 }, agent)
+    r.team.onHook('s1', 'Stop', { last_assistant_message: 'Started T1: reproducing the bug.' })
+    expect(wakes(r.delivered)).toEqual([])
+    await r.settle()
     expect(wakes(r.delivered)).toEqual([expect.objectContaining({ to: { kind: 'orchestrator' }, workspaceId: r.ws, taskId: r.t1 })])
     const text = wakes(r.delivered)[0]!.text
-    expect(text).toContain('tile0 finished a turn on T1 (backlog)')
+    expect(text).toContain('tile0 finished a turn on T1 (in-progress)')
     expect(text).toContain('Unassigned backlog: T2')
     expect(text).toContain('Agents: ')
-    expect(r.store.get().activity[0]).toMatchObject({ kind: 'agent-stopped', workspaceId: r.ws })
+  })
+
+  it('a Stop that ends with a question wakes the orchestrator though the board is unchanged', async () => {
+    const r = await team()
+    r.team.onHook('s1', 'Stop', { last_assistant_message: 'Should I also fix the rounding in T2?' })
+    await r.settle()
+    expect(wakes(r.delivered)).toHaveLength(1)
+    expect(wakes(r.delivered)[0]!.text).toContain('It ends with a question')
+  })
+
+  it('a burst of events in one window goes as one wake, with the board as it is at the end', async () => {
+    const r = await team()
+    r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'review', index: 0 }, agent)
+    r.team.onHook('s1', 'Stop', { last_assistant_message: 'T1 is ready for review.' })
+    r.team.onHook('s2', 'Stop', { last_assistant_message: 'Noted.' })
+    r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'done', index: 0 }, agent)
+    expect(wakes(r.delivered)).toEqual([])
+    await r.settle()
+    expect(wakes(r.delivered)).toHaveLength(1)
+    const text = wakes(r.delivered)[0]!.text
+    expect(text).toContain('tile0 moved T1 Bug 3 to review.')
+    expect(text).toContain('tile0 moved T1 Bug 3 to done.')
+    expect(text).toContain('In review: none.')
+  })
+
+  it('"Orchestrator manages this team" off: nothing in that workspace wakes anyone', async () => {
+    const r = await team()
+    expect(r.team.apply({ op: 'updateWorkspace', workspaceId: r.ws, managed: false }, { kind: 'user', label: 'you' }).error).toBeUndefined()
+    r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'review', index: 0 }, agent)
+    r.team.onHook('s1', 'Stop', { last_assistant_message: 'Should I start T2?' })
+    await r.settle()
+    expect(wakes(r.delivered)).toEqual([])
+    // On again: the next news wakes it.
+    r.team.apply({ op: 'updateWorkspace', workspaceId: r.ws, managed: true }, { kind: 'user', label: 'you' })
+    r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'done', index: 0 }, agent)
+    await r.settle()
+    expect(wakes(r.delivered)).toHaveLength(1)
+  })
+
+  it('a wake still gathering is dropped when the team is switched off before it goes', async () => {
+    const r = await team()
+    r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'review', index: 0 }, agent)
+    r.team.apply({ op: 'updateWorkspace', workspaceId: r.ws, managed: false }, { kind: 'user', label: 'you' })
+    await r.settle()
+    expect(wakes(r.delivered)).toEqual([])
   })
 
   it('an ordinary tile is not a team agent: its Stop keeps the "done" card and wakes no one', async () => {
@@ -431,19 +496,23 @@ describe('Team service: a team agent reports to the orchestrator, not the user',
   it('moving a task to review or done wakes the orchestrator with the backlog; its own moves do not', async () => {
     const r = await team()
     r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'review', index: 0 }, agent)
-    expect(wakes(r.delivered)).toEqual([expect.objectContaining({ taskId: r.t1, replaces: 'agent:s1' })])
+    await r.settle()
+    expect(wakes(r.delivered)).toEqual([expect.objectContaining({ taskId: r.t1, replaces: `wake:${r.ws}` })])
     expect(wakes(r.delivered)[0]!.text).toMatch(/tile0 moved T1 Bug 3 to review\..*In review: T1\. Unassigned backlog: T2\./)
     r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'in-progress', index: 0 }, agent)
     r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'done', index: 0 }, orch)
+    await r.settle()
     expect(wakes(r.delivered)).toHaveLength(1)
   })
 
   it('counts agents as the limit does: one whose every task is done frees its place', async () => {
     const r = await team()
     r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'review', index: 0 }, agent)
+    await r.settle()
     // s1 on T1 in review, s2 holding no task: both count.
     expect(wakes(r.delivered).at(-1)!.text).toContain('Agents: 2 of 4.')
     r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'done', index: 0 }, agent)
+    await r.settle()
     expect(wakes(r.delivered).at(-1)!.text).toContain('Agents: 1 of 4.')
   })
 })
