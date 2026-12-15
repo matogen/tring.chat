@@ -6,7 +6,7 @@ import {
   defaultWorktreePath, normal, realGit, repoName, samePath, type GitOps, type GitPlace, type Worktree,
 } from './git-worktrees.ts'
 import { cleanPrompt, resumeNotFound, submitPrompt, typeBlock, typePrompt, unconfirmed, type Submitted } from './type-prompt.ts'
-import { findTranscript, readTranscript, type Transcript, type Turn } from './transcript.ts'
+import { findTranscript, readTranscript, transcriptSince, type Transcript, type Turn } from './transcript.ts'
 import { defaultTranscriptDir } from './usage.ts'
 
 /** A Claude Code session id. It is typed into a shell, so nothing else gets through. */
@@ -83,6 +83,8 @@ export interface ToolDeps {
   transcripts?: {
     read(file: string): Promise<Transcript | null>
     find(conversationId: string): Promise<string | null>
+    /** What was written past a byte offset, and the size now (transcriptSince). */
+    since?(file: string, from: number | null): Promise<{ size: number; text: string } | null>
   }
   diff?: (cwd: string) => Promise<DiffResult>
   isDir?: (p: string) => Promise<boolean>
@@ -108,7 +110,7 @@ export interface ToolDeps {
 /** How long send_prompt watches for a busy tile's Claude Code to take a prompt it queued. */
 const QUEUED_WATCH_MS = 2 * 60 * 60_000
 /** How often it looks. */
-const QUEUED_POLL_MS = 1000
+const QUEUED_POLL_MS = 2000
 
 /** What the orchestrator's workspace and board tools call. */
 export interface TeamFlowTools {
@@ -423,6 +425,8 @@ export class OrchestratorTools {
 
   /** Prompts of one tile dropped in one go (Session.dropQueue), told as one note. */
   private readonly drops = new Map<string, { what: string[]; why: string }>()
+  /** Per tile, the queued prompt being typed now: the next waits for it (queueUntilUp). */
+  private readonly typingQueued = new Map<string, Promise<void>>()
 
   /** The tools to offer: the ticket tools only while the workflow is on, so off means off. */
   list(): ToolDef[] {
@@ -912,7 +916,8 @@ export class OrchestratorTools {
       return `Queued for ${this.label(s)}: its Claude Code is being brought back (claude --resume), and the prompt is typed ` +
         'once it is up. Not delivered yet: a "[tring]" note tells you when it is, or that it was dropped and why.'
     }
-    // A tile parked to free memory: its Claude Code comes back first, in its own conversation.
+    // A tile parked to free memory, without a wake queue (a stub; every Session has whenUp, above):
+    // its Claude Code comes back first, in its own conversation.
     if (s.parked && s.unpark?.()) {
       for (let waited = 0; waited < 60_000 && !(s.agentUp?.() ?? true); waited += 500) await this.sleep(500)
       if (!(s.agentUp?.() ?? true)) throw new ToolError(`${this.label(s)} was parked to free memory; its Claude Code is coming back but is not up yet. Send it again in a moment.`)
@@ -924,13 +929,15 @@ export class OrchestratorTools {
     const busy = s.tracker.status === 'busy'
     const warning = await this.crowding(s)
     // Confirmed: Enter again until Claude Code shows it took the prompt (a busy tile queues it, so not then).
+    // A busy tile's transcript before the prompt goes in: what is written after it shows when it was taken.
+    const from = busy && s.transcript ? (await this.since(s.transcript, null))?.size ?? null : null
     const taken = this.d.type || busy ? null : await this.submitVerified(s, text)
     if (!taken) this.deliver(s, text)
     if (busy) {
-      // In Claude Code's own queue, not taken yet: its UserPromptSubmit says when it is.
-      void this.watchQueued(s, s.promptedAt, firstLine(text))
-      return `Queued in ${this.label(s)}: it is busy, and Claude Code takes the prompt after its current turn. ` +
-        `Not delivered yet: a "[tring]" note tells you when it is taken.${warning} Use wait_for with "${s.id}" for the answer.`
+      void this.watchQueued(s, text, from)
+      return `Queued in ${this.label(s)}: it is busy, and Claude Code takes the prompt after its current turn. Not delivered yet: ` +
+        (from !== null ? 'a "[tring]" note tells you when its conversation shows it, or if the tile exits first.' : 'its conversation is not known yet, so tring cannot confirm it; a "[tring]" note tells you if the tile exits first.') +
+        `${warning} Use wait_for with "${s.id}" for the answer.`
     }
     const unsure = taken && !taken.submitted ? ` ${unconfirmed(taken)}` : ''
     return `Sent to ${this.label(s)}.${warning}${unsure} Use wait_for with "${s.id}" for the answer.`
@@ -939,7 +946,12 @@ export class OrchestratorTools {
   /** Typed once the tile's Claude Code is up (Session.whenUp); the orchestrator is told it went in, or why it never did. */
   private queueUntilUp(s: ToolSession, text: string): void {
     const what = firstLine(text)
-    s.whenUp!(() => { void this.typeQueued(s, text, what) }, (why) => this.dropped(s, what, why))
+    s.whenUp!(() => {
+      // One at a time: the next is pasted once the last was taken, or two would go in as one prompt.
+      const next = (this.typingQueued.get(s.id) ?? Promise.resolve()).then(() => this.typeQueued(s, text, what)).catch(() => {})
+      this.typingQueued.set(s.id, next)
+      void next.then(() => { if (this.typingQueued.get(s.id) === next) this.typingQueued.delete(s.id) })
+    }, (why) => this.dropped(s, what, why))
   }
 
   private async typeQueued(s: ToolSession, text: string, what: string): Promise<void> {
@@ -972,18 +984,39 @@ export class OrchestratorTools {
     })
   }
 
+  private since(file: string, from: number | null): Promise<{ size: number; text: string } | null> {
+    return (this.d.transcripts?.since ?? transcriptSince)(file, from)
+  }
+
   /**
-   * A prompt typed into a busy tile waits in Claude Code's own queue: told
-   * as delivered once its UserPromptSubmit moves `promptedAt` past `sent`, or
-   * as dropped if the tile exits first. Watched for QUEUED_WATCH_MS at most.
+   * A prompt typed into a busy tile waits in Claude Code's own queue. Told as
+   * delivered once its words show in the tile's conversation after `from`,
+   * the transcript's size before it went in: by its own text, so neither a
+   * prompt typed there meanwhile nor a hook Claude Code may not fire for a
+   * queued message can stand in for it. Only what was written since is read.
+   * Told as not delivered if the tile exits first. QUEUED_WATCH_MS at most.
    */
-  private async watchQueued(s: ToolSession, sent: number, what: string): Promise<void> {
+  private async watchQueued(s: ToolSession, text: string, from: number | null): Promise<void> {
+    const what = firstLine(text)
+    // As the transcript stores it: JSON-escaped.
+    const needle = JSON.stringify(what.replace(/…$/, '').slice(0, 60)).slice(1, -1)
+    const file = s.transcript
+    let at = from
+    let carry = ''
     const until = this.now + QUEUED_WATCH_MS
     while (this.now < until) {
       await this.sleep(QUEUED_POLL_MS)
-      if (s.promptedAt > sent) {
-        this.tell(s, `[tring] Delivered to ${this.label(s)}: Claude Code took the prompt it had queued: "${what}".`)
-        return
+      if (file && at !== null) {
+        const got = await this.since(file, at)
+        if (got) {
+          const seen = carry + got.text
+          at = got.size
+          carry = seen.slice(-needle.length)
+          if (needle && seen.includes(needle)) {
+            this.tell(s, `[tring] Delivered to ${this.label(s)}: Claude Code took the prompt it had queued: "${what}".`)
+            return
+          }
+        }
       }
       if (s.tracker.status === 'exited') {
         this.tell(s, `[tring] Not delivered to ${this.label(s)}: it exited before Claude Code took the prompt it had queued: "${what}". ` +

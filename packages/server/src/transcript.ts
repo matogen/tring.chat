@@ -147,6 +147,23 @@ export async function transcriptOpening(file: string): Promise<{ title: string |
   return title || prompt ? { title, prompt } : null
 }
 
+/** At most this much of a transcript is read past an offset: a watch looks at what was just written. */
+const SINCE_MAX_BYTES = 1024 * 1024
+
+/**
+ * What a transcript has had written since byte `from` (its last
+ * SINCE_MAX_BYTES at most), and its size now: a watch for a prompt reads
+ * only what is new, never the megabytes before it. `from` null reads
+ * nothing, for the size to start from. Null when it cannot be read.
+ */
+export async function transcriptSince(file: string, from: number | null): Promise<{ size: number; text: string } | null> {
+  let size
+  try { size = (await stat(file)).size } catch { return null }
+  if (from === null || size <= from) return { size, text: '' }
+  const start = Math.max(from, size - SINCE_MAX_BYTES)
+  try { return { size, text: await readRange(file, start, size - start) } } catch { return null }
+}
+
 async function readRange(file: string, start: number, length: number): Promise<string> {
   const fh = await open(file, 'r')
   try {

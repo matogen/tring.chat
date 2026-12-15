@@ -266,31 +266,84 @@ describe('send_prompt to a tile that is not taking prompts yet (T15)', () => {
     expect(notes.map((n) => n.text)).toEqual(['[tring] Delivered to tring.chat/1 (api), now that it is back: "carry on". Use wait_for with "a" for the answer.'])
   })
 
-  it('a busy tile: "Queued" in Claude Code, then a delivered note once its UserPromptSubmit shows it took it', async () => {
+  /** A busy tile with a transcript the test writes to; the watch polls it on each (macrotask) sleep. */
+  function busyWithTranscript() {
     const notes: string[] = []
-    const t = new OrchestratorTools(deps({ notify: (text) => { notes.push(text) } }))
+    const files: Record<string, string> = { '/t/a.jsonl': '{"type":"assistant","message":"working"}\n' }
+    const since = async (f: string, from: number | null) => {
+      const all = files[f]
+      if (all === undefined) return null
+      return { size: all.length, text: from === null ? '' : all.slice(from) }
+    }
+    const base = deps()
+    const t = new OrchestratorTools(deps({
+      notify: (text) => { notes.push(text) },
+      transcripts: { ...base.transcripts!, since },
+      sleep: async (ms) => { await new Promise((r) => setTimeout(r, 0)); clock.t += ms },
+    }))
     const s0 = sessions[0]!
     s0.tracker.status = 'busy'
-    const msg = await t.call('send_prompt', { session: 'a', text: 'also check the docs' })
+    s0.transcript = '/t/a.jsonl'
+    const write = (line: string) => { files['/t/a.jsonl'] += `${line}\n` }
+    return { t, s0, notes, write }
+  }
+  const ticks = async (n = 3) => { for (let i = 0; i < n; i++) await settle() }
+
+  it('a busy tile: "Queued" in Claude Code, then a delivered note once its conversation shows that prompt', async () => {
+    const { t, s0, notes, write } = busyWithTranscript()
+    const msg = await t.call('send_prompt', { session: 'a', text: 'also check the "docs"\nand the README' })
     expect(msg).toMatch(/^Queued in tring.chat\/1 \(api\): it is busy, and Claude Code takes the prompt after its current turn/)
-    expect(s0.typed).toEqual(['also check the docs'])
-    // Its turn ends and Claude Code submits it: the UserPromptSubmit hook.
+    expect(s0.typed).toEqual(['also check the "docs"\nand the README'])
+    // Another prompt typed there meanwhile, with its UserPromptSubmit: not this one.
+    write('{"type":"user","message":{"role":"user","content":"what is the time?"}}')
     clock.t += 5
     s0.prompted()
-    await settle()
-    expect(notes).toEqual(['[tring] Delivered to tring.chat/1 (api): Claude Code took the prompt it had queued: "also check the docs".'])
+    await ticks()
+    expect(notes).toEqual([])
+    // Its turn ends and Claude Code takes the queued one: its words in the conversation, JSON-escaped.
+    write('{"type":"user","message":{"role":"user","content":"also check the \\"docs\\"\\nand the README"}}')
+    await ticks()
+    expect(notes).toEqual(['[tring] Delivered to tring.chat/1 (api): Claude Code took the prompt it had queued: "also check the "docs"".'])
   })
 
   it('a busy tile that exits before taking it: a not-delivered note', async () => {
-    const notes: string[] = []
-    const t = new OrchestratorTools(deps({ notify: (text) => { notes.push(text) } }))
-    const s0 = sessions[0]!
-    s0.tracker.status = 'busy'
+    const { t, s0, notes } = busyWithTranscript()
     await t.call('send_prompt', { session: 'a', text: 'one more thing' })
     s0.tracker.status = 'exited'
-    await settle()
+    await ticks()
     expect(notes).toHaveLength(1)
     expect(notes[0]).toMatch(/^\[tring\] Not delivered to tring.chat\/1 \(api\): it exited before Claude Code took the prompt/)
+  })
+
+  it('a busy tile whose conversation is not known yet: "Queued", and says it cannot confirm it', async () => {
+    const { t, s0 } = busyWithTranscript()
+    s0.transcript = null
+    expect(await t.call('send_prompt', { session: 'a', text: 'x' })).toMatch(/its conversation is not known yet, so tring cannot confirm it/)
+  })
+
+  it('two prompts queued for one tile go in one after the other, never pasted into one input', async () => {
+    const notes: string[] = []
+    const queue: Array<{ type: () => void; dropped?: (why: string) => void }> = []
+    const wrote: string[] = []
+    const s0 = sessions[0]!
+    Object.assign(s0, {
+      waking: true,
+      agentUp: () => false,
+      whenUp: (type: () => void, dropped?: (why: string) => void) => { queue.push({ type, dropped }) },
+      // Each Enter is taken: its UserPromptSubmit hook.
+      write: (d: string) => { wrote.push(d); if (d === '\r') { clock.t += 1; s0.prompted() } },
+    })
+    const t = new OrchestratorTools(deps({
+      type: undefined, notify: (text) => { notes.push(text) },
+      submitTiming: { confirmMs: 10, tries: 3, sleep: () => new Promise((r) => setTimeout(r, 0)) },
+    }))
+    await t.call('send_prompt', { session: 'a', text: 'first' })
+    await t.call('send_prompt', { session: 'a', text: 'second' })
+    // Up: Session.woke types every waiter in one loop.
+    for (const q of queue) q.type()
+    await ticks(10)
+    expect(wrote).toEqual(['\x1b[200~first\x1b[201~', '\r', '\x1b[200~second\x1b[201~', '\r'])
+    expect(notes.map((n) => n.match(/"(\w+)"/)![1])).toEqual(['first', 'second'])
   })
 })
 

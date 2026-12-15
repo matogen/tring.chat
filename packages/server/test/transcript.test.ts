@@ -1,8 +1,8 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { findTranscript, parseTranscript, readTranscript, transcriptOpening } from '../src/transcript.ts'
+import { findTranscript, parseTranscript, readTranscript, transcriptOpening, transcriptSince } from '../src/transcript.ts'
 
 /** Lines shaped like Claude Code's own transcript, trimmed to what is read. */
 const line = (o: object): string => JSON.stringify(o)
@@ -66,6 +66,18 @@ describe('reading transcripts from disk', () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'tring-tx-'))
   afterAll(() => rmSync(dir, { recursive: true, force: true }))
   const id = '0f3c6a52-1d2e-4c7b-9a8e-123456789abc'
+
+  it('transcriptSince reads only what was written past an offset, and the size to start from', async () => {
+    const file = path.join(dir, 'since.jsonl')
+    writeFileSync(file, 'before\n')
+    const start = await transcriptSince(file, null)
+    expect(start).toEqual({ size: 7, text: '' })
+    appendFileSync(file, 'after\n')
+    expect(await transcriptSince(file, start!.size)).toEqual({ size: 13, text: 'after\n' })
+    // Nothing new.
+    expect(await transcriptSince(file, 13)).toEqual({ size: 13, text: '' })
+    expect(await transcriptSince(path.join(dir, 'missing.jsonl'), 0)).toBeNull()
+  })
 
   it('finds a conversation by id under any project directory, and reads it', async () => {
     mkdirSync(path.join(dir, 'C--src-app'))
