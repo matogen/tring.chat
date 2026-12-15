@@ -392,6 +392,7 @@ export class Team {
     }
     this.wasOn = true
     const state = this.compute()
+    this.logErrors()
     const text = JSON.stringify(state)
     if (text === this.sent) return
     this.sent = text
@@ -441,7 +442,8 @@ export class Team {
       }
     })
     const items = this.d.inbox.list()
-    this.agents = this.watchErrors(agentViews(inputs, items, { workspaceOf, tasks: board.tasks, decisions: board.decisions }), board)
+    const claudeIds = new Map(inputs.map((x) => [x.info.id, x.claudeId]))
+    this.agents = this.watchErrors(agentViews(inputs, items, { workspaceOf, tasks: board.tasks, decisions: board.decisions }), board, claudeIds)
     const workspaces = this.watchStalls(summarize(this.found, board.tasks, board.decisions, this.agents), board)
     // Not announced the first time: those cards buzzed a phone before a restart.
     this.d.inbox.syncTeam(this.cards(board), this.synced)
@@ -463,10 +465,6 @@ export class Team {
       agents: this.agents,
       activity: board.activity.slice(0, SENT_ACTIVITY),
     }
-    // Logged after: a board change mid-compute would be lost to `stale = false` above.
-    const lines = this.errorLines
-    this.errorLines = []
-    for (const l of lines) this.run({ op: 'logActivity', workspaceId: l.workspaceId, kind: l.kind, sessionId: l.sessionId, text: l.text }, SYSTEM)
     return this.current
   }
 
@@ -475,16 +473,32 @@ export class Team {
    * the user keeps `error`. A newly exited team agent is the orchestrator's
    * first; resolved, shown and dismissed errors are lines in Activity.
    */
-  private watchErrors(agents: AgentView[], board: BoardState): AgentView[] {
-    const tick: ErrorTick = this.errorWatch.update(this.now(), agents, board.tasks, this.orchestratorUp())
+  private watchErrors(agents: AgentView[], board: BoardState, claudeIds: ReadonlyMap<string, string | null>): AgentView[] {
+    const tick: ErrorTick = this.errorWatch.update(this.now(), agents, board.tasks, this.orchestratorUp(), claudeIds)
     this.errorLines.push(...tick.log)
+    // Logged on the next publish (logErrors), so it is never logged from a compute inside run().
+    if (tick.log.length) this.changed()
     for (const r of tick.raised) {
-      const task = board.tasks.find((t) => t.assignee?.sessionId === r.sessionId && t.column === 'in-progress')
+      // By its taskIds (tab, slot and conversation): a restored or respawned tile has a new session id.
+      const held = agents.find((a) => a.sessionId === r.sessionId)?.taskIds ?? []
+      const task = board.tasks.find((t) => held.includes(t.id) && t.column === 'in-progress') ?? board.tasks.find((t) => held.includes(t.id) && t.column !== 'done')
       this.wake(r.workspaceId, task?.id ?? null, `agent:${r.sessionId}`,
-        `${r.label} ${r.reason}${task ? ` on ${task.key}` : ''}. Restart it, or resume its conversation with create_session (resume). ` +
+        `${r.label} ${r.reason}${task ? ` on ${task.key}` : ''}. Resume its conversation in a new tile with create_session (resume), ` +
+        `or give ${task ? task.key : 'its task'} to a new agent with assign_task; either clears its error. ` +
         `Left for ${Math.round(r.graceMs / 60_000)} min, it is shown to the user.`)
     }
     return tick.agents
+  }
+
+  /**
+   * The error lines compute left, into Activity. Never from compute itself: it
+   * also runs in the middle of an op (memberOf), whose store.set would then
+   * overwrite them, and a change there would be lost to `stale = false`.
+   */
+  private logErrors(): void {
+    const lines = this.errorLines
+    this.errorLines = []
+    for (const l of lines) this.run({ op: 'logActivity', workspaceId: l.workspaceId, kind: l.kind, sessionId: l.sessionId, text: l.text }, SYSTEM)
   }
 
   /** The user's Dismiss on an agent's error: no longer a badge, and said in Activity. */

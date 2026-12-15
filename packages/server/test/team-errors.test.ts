@@ -89,6 +89,18 @@ describe('ErrorWatch', () => {
     expect(w2.update(2, [exited()], [task('T7', 'done')], true).log).toEqual([])
   })
 
+  it('an exited tile whose conversation runs in another tile holds nothing up', () => {
+    const w = new ErrorWatch({ graceMs: 0 })
+    const tasks = [task('T7', 'in-progress')]
+    const ids = new Map([['s1', 'c-7'], ['s9', 'c-7']])
+    expect(shown(w.update(0, [exited()], tasks, true, ids))).toEqual(['exited with code 1'])
+    const resumed = w.update(1, [exited(), agent({ sessionId: 's9', taskIds: [] })], tasks, true, ids)
+    expect(shown(resumed)).toEqual([null, null])
+    expect(resumed.log).toEqual([expect.objectContaining({ text: 'developer T7: exited with code 1, resolved (its conversation runs in another tile)' })])
+    // Another exited tile holding the same conversation is no resume.
+    expect(shown(new ErrorWatch({ graceMs: 0 }).update(0, [exited(), exited({ sessionId: 's9' })], tasks, true, ids))).toEqual(['exited with code 1', 'exited with code 1'])
+  })
+
   it('shows at once with the orchestrator off, or for a tile outside any team', () => {
     expect(shown(new ErrorWatch().update(0, [exited()], [task('T7', 'in-progress')], false))).toEqual(['exited with code 1'])
     const lone = exited({ role: null, taskIds: [], workspaceId: null })
@@ -187,7 +199,7 @@ describe('Team: error badges', () => {
     // The orchestrator's to handle first: woken, nothing red yet.
     expect(r.view()).toMatchObject({ errors: 0 })
     expect(r.view().status).not.toBe('error')
-    expect(r.delivered.filter((d) => d.why === 'wake' && d.replaces === 'agent:s1').at(-1)!.text).toContain('tile0 exited with code 1 on T1. Restart it, or resume')
+    expect(r.delivered.filter((d) => d.why === 'wake' && d.replaces === 'agent:s1').at(-1)!.text).toContain('tile0 exited with code 1 on T1. Resume its conversation in a new tile with create_session (resume), or give T1 to a new agent with assign_task')
     await r.after(5)
     expect(r.view()).toMatchObject({ errors: 1, status: 'error' })
     expect(r.agentOf('s1')!.error).toBe('exited with code 1')
@@ -225,6 +237,29 @@ describe('Team: error badges', () => {
     await r.after(0)
     expect(r.view()).toMatchObject({ errors: 0 })
     expect(r.activity().at(-1)).toBe(`tile0: ${NO_CONVERSATION} c-0, resolved (it runs again)`)
+  })
+
+  it('the orchestrator resumes it in a new tile, or gives its task to a new agent: never shown to the user', async () => {
+    const r = await rig()
+    r.task('Bug 2', 's1')
+    r.task('Bug 4', 's2')
+    r.exit('s1', 1)
+    r.exit('s2', 1)
+    await r.after(0)
+    // s1's conversation (c-0) is resumed in a new tile; T2 goes to a new agent in s4.
+    r.add('s3', 5).claude = { id: 'c-0' }
+    r.add('s4', 6)
+    r.team.apply({ op: 'attachTile', workspaceId: r.ws, sessionId: 's4' }, orch)
+    r.team.apply({ op: 'assignTask', taskId: r.team.board().tasks.find((t) => t.key === 'T2')!.id, sessionId: 's4' }, orch)
+    await r.after(1)
+    await r.after(10)
+    expect(r.view().errors).toBe(0)
+    expect(r.agentOf('s1')!.error).toBeNull()
+    expect(r.agentOf('s2')!.error).toBeNull()
+    expect(r.activity()).toEqual([
+      'tile0: exited with code 1, resolved (its conversation runs in another tile)',
+      'tile1: exited with code 1, resolved (its tasks moved on)',
+    ])
   })
 
   it('a tool failure never raises the badge', async () => {
