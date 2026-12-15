@@ -47,6 +47,14 @@ const REPORTS_OFF = '\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?9l\x1b[?1
  * URXVT `ESC [ b;x;y M` for `?1015`, or legacy X10), one or more of them and nothing else.
  */
 const REPORTS_ONLY = /^(?:\x1b\[[IO]|\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[\d+;\d+;\d+M|\x1b\[M[\s\S]{3})+$/
+/** A program turning focus or mouse reports on (`h`) or off (`l`), in what it prints. */
+const REPORT_MODE = /\x1b\[\?(?:\d+;)*(?:9|100[0-6]|101[56])(?:;\d+)*([hl])/g
+/**
+ * How long after a program turned reports on, as printed, they count as on
+ * whatever the mirror says: it parses a moment after browsers have the
+ * output, and one may already report (see staleReports).
+ */
+const REPORTS_ON_GRACE_MS = 500
 /** How long PowerShell or cmd gets to clear its line on Escape before tring types (see typeClean). */
 const CLEAR_SETTLE_MS = 80
 
@@ -180,6 +188,8 @@ export class Session {
   private disposed = false
 
   private readonly spawnCwd: string
+  /** When a program last turned reports on, as printed (0 once off again); see REPORTS_ON_GRACE_MS. */
+  private reportsOnAt = 0
   /** Its shell is a POSIX one (bash, zsh…), not PowerShell or cmd. */
   private readonly posixShell: boolean
   private liveCwd: string | null = null
@@ -314,6 +324,8 @@ export class Session {
       if (this.pulse.feed(Buffer.byteLength(chunk), Date.now())) this.heardAt = Date.now()
       this.signal((t, now) => t.output(Buffer.byteLength(chunk), now))
       if (this.resumeWatch) this.watchResume(chunk)
+      const modes = [...chunk.matchAll(REPORT_MODE)]
+      if (modes.length) this.reportsOnAt = modes.at(-1)![1] === 'h' ? Date.now() : 0
       this.term.write(chunk)
       this.onData?.(chunk)
     })
@@ -343,6 +355,7 @@ export class Session {
       // Said on its screen too: otherwise its last frame, an agent at its
       // prompt, looks alive while nothing typed into it can reach anything.
       // With the reports a crashed Claude Code left on turned off: nothing here reads them now.
+      this.reportsOnAt = 0
       const said = `${REPORTS_OFF}\r\n\x1b[0m\x1b[2m[${exitNote(exitCode, this.claude !== null)}]\x1b[0m\r\n`
       this.term.write(said)
       this.onData?.(said)
@@ -355,7 +368,9 @@ export class Session {
     // A key in a parked tile wakes its Claude Code; the key itself is not for the shell.
     if (this.parked) { this.unpark(); return }
     // A browser that has not yet heard the modes are off still reports; the shell would print it.
-    if (REPORTS_ONLY.test(data) && (this.staleReports(data) || this.settleModes(true) || this.atPromptWithInput())) return
+    // Not for a moment after a program turned them on: the mirror may not show that, or its screen, yet.
+    const justOn = this.reportsOnAt > 0 && Date.now() - this.reportsOnAt < REPORTS_ON_GRACE_MS
+    if (REPORTS_ONLY.test(data) && !justOn && (this.staleReports(data) || this.settleModes(true) || this.atPromptWithInput())) return
     this.wokeAt = Date.now()
     this.hasInput = true
     this.signal((t, now) => t.input(now, inputKind(data)))
@@ -482,6 +497,7 @@ export class Session {
 
   /** Focus and mouse reports off, in this mirror and in whoever is watching. */
   private reportsOff(): void {
+    this.reportsOnAt = 0
     this.term.write(REPORTS_OFF)
     this.onData?.(REPORTS_OFF)
   }
@@ -550,6 +566,9 @@ export class Session {
    * in front of it: `[claude --resume …` was a PowerShell parse error. POSIX
    * shells take Ctrl+U in the same write; PowerShell and cmd clear on Escape,
    * which goes alone, or their line editor reads it as Alt with the next key.
+   * That is PSReadLine's default Windows edit mode (RevertLine); in its Emacs
+   * mode (Set-PSReadLineOption -EditMode Emacs) Escape is a meta prefix and
+   * would take the command's first letter with it.
    */
   private typeClean(command: string): void {
     const line = this.lastLine()

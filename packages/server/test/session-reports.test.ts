@@ -69,8 +69,10 @@ describe('focus and mouse reports a Claude Code left on (Bug 8)', () => {
 
   it('once a report is on the line it no longer reads as a prompt: the ones after it are dropped all the same', async () => {
     const { s, pty } = make()
-    // Claude Code's modes still on in the mirror (it crashed), and junk already on the prompt line.
-    pty.print(`${TUI_ON}\r\n${PROMPT}[I[555;1;26M`)
+    // Claude Code's modes still on in the mirror (it crashed, a while after turning them on), and junk already on the prompt line.
+    pty.print(`${TUI_ON}  ? for shortcuts`)
+    await new Promise((r) => setTimeout(r, 550))
+    pty.print(`\r\n${PROMPT}[I[555;1;26M`)
     await parsed()
     expect(s.atShellPrompt()).toBe(false)
     for (const r of REPORTS) s.write(r)
@@ -85,6 +87,17 @@ describe('focus and mouse reports a Claude Code left on (Bug 8)', () => {
     s.write('\x1b[555;1;26M')
     s.write('hello')
     expect(pty.written).toEqual(['\x1b[I', '\x1b[555;1;26M', 'hello'])
+  })
+
+  it('a report right after Claude Code turned them on reaches it, before the mirror has parsed that, and the browser is left alone', async () => {
+    const { s, pty, sent } = make()
+    pty.print(PROMPT)
+    await parsed()
+    // Its startup redraw, with the modes in it: the browser has it, the mirror has not parsed it yet.
+    pty.print(`${TUI_ON}╭──╮\r\n│ > │`)
+    s.write('\x1b[<64;40;12M')
+    expect(pty.written).toEqual(['\x1b[<64;40;12M'])
+    expect(sent.join('')).not.toContain('\x1b[?1003l')
   })
 
   it('its SessionEnd turns them off in the mirror and in the browser; a /clear does not', async () => {
