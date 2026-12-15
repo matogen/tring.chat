@@ -10,7 +10,7 @@ import { DEFAULT_SCROLLBACK, type ScreenSnapshot, type SessionInfo } from '@trin
 import { snapshot } from './snapshot.ts'
 import { Pulse } from './parking.ts'
 import { useModernWidths } from './widths.ts'
-import { commandArgs, defaultShell, interactiveArgs, isShellPrompt, shQuote, usesPosixCd } from './shell.ts'
+import { commandArgs, defaultShell, interactiveArgs, isShellPrompt, promptInput, shQuote, usesPosixCd } from './shell.ts'
 import { NO_CONVERSATION } from './type-prompt.ts'
 
 // Both xterm packages are CJS bundles that assign their exports in a way
@@ -42,8 +42,13 @@ const ESCAPES = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[
  * and every mouse tracking mode with its encodings. See `settleModes`.
  */
 const REPORTS_OFF = '\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?9l\x1b[?1006l\x1b[?1016l\x1b[?1015l\x1b[?1005l'
-/** A focus report (`ESC [ I`, `ESC [ O`) or a mouse report (SGR, or legacy X10), one or more of them and nothing else. */
-const REPORTS_ONLY = /^(?:\x1b\[[IO]|\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[M[\s\S]{3})+$/
+/**
+ * A focus report (`ESC [ I`, `ESC [ O`) or a mouse report (SGR `ESC [ < b;x;y M`,
+ * URXVT `ESC [ b;x;y M` for `?1015`, or legacy X10), one or more of them and nothing else.
+ */
+const REPORTS_ONLY = /^(?:\x1b\[[IO]|\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[\d+;\d+;\d+M|\x1b\[M[\s\S]{3})+$/
+/** How long PowerShell or cmd gets to clear its line on Escape before tring types (see typeClean). */
+const CLEAR_SETTLE_MS = 80
 
 /** Why a tile's Claude Code is not running: see Session.parked. */
 export type ParkReason = 'idle' | 'away' | 'restore'
@@ -175,6 +180,8 @@ export class Session {
   private disposed = false
 
   private readonly spawnCwd: string
+  /** Its shell is a POSIX one (bash, zsh…), not PowerShell or cmd. */
+  private readonly posixShell: boolean
   private liveCwd: string | null = null
   private lastCwdPoll = 0
   private enforceTimer: NodeJS.Timeout | null = null
@@ -322,6 +329,7 @@ export class Session {
     const sleeping = !!(resume && opts.asleep)
     if (sleeping) this.parked = { ...resume!, why: 'restore' }
     const posix = usesPosixCd(shell)
+    this.posixShell = posix
     if (interactive && (posix || (resume && !sleeping))) {
       this.enforceTimer = setTimeout(() => {
         if (posix) this.enforceCwd()
@@ -334,7 +342,8 @@ export class Session {
       this.signal((t, now) => t.exit(exitCode, now))
       // Said on its screen too: otherwise its last frame, an agent at its
       // prompt, looks alive while nothing typed into it can reach anything.
-      const said = `\r\n\x1b[0m\x1b[2m[${exitNote(exitCode, this.claude !== null)}]\x1b[0m\r\n`
+      // With the reports a crashed Claude Code left on turned off: nothing here reads them now.
+      const said = `${REPORTS_OFF}\r\n\x1b[0m\x1b[2m[${exitNote(exitCode, this.claude !== null)}]\x1b[0m\r\n`
       this.term.write(said)
       this.onData?.(said)
       this.onExit?.(exitCode)
@@ -346,7 +355,7 @@ export class Session {
     // A key in a parked tile wakes its Claude Code; the key itself is not for the shell.
     if (this.parked) { this.unpark(); return }
     // A browser that has not yet heard the modes are off still reports; the shell would print it.
-    if (REPORTS_ONLY.test(data) && this.settleModes(true)) return
+    if (REPORTS_ONLY.test(data) && (this.staleReports(data) || this.settleModes(true) || this.atPromptWithInput())) return
     this.wokeAt = Date.now()
     this.hasInput = true
     this.signal((t, now) => t.input(now, inputKind(data)))
@@ -441,6 +450,51 @@ export class Session {
     return true
   }
 
+  /**
+   * Reports for modes nothing in this tile turned on: a browser kept them
+   * from a Claude Code that crashed, or from the tile this one replaced
+   * (restart, resume), and nothing here reads them. At the shell they are
+   * typed text, `[I[555;1;26M…` once its line editor eats the ESC, and once
+   * one is on the line it no longer reads as a prompt, so settleModes alone
+   * let every later one through. Dropped by mode, wherever they land, and
+   * the browser told to stop.
+   */
+  private staleReports(data: string): boolean {
+    const m = this.term.modes
+    const focus = /\x1b\[[IO]/.test(data)
+    const mouse = data.replace(/\x1b\[[IO]/g, '') !== ''
+    if ((focus && m.sendFocusMode) || (mouse && m.mouseTrackingMode !== 'none')) return false
+    this.onData?.(REPORTS_OFF)
+    return true
+  }
+
+  /**
+   * The shell's prompt with something already typed on it: the shell is
+   * reading, whatever is on the line, so a report is never for it. Only
+   * dropped, the modes left as they are: a Claude Code just typed there may
+   * be the one that turned them on, a moment before it draws.
+   */
+  private atPromptWithInput(): boolean {
+    if (this.term.buffer.active.type !== 'normal') return false
+    const line = this.lastLine()
+    return line !== null && promptInput(line) !== null
+  }
+
+  /** Focus and mouse reports off, in this mirror and in whoever is watching. */
+  private reportsOff(): void {
+    this.term.write(REPORTS_OFF)
+    this.onData?.(REPORTS_OFF)
+  }
+
+  /**
+   * Its Claude Code ended (SessionEnd, not a /clear): the reports it turned
+   * on for its screen end with it, rather than at the next look at a prompt.
+   */
+  agentEnded(): void {
+    if (this.disposed || this.term.buffer.active.type !== 'normal') return
+    this.reportsOff()
+  }
+
   /** Returns null when the visible buffer has not changed since last time. */
   /**
    * The current screen, ignoring the change gate below.
@@ -475,13 +529,36 @@ export class Session {
    * (a worktree's path makes a long prompt).
    */
   atShellPrompt(): boolean {
+    const line = this.lastLine()
+    return line !== null && isShellPrompt(line)
+  }
+
+  /** The last line with anything on it, joined across the rows it wrapped onto; null on a blank screen. */
+  private lastLine(): string | null {
     const buf = this.term.buffer.active
     let y = buf.length - 1
     while (y >= 0 && !buf.getLine(y)?.translateToString(true).trim()) y--
-    if (y < 0) return false
+    if (y < 0) return null
     let line = buf.getLine(y)!.translateToString(true)
     while (y > 0 && buf.getLine(y)?.isWrapped) line = buf.getLine(--y)!.translateToString(true) + line
-    return isShellPrompt(line)
+    return line
+  }
+
+  /**
+   * Types a command of tring's at the shell's prompt on a clean line. What
+   * is already on it (a report typed before it could be dropped) would run
+   * in front of it: `[claude --resume …` was a PowerShell parse error. POSIX
+   * shells take Ctrl+U in the same write; PowerShell and cmd clear on Escape,
+   * which goes alone, or their line editor reads it as Alt with the next key.
+   */
+  private typeClean(command: string): void {
+    const line = this.lastLine()
+    const typed = line === null ? '' : promptInput(line) ?? ''
+    if (!typed) { this.pty.write(command); return }
+    if (this.posixShell) { this.pty.write(`\x15${command}`); return }
+    this.pty.write('\x1b')
+    const t = setTimeout(() => { if (!this.disposed) this.pty.write(command) }, CLEAR_SETTLE_MS)
+    t.unref?.()
   }
 
   /**
@@ -611,7 +688,7 @@ export class Session {
   /** Types `claude --resume <id>`, and watches what it prints for a conversation that is not there. */
   private resumeIn(conv: { id: string }, cd: string): void {
     this.resumeWatch = { id: conv.id, tail: '', until: Date.now() + RESUME_WATCH_MS }
-    this.pty.write(`${cd}claude ${this.claudeArgs ? `${this.claudeArgs} ` : ''}--resume ${conv.id}\r`)
+    this.typeClean(`${cd}claude ${this.claudeArgs ? `${this.claudeArgs} ` : ''}--resume ${conv.id}\r`)
   }
 
   /** Output while a resume is typed: until Claude Code reports in, or the watch ends. */

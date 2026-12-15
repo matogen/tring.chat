@@ -23,6 +23,8 @@ export interface HookSession {
   heard?(): void
   /** Its agent stopped, leaving work in flight that wakes it again, or not (hand-back.ts pendingWork). */
   paused?(onWork: boolean): void
+  /** Its Claude Code ended (not a /clear): the focus and mouse reports it turned on go off. */
+  agentEnded?(): void
 }
 
 /**
@@ -156,6 +158,8 @@ export function routeHook(req: HookRequest): Promise<Record<string, unknown> | n
 
     case 'SessionEnd':
       session.paused?.(false)
+      // A /clear or a resume goes on in the same Claude Code, with its screen.
+      if (payload.reason !== 'clear' && payload.reason !== 'resume') session.agentEnded?.()
       if (payload.reason && USER_ENDED.has(payload.reason)) session.setClaude(null)
       return Promise.resolve(null)
 

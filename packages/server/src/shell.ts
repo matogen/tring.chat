@@ -69,6 +69,19 @@ export function isShellPrompt(line: string): boolean {
     /^[$#%]$/.test(l)
 }
 
+/**
+ * What is typed after a shell's prompt on this line: '' for a bare prompt,
+ * null when the line is no prompt at all. The prompts are isShellPrompt's.
+ */
+export function promptInput(line: string): string | null {
+  const l = line.trim()
+  // PowerShell's and cmd's end at `>`, and cmd's input follows it without a space.
+  const win = /^(?:PS [^>]*>|[A-Za-z]:\\[^>]*>)(.*)$/.exec(l)
+  if (win) return win[1]!.trim()
+  const posix = /^(?:(?:\([^)]*\) )?[\w.-]+@[\w.-]+[: ][^$#%]*[$#%]|[$#%])(?:\s(.*))?$/.exec(l)
+  return posix ? (posix[1] ?? '').trim() : null
+}
+
 /** Args for a plain interactive shell, with no command to run. */
 export function interactiveArgs(shell: string): string[] {
   switch (base(shell)) {
