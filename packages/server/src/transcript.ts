@@ -40,7 +40,7 @@ export interface Transcript {
  */
 const SYSTEM_TAG = /^<(command-|local-command-|task-notification|system-reminder|user-prompt-submit-hook)/
 
-const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit'])
+export const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit'])
 const READ_TOOLS = new Set(['Read', 'Grep', 'Glob', 'LS', 'NotebookRead'])
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell'])
 /** Per turn, so one long turn cannot swamp the rest. */
@@ -128,6 +128,40 @@ export function parseTranscript(lines: string[]): Omit<Transcript, 'partial'> {
     for (const c of commands) addCapped(last.commands ??= [], c)
   }
   return { title, turns }
+}
+
+/**
+ * What a conversation opened with: its first prompt and the title Claude Code
+ * gave it, from the head of the file only. Null before anything is in it or
+ * when it cannot be read.
+ */
+export async function transcriptOpening(file: string): Promise<{ title: string | null; prompt: string | null } | null> {
+  let size
+  try { size = (await stat(file)).size } catch { return null }
+  let lines: string[]
+  try { lines = (await readRange(file, 0, Math.min(size, HEAD_BYTES))).split('\n') } catch { return null }
+  // The line the cut lands in is dropped rather than parsed half-way.
+  if (size > HEAD_BYTES) lines = lines.slice(0, -1)
+  const { title, turns } = parseTranscript(lines)
+  const prompt = turns.find((t) => t.role === 'user')?.text ?? null
+  return title || prompt ? { title, prompt } : null
+}
+
+/** At most this much of a transcript is read past an offset: a watch looks at what was just written. */
+const SINCE_MAX_BYTES = 1024 * 1024
+
+/**
+ * What a transcript has had written since byte `from` (its last
+ * SINCE_MAX_BYTES at most), and its size now: a watch for a prompt reads
+ * only what is new, never the megabytes before it. `from` null reads
+ * nothing, for the size to start from. Null when it cannot be read.
+ */
+export async function transcriptSince(file: string, from: number | null): Promise<{ size: number; text: string } | null> {
+  let size
+  try { size = (await stat(file)).size } catch { return null }
+  if (from === null || size <= from) return { size, text: '' }
+  const start = Math.max(from, size - SINCE_MAX_BYTES)
+  try { return { size, text: await readRange(file, start, size - start) } } catch { return null }
 }
 
 async function readRange(file: string, start: number, length: number): Promise<string> {

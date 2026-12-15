@@ -546,12 +546,16 @@ export class InboxPanel {
     const root = el('section', `card card-${item.kind}${v.pinned ? ' pinned' : ''}`)
     root.tabIndex = 0
     const head = el('header', 'card-head')
+    // A decision is an agent's: say whose.
+    const who = item.kind === 'decision' && item.sessionId ? this.cb.label(item.sessionId) : null
     head.append(
-      el('span', 'card-slot', v.pinned ? '\u25c6' : '\u2022'),
+      el('span', 'card-slot', v.pinned ? '\u25c6' : who ? String(who.slot) : '\u2022'),
+      ...(who ? [el('span', 'card-name', who.name)] : []),
       el('span', 'card-heading', v.heading),
       el('span', 'card-age', age(Date.now() - item.createdAt)),
-      // Off the panel only: the ticket stays as it is (WorkflowRunner.dismiss).
-      this.dismissButton(item, () => { this.answered(item.id); this.cb.onAnswer(item.id, 'terminal') }),
+      // Off the panel only: the ticket stays as it is (WorkflowRunner.dismiss). A decision or
+      // plan card has no ×: the board keeps it until it is answered or approved.
+      ...(item.kind === 'decision' || item.kind === 'team' ? [] : [this.dismissButton(item, () => { this.answered(item.id); this.cb.onAnswer(item.id, 'terminal') })]),
     )
     const main = el('div', 'card-main')
     main.append(...expandable(renderMarkdown(v.body, 'card-message md')))
@@ -724,7 +728,8 @@ export class InboxPanel {
   }
 
   private build(item: InboxItem): Card {
-    if (item.kind === 'workflow' || item.kind === 'feature') return this.buildWorkflow(item)
+    // A Super-Orchestrator decision or plan card is buttons like a workflow card's; its action goes to the board.
+    if (item.kind === 'workflow' || item.kind === 'feature' || item.kind === 'decision' || item.kind === 'team') return this.buildWorkflow(item)
     const text = describe(item)
     const root = el('section', `card card-${item.kind}`)
     root.tabIndex = 0

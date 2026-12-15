@@ -195,6 +195,14 @@ export class ProjectManager {
     return e && !e.manager ? e.pending.map((p) => ({ ...p })) : []
   }
 
+  /** Drops tiles a restored project would reopen, before it is opened (a deleted workspace's agents). */
+  forget(id: string, slots: number[]): void {
+    const e = this.entries.get(id)
+    if (!e || e.manager) return
+    e.pending = e.pending.filter((p) => !slots.includes(p.slot))
+    this.changed()
+  }
+
   managerFor(id: string): SessionManager | null {
     return this.entries.get(id)?.manager ?? null
   }

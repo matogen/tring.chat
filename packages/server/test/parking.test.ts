@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { Parker, type ParkableSession } from '../src/parking.ts'
+import { Parker, Pulse, type ParkableSession } from '../src/parking.ts'
 import type { Proc } from '../src/workflow/reaper.ts'
 import { claudeUnder, parsePs } from '../src/workflow/reaper.ts'
 
@@ -10,7 +10,7 @@ type Tile = ParkableSession & { parkedCalls: number; why?: string }
 /** A tile on tab 'p', which is open unless a test says otherwise. */
 function tile(id: string, over: Partial<ParkableSession> = {}): Tile {
   const t: Tile = {
-    id, projectId: 'p', claude: { id: `conv-${id}`, cwd: '/repo' }, tracker: { status: 'done', since: 0 }, pid: 100, parked: null as unknown, wokeAt: 0,
+    id, projectId: 'p', claude: { id: `conv-${id}`, cwd: '/repo' }, tracker: { status: 'done', since: 0 }, pid: 100, parked: null as unknown, wokeAt: 0, heardAt: 0, pausedOnWork: false,
     parkedCalls: 0,
     agentUp: () => true,
     park(why) { if (this.parked) return false; this.parked = { ...this.claude }; this.why = why; this.parkedCalls++; return true },
@@ -67,6 +67,35 @@ describe('parking idle Claude Code tiles to free memory', () => {
     const { p, killed } = parker(tiles, { viewed: new Set(['viewed']), driven: ['ticket'], waiting: ['asks'] })
     expect(await p.sweep()).toEqual([])
     expect(killed).toEqual([])
+  })
+
+  it('a busy agent past 30 minutes stays busy: never parked however long it works', async () => {
+    const a = tile('a', { tracker: { status: 'busy', since: 0 } })
+    for (const at of [31, 90, 6 * 60]) {
+      const { p, killed } = parker([a], { now: () => at * MIN })
+      expect(await p.sweep()).toEqual([])
+      expect(killed).toEqual([])
+    }
+    expect(a.parked).toBeNull()
+  })
+
+  it('leaves alone an agent paused on its own background work (a build, a Monitor, a wakeup), however long it takes', async () => {
+    // Its Stop went done an hour ago, silent since: waiting on a two-hour build.
+    const a = tile('a', { pausedOnWork: true })
+    const { p, killed } = parker([a], { now: () => 3 * 60 * MIN })
+    expect(await p.sweep()).toEqual([])
+    expect(killed).toEqual([])
+  })
+
+  it('leaves alone a tile marked done that is still at work (a ralph loop a Stop hook sent back): idle counts from its last output', async () => {
+    // Went done at 0, has printed or sent hooks right up to a minute ago.
+    const a = tile('a', { heardAt: 59 * MIN })
+    const { p, killed } = parker([a])
+    expect(await p.sweep()).toEqual([])
+    expect(killed).toEqual([])
+    // Silent for the full time once it really is idle: parked then.
+    const later = parker([a], { now: () => (59 + 30) * MIN })
+    expect(await later.p.sweep()).toEqual(['a'])
   })
 
   it('counts idle from when its Claude Code was brought back or typed into, not from when it went done', async () => {
@@ -217,5 +246,23 @@ describe('finding Claude Code under a tile\'s shell', () => {
     const npm = [{ pid: 10, ppid: 1, started: 'a', name: 'bash' }, { pid: 11, ppid: 10, started: 'b', name: 'conhost.exe' }, { pid: 14, ppid: 10, started: 'c', name: 'node.exe' }]
     expect(claudeUnder(npm, 10)).toBe(14)
     expect(claudeUnder([{ pid: 10, ppid: 1, started: 'a', name: 'cmd.exe' }], 10)).toBeNull()
+  })
+})
+
+describe('what counts as hearing from a tile (Pulse): sustained output, not a repaint now and then', () => {
+  it('a status line, title or clock an idle Claude Code repaints on a timer never counts', () => {
+    const p = new Pulse()
+    // 120 bytes every 5 s for an hour: each a burst of its own, far under the threshold.
+    for (let t = 0; t < 60 * MIN; t += 5_000) expect(p.feed(120, t)).toBe(false)
+  })
+
+  it('the spinner of a working agent (small chunks kept up) counts once it has gone on for the sustained time', () => {
+    const p = new Pulse()
+    const heard = [0, 100, 400, 800, 1200, 1500, 1600].map((t) => p.feed(40, t))
+    expect(heard).toEqual([false, false, false, false, false, true, true])
+  })
+
+  it('a big burst counts at once', () => {
+    expect(new Pulse().feed(4096, 0)).toBe(true)
   })
 })

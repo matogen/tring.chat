@@ -70,6 +70,7 @@ export class ActivityTracker {
 
   /** PTY produced `bytes` of output. */
   output(bytes: number, now: number): void {
+    // Final: the PTY is closed, and output conpty flushes after the exit is not life.
     if (this.status === 'exited') return
 
     // A gap longer than BURST_GAP_MS means the previous burst ended; output
@@ -136,6 +137,10 @@ export class ActivityTracker {
     if (this.status === 'done') this.transition('idle', now)
   }
 
+  /**
+   * The PTY's process ended (node-pty onExit, its only caller). Final: that
+   * PTY can never take input again, so only a respawn leaves `exited`.
+   */
   exit(code: number, now: number): void {
     this.exitCode = code
     this.transition('exited', now)

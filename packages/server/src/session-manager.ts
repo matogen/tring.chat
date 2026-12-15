@@ -159,17 +159,20 @@ export class SessionManager {
   /**
    * Explicit user-initiated respawn of a dead tile. Unlike daemon restore this
    * *does* re-run the recorded command, because the user asked for it.
+   * With `resume`, a tile that ran a Claude conversation comes back to it
+   * instead: a shell, with `claude --resume <id>` typed in, as on restore.
    */
-  respawn(id: string): Session | undefined {
+  respawn(id: string, opts: { resume?: boolean } = {}): Session | undefined {
     const old = this.byId.get(id)
     if (!old) return undefined
+    const resume = opts.resume === true && old.claude !== null
     const spec: SessionSpec = {
       slot: old.slot,
       cwd: old.cwd,
       command: old.command,
       name: old.name,
       color: old.color,
-      autorun: true,
+      autorun: !resume,
       // A dead tile that was a shell running Claude comes back to the same
       // conversation; one with its own command re-runs that instead.
       resume: old.claude,

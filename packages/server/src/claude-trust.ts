@@ -61,9 +61,18 @@ function trusted(projects: Projects, dir: string, platform: NodeJS.Platform): bo
  * user never said yes to still asks. True when it wrote the answer.
  */
 export function trustWorktree(dir: string, opts: { file?: string; platform?: NodeJS.Platform } = {}): boolean {
-  const platform = opts.platform ?? process.platform
   const repo = worktreeRepo(dir)
-  if (!repo) return false
+  return repo ? trustLike(dir, repo, opts) : false
+}
+
+/**
+ * Trusts `dir` when the user already trusts `like`: a worktree as its
+ * repository, the team lead's folder as the orchestrator's. Nothing else: a
+ * `like` the user never said yes to still asks. True when it wrote the answer.
+ */
+export function trustLike(dir: string, like: string, opts: { file?: string; platform?: NodeJS.Platform } = {}): boolean {
+  const platform = opts.platform ?? process.platform
+  const repo = like
   const file = opts.file ?? claudeStateFile()
   let state: { projects?: Projects } & Record<string, unknown>
   try {

@@ -27,6 +27,8 @@ export interface BarInputs {
   /** The bell's state and whether the Usage tab is on: both drawn in the bar. */
   sound: boolean
   usage: boolean
+  /** The workspace tab group (tab-groups.ts): its tabs, whether it is on, and unfolded. */
+  group?: { ids: string[]; grouped: boolean; open: boolean }
 }
 
 /** Everything renderBar draws. A session's status or title is not in it, only each project's finished count. */
@@ -35,6 +37,7 @@ export function barSignature(i: BarInputs): string {
     i.projects.map((p) => [p.id, p.name, p.root, p.sessions.filter((s) => s.status === 'done').length]),
     i.viewedId, i.update ? [i.update.current, i.update.latest] : null, i.usageActive,
     i.inbox.open, i.inbox.count, Object.entries(i.tickets).sort(), [...i.fresh].sort(), i.sound, i.usage,
+    i.group?.grouped ? [[...i.group.ids].sort(), i.group.open] : null,
   ])
 }
 

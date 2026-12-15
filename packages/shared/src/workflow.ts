@@ -72,6 +72,28 @@ export interface WorkflowSettings {
   parkAwayMinutes: number
   /** Tiles whose Claude Code is brought back at once (on opening a tab, after a restart); the rest wait their turn. */
   wakeAtOnce: number
+  /** Super-Orchestrator: the Orchestrator becomes a command centre of projects, feature workspaces, task boards and the agent team (team.ts). */
+  superOrchestrator: boolean
+  /**
+   * A Super-Orchestrator team agent finishing a turn leaves you a card too. Off (the default), the end
+   * of its turn goes to the orchestrator and the workspace's activity only (team.ts).
+   */
+  notifyTeamFinished: boolean
+  /**
+   * The roles a new team workspace's roster starts with, comma-separated, a
+   * role once per member: "developer, developer, code-reviewer, tester".
+   */
+  teamRoster: string
+}
+
+/** What a team starts with when the setting says nothing usable. */
+export const DEFAULT_TEAM_ROSTER = 'developer, developer, code-reviewer, tester'
+/** The most members a roster setting can name. */
+export const MAX_ROSTER = 12
+
+/** The roles in a roster setting, in order; empty when it names none. */
+export function rosterRoles(text: string): string[] {
+  return String(text ?? '').split(/[,\n]/).map((r) => r.trim().toLowerCase().replace(/\s+/g, '-')).filter((r) => /^[a-z][a-z0-9-]{0,39}$/.test(r)).slice(0, MAX_ROSTER)
 }
 
 export const MIN_ACTIVE = 1
@@ -107,6 +129,9 @@ export const DEFAULT_WORKFLOW: Readonly<WorkflowSettings> = Object.freeze({
   parkIdleMinutes: 30,
   parkAwayMinutes: 10,
   wakeAtOnce: 2,
+  superOrchestrator: false,
+  notifyTeamFinished: false,
+  teamRoster: DEFAULT_TEAM_ROSTER,
 })
 
 /** Whole agents, within the slider's range. */
@@ -121,7 +146,7 @@ export function clampAgents(n: number): number {
  */
 export function mergeWorkflow(base: WorkflowSettings, patch: unknown): WorkflowSettings {
   const p = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch as Record<string, unknown> : {}
-  const bool = (k: 'multiPr' | 'requireFreshReview' | 'testFirst' | 'integrationCheck' | 'combinedPr' | 'autoMerge' | 'closeIdleAgents' | 'reapOrphans'): boolean =>
+  const bool = (k: 'multiPr' | 'requireFreshReview' | 'testFirst' | 'integrationCheck' | 'combinedPr' | 'autoMerge' | 'closeIdleAgents' | 'reapOrphans' | 'superOrchestrator' | 'notifyTeamFinished'): boolean =>
     typeof p[k] === 'boolean' ? p[k] as boolean : base[k]
   const lines = p['maxPrLines']
   return {
@@ -149,6 +174,11 @@ export function mergeWorkflow(base: WorkflowSettings, patch: unknown): WorkflowS
     parkIdleMinutes: whole(p['parkIdleMinutes'], 0, MAX_PARK_MINUTES, base.parkIdleMinutes ?? DEFAULT_WORKFLOW.parkIdleMinutes),
     parkAwayMinutes: whole(p['parkAwayMinutes'], 0, MAX_PARK_MINUTES, base.parkAwayMinutes ?? DEFAULT_WORKFLOW.parkAwayMinutes),
     wakeAtOnce: whole(p['wakeAtOnce'], MIN_WAKE, MAX_WAKE, base.wakeAtOnce ?? DEFAULT_WORKFLOW.wakeAtOnce),
+    superOrchestrator: typeof p['superOrchestrator'] === 'boolean' ? p['superOrchestrator'] : base.superOrchestrator ?? false,
+    notifyTeamFinished: typeof p['notifyTeamFinished'] === 'boolean' ? p['notifyTeamFinished'] : base.notifyTeamFinished ?? false,
+    // Kept as typed when it names at least one role; else what it was.
+    teamRoster: typeof p['teamRoster'] === 'string' && rosterRoles(p['teamRoster']).length ? p['teamRoster'].trim().slice(0, 400)
+      : base.teamRoster ?? DEFAULT_TEAM_ROSTER,
   }
 }
 

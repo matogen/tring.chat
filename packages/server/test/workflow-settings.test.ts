@@ -18,6 +18,9 @@ describe('workflow settings', () => {
     const { s } = await store()
     expect(s.get()).toEqual({
       autoMerge: true, maxActiveAgents: 8, maxChecks: 2, closeIdleAgents: true, reapOrphans: true, parkIdleMinutes: 30, parkAwayMinutes: 10, wakeAtOnce: 2,
+      superOrchestrator: false,
+      notifyTeamFinished: false,
+      teamRoster: 'developer, developer, code-reviewer, tester',
       multiPr: false,
       requireFreshReview: true,
       autoRestack: 'auto',
@@ -66,6 +69,16 @@ describe('workflow settings', () => {
     expect(await s.update({ closeIdleAgents: false, reapOrphans: 'no' })).toMatchObject({ closeIdleAgents: false, reapOrphans: true })
   })
 
+  it('keeps Super-Orchestrator off until it is switched on with a boolean', async () => {
+    const { s } = await store()
+    expect(s.get().superOrchestrator).toBe(false)
+    expect(await s.update({ superOrchestrator: 'yes' })).toMatchObject({ superOrchestrator: false })
+    expect(await s.update({ superOrchestrator: true })).toMatchObject({ superOrchestrator: true })
+    expect(await s.update({ superOrchestrator: 1 })).toMatchObject({ superOrchestrator: true })
+    expect(s.get().notifyTeamFinished).toBe(false)
+    expect(await s.update({ notifyTeamFinished: true })).toMatchObject({ notifyTeamFinished: true })
+  })
+
   it('ignores values of the wrong kind and keys it does not know', async () => {
     const { s } = await store()
     const next = await s.update({ multiPr: 'yes', autoRestack: 'sometimes', maxAgents: 'many', shell: 'rm -rf /' })
@@ -111,5 +124,14 @@ describe('workflow settings: strategy and models', () => {
     }
     expect((await s.update({ models: { coder: { effort: 'maximum' } } })).models.coder.effort).toBeNull()
     expect((await s.update({ models: { coder: { model: 'opus[1m]', effort: 'max' } } })).models.coder).toEqual({ model: 'opus[1m]', effort: 'max' })
+  })
+})
+
+describe('workflow settings: the team roster (T9)', () => {
+  it('keeps a roster that names at least one role, and keeps the old one otherwise', async () => {
+    const { mergeWorkflow, DEFAULT_WORKFLOW } = await import('@tring/shared/workflow')
+    expect(mergeWorkflow(DEFAULT_WORKFLOW, { teamRoster: 'developer, architect' }).teamRoster).toBe('developer, architect')
+    expect(mergeWorkflow(DEFAULT_WORKFLOW, { teamRoster: ' ,, ' }).teamRoster).toBe(DEFAULT_WORKFLOW.teamRoster)
+    expect(mergeWorkflow(DEFAULT_WORKFLOW, { teamRoster: 42 }).teamRoster).toBe(DEFAULT_WORKFLOW.teamRoster)
   })
 })

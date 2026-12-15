@@ -4,7 +4,8 @@
  * thirty tiles open that was 15 GB, nearly all of it idle.
  *
  * A tile is parked when its Claude Code has been idle (done or waiting, not
- * busy) long enough, nothing waits on the user in it, nobody is looking at it,
+ * busy, not paused on background work, and silent) long enough, nothing waits
+ * on the user in it, nobody is looking at it,
  * and it is not one of a ticket's tiles (the workflow closes those itself).
  * Long enough is `minutes` on a tab someone has open ('idle': it comes back
  * when looked at or typed into), and the shorter `awayMinutes` on a tab nobody
@@ -17,7 +18,30 @@
  * command too (runsJob).
  */
 
+import { BURST_GAP_MS, SUSTAINED_BYTES, SUSTAINED_MS } from '@tring/shared/status'
 import { claudeUnder, type Proc } from './workflow/reaper.ts'
+
+/**
+ * Whether a tile's output is the agent at work (ParkableSession.heardAt), by
+ * the tracker's own rule for busy: output kept up for SUSTAINED_MS, or
+ * SUSTAINED_BYTES inside one burst. A status line, title or clock an idle
+ * Claude Code repaints now and then is a few bytes with gaps between, so it
+ * does not keep an idle tile from being parked; a working agent's spinner does.
+ */
+export class Pulse {
+  private start: number | null = null
+  private last: number | null = null
+  private bytes = 0
+
+  /** True when this chunk makes the output sustained. */
+  feed(bytes: number, now: number): boolean {
+    if (this.last !== null && now - this.last > BURST_GAP_MS) { this.start = null; this.bytes = 0 }
+    this.last = now
+    if (this.start === null) this.start = now
+    this.bytes += bytes
+    return now - this.start >= SUSTAINED_MS || this.bytes >= SUSTAINED_BYTES
+  }
+}
 
 /**
  * Whether a Claude Code is still running a command it started: a background
@@ -53,6 +77,20 @@ export interface ParkableSession {
    * of the user looking away, and every glance relaunched Claude Code.
    */
   wokeAt: number
+  /**
+   * When its PTY last printed sustained output (Pulse) or its agent last sent
+   * a hook. `done` stays `done` while an agent a Stop hook sent back to work
+   * (a ralph loop) carries on, so idle counts from here too.
+   */
+  heardAt: number
+  /**
+   * Its agent's last Stop left a background shell, Monitor, subagent or wakeup
+   * in flight, which wakes it again: paused, not idle, however long the work
+   * takes. Parking it would kill that work. A shell that never exits (a dev
+   * server, a watcher) so keeps its tile from being parked for as long as it
+   * runs, by design: ending the agent would end the server too.
+   */
+  pausedOnWork: boolean
   agentUp(): boolean
   park(why: 'idle' | 'away'): boolean
 }
@@ -121,12 +159,13 @@ export class Parker {
     for (const s of sessions) {
       if (!s.claude || s.parked || s.pid === null || !s.agentUp()) continue
       if (s.tracker.status !== 'idle' && s.tracker.status !== 'done') continue
+      if (s.pausedOnWork) continue
       if (viewed.has(s.id) || this.d.driven(s.id) || this.d.waitsOnUser(s.id)) continue
       const open = tabs.has(s.projectId)
       const limit = open ? minutes : away
       if (!(limit > 0)) continue
       // On a tab nobody has open, idle counts from when it was last open too.
-      const idleFrom = Math.max(s.tracker.since, s.wokeAt, this.seen.get(s.id) ?? 0, open ? 0 : this.seenTab.get(s.projectId) ?? 0)
+      const idleFrom = Math.max(s.tracker.since, s.wokeAt, s.heardAt, this.seen.get(s.id) ?? 0, open ? 0 : this.seenTab.get(s.projectId) ?? 0)
       if (now - idleFrom < limit * 60_000) continue
       due.push({ s, why: open ? 'idle' : 'away' })
     }

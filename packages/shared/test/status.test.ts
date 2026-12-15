@@ -163,11 +163,17 @@ describe('ActivityTracker', () => {
     }
   })
 
-  it('ignores output once exited', () => {
+  it('exited is final: output flushed after the exit, a hook, input or a tick keep it and its code', () => {
     const a = t()
-    a.exit(0, 0)
-    a.output(SUSTAINED_BYTES, 10)
-    expect(a.status).toBe('exited')
+    a.exit(1, 0)
+    a.output(10, 5)
+    a.output(SUSTAINED_BYTES * 4, 10)
+    a.hook(20)
+    a.commandStart(30)
+    a.input(40)
+    a.ack(50)
+    a.tick(60_000)
+    expect(a).toMatchObject({ status: 'exited', exitCode: 1, since: 0 })
   })
 })
 

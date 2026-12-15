@@ -1,5 +1,5 @@
 import type { InboxItem } from '@tring/shared/protocol'
-import { handBackDelay } from './hand-back.ts'
+import { handBackDelay, pendingWork } from './hand-back.ts'
 import { hookOutput, questionsOf, sameInput, type HookPayload, type Inbox } from './inbox.ts'
 
 /** The slice of a Session this needs, so tests can pass a stub. */
@@ -17,6 +17,14 @@ export interface HookSession {
   agentAt?(dir: string | null): void
   /** Where its conversation is recorded (hook `transcript_path`). */
   transcriptAt?(file: string): void
+  /** A tool failed with this error (PostToolUseFailure); null once a tool works or a prompt goes in. */
+  failed?(error: string | null): void
+  /** Its agent sent a hook, any hook: it is alive and at it (parking.ts). */
+  heard?(): void
+  /** Its agent stopped, leaving work in flight that wakes it again, or not (hand-back.ts pendingWork). */
+  paused?(onWork: boolean): void
+  /** Its Claude Code ended (not a /clear): the focus and mouse reports it turned on go off. */
+  agentEnded?(): void
 }
 
 /**
@@ -55,6 +63,13 @@ export interface HookRequest {
    * of a turn is no "finished, waiting for you" card.
    */
   driven?: boolean
+  /**
+   * The tile is a Super-Orchestrator team agent's (a role or a task in a
+   * workspace): the end of its turn goes to the orchestrator and the
+   * workspace's activity (team.ts onHook), not to your inbox. What needs you
+   * still reaches you: permission prompts, questions, request_decision.
+   */
+  teamAgent?: boolean
 }
 
 export interface GateDecision {
@@ -75,6 +90,7 @@ export function routeHook(req: HookRequest): Promise<Record<string, unknown> | n
   const { inbox, session, event, payload } = req
   const tool = payload.tool_name
   const input = payload.tool_input
+  session.heard?.()
 
   // Every event says where the agent is, so a move into a worktree is seen on
   // its next tool call. Ending forgets it: the shell's directory is back in charge.
@@ -108,12 +124,14 @@ export function routeHook(req: HookRequest): Promise<Record<string, unknown> | n
     // agent again (hand-back.ts), and not until it has stayed quiet a moment.
     case 'Stop': {
       session.hook()
+      session.paused?.(pendingWork(payload))
       const said = payload.last_assistant_message?.trim() ?? ''
       session.said?.(said)
       if (!said) return Promise.resolve(null)
       // A ticket's agent hands back to the runner, not to you: it acts on the
       // agent's report, and reminds an agent that stopped without one.
-      if (req.driven) { inbox.cancelReply(session.id); inbox.working(session.id); return Promise.resolve(null) }
+      // A team agent's the same, to the orchestrator: a routine "done" is not yours to answer.
+      if (req.driven || req.teamAgent) { inbox.cancelReply(session.id); inbox.working(session.id); return Promise.resolve(null) }
       const delay = handBackDelay(payload, said)
       // Paused, not finished: a card from an earlier hand-back is over too.
       if (delay === null) { inbox.cancelReply(session.id); inbox.working(session.id) }
@@ -133,10 +151,15 @@ export function routeHook(req: HookRequest): Promise<Record<string, unknown> | n
     // New, resumed, after /clear or a compaction: whichever, it is now the
     // conversation this tile would reopen.
     case 'SessionStart':
+      // A new Claude Code here: work the last one left in flight is not its.
+      session.paused?.(false)
       if (payload.session_id) session.setClaude({ id: payload.session_id, cwd: payload.cwd ?? '' })
       return Promise.resolve(null)
 
     case 'SessionEnd':
+      session.paused?.(false)
+      // A /clear or a resume goes on in the same Claude Code, with its screen.
+      if (payload.reason !== 'clear' && payload.reason !== 'resume') session.agentEnded?.()
       if (payload.reason && USER_ENDED.has(payload.reason)) session.setClaude(null)
       return Promise.resolve(null)
 
@@ -144,6 +167,7 @@ export function routeHook(req: HookRequest): Promise<Record<string, unknown> | n
     // were asking has been dealt with there.
     case 'UserPromptSubmit':
       session.prompted?.()
+      session.failed?.(null)
       inbox.dropSession(session.id)
       return Promise.resolve(null)
 
@@ -152,12 +176,22 @@ export function routeHook(req: HookRequest): Promise<Record<string, unknown> | n
     // parallel, and another tool finishing says nothing about this one.
     case 'PostToolUse':
     case 'PostToolUseFailure':
+      // A note in the Super-Orchestrator's agent view until the next tool works or prompt goes
+      // in; never the tile's status: the agent is alive and carries on.
+      session.failed?.(event === 'PostToolUseFailure' ? failure(tool, payload.error) : null)
       inbox.drop((i) =>
         i.sessionId === session.id && i.kind === 'permission' &&
         i.tool === tool && sameInput(i.input, input))
       return Promise.resolve(null)
   }
   return Promise.resolve(null)
+}
+
+/** A tool failure in one line, for an agent's error: the tool and its error's first line, cut short. */
+function failure(tool: string | undefined, error: unknown): string {
+  const first = typeof error === 'string' ? error.trim().split(/\r?\n/)[0]!.trim() : ''
+  const line = first.length > 200 ? `${first.slice(0, 199)}…` : first
+  return `${tool ?? 'a tool'} failed${line ? `: ${line}` : ''}`
 }
 
 function hold(

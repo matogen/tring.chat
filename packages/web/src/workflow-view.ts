@@ -9,7 +9,7 @@ type Key = keyof WorkflowSettings
 
 export interface WorkflowControl {
   key: Key
-  kind: 'toggle' | 'choice' | 'slider' | 'model'
+  kind: 'toggle' | 'choice' | 'slider' | 'model' | 'text'
   label: string
   hint: string
   value: boolean | string | number | RoleModel | null
@@ -33,11 +33,28 @@ export function workflowControls(s: WorkflowSettings): WorkflowControl[] {
     hint: '"Work on ticket X" opens a tab of agents that plan the ticket as small stacked PRs, ' +
       'build and test each in its own worktree, and have a fresh agent review each before it may push.',
   })]
+  out.push(now({
+    key: 'superOrchestrator', kind: 'toggle', value: s.superOrchestrator, label: 'Super-Orchestrator',
+    hint: 'The Orchestrator becomes a command centre: every project and feature workspace, each with a Kanban board, ' +
+      'its terminals, activity and context, and a team of agents that works the tasks and asks you for decisions. Off, nothing changes.',
+  }))
+  if (s.superOrchestrator) {
+    out.push(now({
+      key: 'notifyTeamFinished', kind: 'toggle', value: s.notifyTeamFinished, label: 'Notify me when team agents finish',
+      hint: 'Off, a workspace agent finishing a turn tells the orchestrator, which assigns the next task or hands it to review; ' +
+        'you get a card only for permission prompts, questions and decisions. On, you also get its "finished" card.',
+    }), now({
+      key: 'teamRoster', kind: 'text', value: s.teamRoster, label: 'A new team\'s members',
+      hint: 'The roles a workspace the orchestrator starts is staffed with, one per member, comma-separated. Each gets a made-up name; ' +
+        'none runs until it is given a task, so idle members cost nothing. Change a team in its workspace\'s Context.',
+    }))
+  }
   // Any tile, workflow or not.
   out.push(now({
     key: 'parkIdleMinutes', kind: 'slider', value: s.parkIdleMinutes, min: 0, max: MAX_PARK_MINUTES, label: 'Park idle Claude tiles after (minutes)',
     hint: 'An idle Claude Code tile nobody is looking at is ended after this long to free memory (about half a gigabyte each). ' +
-      'Looking at it, typing into it, or the orchestrator sending it a prompt brings it back in the same conversation. 0 never parks.',
+      'Looking at it, typing into it, or the orchestrator sending it a prompt brings it back in the same conversation. ' +
+      'A tile still at work, or waiting on its own background work (a build, a wakeup, a dev server it left running), is never parked. 0 never parks.',
   }))
   out.push(now({
     key: 'parkAwayMinutes', kind: 'slider', value: s.parkAwayMinutes, min: 0, max: MAX_PARK_MINUTES, label: 'Park idle Claude tiles on other tabs after (minutes)',
@@ -193,7 +210,7 @@ export function workflowCard(item: InboxItem): WorkflowCardView {
   const pick = (item.actions ?? []).find((a) => a.choices?.length)
   return {
     pinned: item.kind === 'feature',
-    heading: item.title ?? 'Ticket',
+    heading: item.title ?? (item.kind === 'decision' ? 'Decision' : item.kind === 'team' ? 'Workspace' : 'Ticket'),
     body: item.message ?? '',
     picker: pick ? {
       action: pick.id,
@@ -210,7 +227,8 @@ export function workflowCard(item: InboxItem): WorkflowCardView {
           id: a.id, label: a.label, primary: !!a.primary, input: a.confirm ? 'confirm' : a.needsText ? 'text' : 'none',
           ...(a.confirm ? { confirm: a.confirm } : {}),
           // By its verb: push-stack:3 and push-single:api are pushes too.
-          keyed: !a.needsText && !a.confirm && !a.manual && a !== pick && !UNKEYED.has(a.id.split(':')[0]!),
+          // A Super-Orchestrator plan card starts a team: a click, never a digit.
+          keyed: item.kind !== 'team' && !a.needsText && !a.confirm && !a.manual && a !== pick && !UNKEYED.has(a.id.split(':')[0]!),
           manual: !!a.manual,
         }),
   }

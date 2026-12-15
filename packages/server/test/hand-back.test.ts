@@ -346,3 +346,42 @@ describe('a multi-PR ticket\'s tile (driven by the runner)', () => {
     expect(inbox.list()).toMatchObject([{ kind: 'permission', tool: 'Bash' }])
   })
 })
+
+describe('a Stop tells parking whether the agent is paused on its own work (Bug 3)', () => {
+  const tracked = () => {
+    const seen = { heard: 0, paused: [] as boolean[] }
+    const t: HookSession = { id: 's2', hook() {}, setClaude() {}, heard() { seen.heard++ }, paused(onWork) { seen.paused.push(onWork) } }
+    const go = (event: string, payload: HookPayload) =>
+      routeHook({ inbox, session: t, event, payload: { ...BASE, hook_event_name: event, ...payload }, signal: new AbortController().signal })
+    return { seen, go }
+  }
+
+  it('paused on a background shell, Monitor, subagent or wakeup; not with nothing in flight or only finished work', async () => {
+    const { seen, go } = tracked()
+    await go('Stop', stop('Building in the background.', { background_tasks: [shell('npm run build')] }))
+    await go('Stop', stop('Watching.', { background_tasks: [monitor] }))
+    await go('Stop', stop('Reviewing.', { background_tasks: [subagent] }))
+    await go('Stop', stop('Back in a while.', { session_crons: [wakeup] }))
+    await go('Stop', stop('Looping.', { session_crons: [loop] }))
+    await go('Stop', stop('Done.'))
+    await go('Stop', stop('Done.', { background_tasks: [{ ...shell('npm test'), status: 'completed' }] }))
+    expect(seen.paused).toEqual([true, true, true, true, true, false, false])
+  })
+
+  it('a new or ended Claude Code in the tile clears it: the old process work is not the new one', async () => {
+    const { seen, go } = tracked()
+    await go('Stop', stop('Building.', { background_tasks: [shell('npm run build')] }))
+    await go('SessionEnd', { reason: 'other' })
+    await go('Stop', stop('Building.', { background_tasks: [shell('npm run build')] }))
+    await go('SessionStart', { session_id: 'b2c3d4e5-0000-4000-8000-000000000000', source: 'resume' })
+    expect(seen.paused).toEqual([true, false, true, false])
+  })
+
+  it('every hook counts as hearing from the agent', async () => {
+    const { seen, go } = tracked()
+    await go('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'npm run build' } })
+    await go('PostToolUseFailure', { tool_name: 'Bash', tool_input: { command: 'false' }, error: 'Exit code 1' })
+    await go('Stop', stop('Done.'))
+    expect(seen.heard).toBe(3)
+  })
+})

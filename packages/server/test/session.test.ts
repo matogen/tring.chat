@@ -2,7 +2,10 @@ import { describe, it, expect, afterEach } from 'vitest'
 import { mkdtemp, writeFile, chmod } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { Session, claudeConversation } from '../src/session.ts'
+import { Session, claudeConversation, exitNote } from '../src/session.ts'
+import { routeHook } from '../src/hook-route.ts'
+import { Inbox } from '../src/inbox.ts'
+import { typeBlock } from '../src/type-prompt.ts'
 
 const live: Session[] = []
 afterEach(() => { for (const s of live.splice(0)) s.dispose() })
@@ -124,6 +127,87 @@ describe('Session', () => {
     await waitFor(() => s.tracker.status === 'exited')
     expect(code).toBe(3)
     expect(s.tracker.exitCode).toBe(3)
+  })
+
+  it('says on its screen that it exited, so its last frame does not pass for a live agent', async () => {
+    const s = make('exit 3')
+    await waitFor(() => s.tracker.status === 'exited')
+    await waitFor(() => s.serialize().includes('exited with code 3'))
+    // It never ran Claude, so there is no conversation to offer back.
+    expect(s.serialize()).toContain('restart it from its tile')
+    expect(s.serialize()).not.toContain('resume')
+  })
+
+  it('stays exited, with its code, when hooks arrive after its PTY has gone', async () => {
+    const s = make('exit 3')
+    await waitFor(() => s.tracker.status === 'exited')
+    const inbox = new Inbox()
+    for (const event of ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'Stop', 'Notification']) {
+      await routeHook({ inbox, session: s, event, payload: { session_id: '0f8e2a6c-1b2d-4c3e-9f4a-5b6c7d8e9f0a', cwd: process.cwd(), tool_name: 'Bash' }, signal: new AbortController().signal })
+    }
+    expect(s.tracker.status).toBe('exited')
+    expect(s.tracker.exitCode).toBe(3)
+    expect(typeBlock(s, [])).toBe('exited')
+  })
+
+  it('a resume that finds no conversation is said, and the tile no longer passes for a Claude tile', async () => {
+    const s = make()
+    const conv = { id: '0f8e2a6c-1b2d-4c3e-9f4a-5b6c7d8e9f0a', cwd: process.cwd() }
+    // `claude` here is a shell function answering as Claude Code does for a missing
+    // conversation (the phrase split, so the typed definition's echo does not carry it).
+    s.write(process.platform === 'win32'
+      ? `function claude { Write-Output ('No conversation' + ' found with session ID: ' + $args[-1]) }\r`
+      : `claude() { echo "No conversation"" found with session ID: \${@: -1}"; }\n`)
+    s.setClaude(conv)
+    expect(s.park()).toBe(true)
+    let changes = 0
+    s.onClaudeChange = () => { changes++ }
+    // Brought back: `claude --resume <id>` is typed into the shell.
+    expect(s.unpark()).toBe(true)
+    await waitFor(() => s.claude === null, 20_000)
+    expect(s.lastError).toBe(`claude --resume found no conversation ${conv.id}`)
+    expect(s.waking).toBe(false)
+    expect(changes).toBeGreaterThan(0)
+  })
+
+  it('a live resume redrawing history that holds the words, before its hook, keeps its conversation and queue', async () => {
+    const s = make()
+    const conv = { id: '0f8e2a6c-1b2d-4c3e-9f4a-5b6c7d8e9f0a', cwd: process.cwd() }
+    // `claude` redraws a conversation that once discussed a failed resume, then
+    // stays running (no shell prompt follows), and has not sent its first hook.
+    s.write(process.platform === 'win32'
+      ? `function claude { Write-Output ('> earlier: No conversation' + ' found with session ID: ' + $args[-1]); Write-Output 'history-drawn'; Start-Sleep -Seconds 30 }\r`
+      : `claude() { echo "> earlier: No conversation"" found with session ID: \${@: -1}"; echo history-drawn; sleep 30; }\n`)
+    s.setClaude(conv)
+    expect(s.park()).toBe(true)
+    expect(s.unpark()).toBe(true)
+    const queued: string[] = []
+    s.whenUp(() => queued.push('carry on'))
+    await waitFor(() => s.serialize().includes('history-drawn'), 20_000)
+    await new Promise((r) => setTimeout(r, 300))
+    expect(s.claude).toEqual(conv)
+    expect(s.lastError).toBeNull()
+    // Still waiting for its Claude Code to report in, the prompt with it.
+    expect(s.waking).toBe(true)
+    expect(queued).toEqual([])
+  })
+
+  it('stops watching once Claude Code has reported in: the words in its own output are not a failed resume', async () => {
+    const s = make()
+    const conv = { id: '0f8e2a6c-1b2d-4c3e-9f4a-5b6c7d8e9f0a', cwd: process.cwd() }
+    s.write(process.platform === 'win32' ? 'function claude { Write-Output resumed }\r' : 'claude() { echo resumed; }\n')
+    s.setClaude(conv)
+    s.park()
+    s.unpark()
+    await waitFor(() => s.serialize().includes('resumed'))
+    // Its SessionStart hook: Claude Code is up.
+    s.agentAt(process.cwd())
+    s.write(process.platform === 'win32'
+      ? `Write-Output ('No conversation' + ' found, said the agent')\r`
+      : `echo "No conversation"" found, said the agent"\n`)
+    await waitFor(() => s.serialize().includes('said the agent'))
+    expect(s.claude).toEqual(conv)
+    expect(s.lastError).toBeNull()
   })
 
   it('ignores a resize once its shell has exited, keeping the screen it ended with', async () => {
@@ -275,5 +359,13 @@ describe('Session', () => {
     s.setClaude(null)
     expect(s.claude).toBeNull()
     expect(changes).toBe(2)
+  })
+})
+
+describe('exitNote', () => {
+  it('says how it ended, and offers its conversation back only when it ran one', () => {
+    expect(exitNote(1, true)).toBe('exited with code 1: restart it, or resume its conversation, from its tile')
+    expect(exitNote(0, false)).toBe('exited with code 0: restart it from its tile')
+    expect(exitNote(undefined, false)).toBe('exited: restart it from its tile')
   })
 })

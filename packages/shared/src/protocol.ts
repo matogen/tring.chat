@@ -2,6 +2,7 @@
 
 import type { SessionStatus } from './status.ts'
 import type { TicketView } from './workflow.ts'
+import type { TeamOp, TeamState } from './team.ts'
 
 export type { SessionStatus }
 
@@ -70,7 +71,8 @@ export type ClientMessage =
   /** Into `slot`, swapping with any session already there. */
   | { type: 'move'; id: string; slot: number }
   | { type: 'ack'; id: string }
-  | { type: 'respawn'; id: string }
+  /** `resume`: reopen its Claude conversation (`claude --resume`) rather than re-run its command. */
+  | { type: 'respawn'; id: string; resume?: boolean }
   | { type: 'activateProject'; projectId: string }
   | { type: 'createProject'; name: string; root: string }
   | { type: 'renameProject'; projectId: string; name: string }
@@ -105,6 +107,8 @@ export type ClientMessage =
    * quiet without saying so expires. Phone notifications wait for nobody.
    */
   | { type: 'presence'; active: boolean }
+  /** A change on the Super-Orchestrator board (team.ts). Refused while the setting is off. */
+  | { type: 'team'; op: TeamOp }
 
 export type ServerMessage =
   | {
@@ -144,6 +148,8 @@ export type ServerMessage =
   | { type: 'agentSaid'; text: string; at: number }
   /** An `agentPrompt` that was not typed: the agent is off, not running, or still working. */
   | { type: 'agentPromptRefused'; reason: 'off' | 'busy' | 'exited' | 'empty' }
+  /** The Super-Orchestrator board, whenever it changes; `enabled: false` and empty while the setting is off. */
+  | { type: 'team'; state: TeamState }
 
 /**
  * Output travels as a binary frame — a UTF-8 session id, a 0x00 separator,
@@ -189,7 +195,8 @@ export type DiffResult =
  * hook payload says exactly which tool and which input, where a scraped
  * prompt is a guess that breaks with every TUI redesign.
  */
-export type InboxKind = 'permission' | 'question' | 'reply' | 'workflow' | 'feature'
+/** decision: an agent's `request_decision`; team: a Super-Orchestrator card with actions (approve the task plan). */
+export type InboxKind = 'permission' | 'question' | 'reply' | 'workflow' | 'feature' | 'decision' | 'team'
 
 /**
  * A button on a multi-PR workflow card. Its answer goes to the stack engine

@@ -46,6 +46,13 @@ import { Waker } from './waking.ts'
 import { readMemory } from './workflow/memory.ts'
 import { WorkflowRunner } from './workflow/runner.ts'
 import type { Limit } from './usage.ts'
+import { TeamStore } from './team/store.ts'
+import { Team, ticketInputs } from './team/team.ts'
+import { Deliverer, type DeliverySession } from './team/deliver.ts'
+import { TileTools } from './team/tools.ts'
+import { TeamFlow } from './team/orchestrate.ts'
+import { closeRemoval } from './team/remove.ts'
+import { installTeamMcp, teamMcpStatus, uninstallTeamMcp } from './team/mcp-install.ts'
 
 /** Below this much free memory no sleeping tile's Claude Code is brought back (waking.ts). */
 const WAKE_MIN_FREE_BYTES = 4 * 2 ** 30
@@ -136,6 +143,23 @@ async function autostartCommand(argv: string[]): Promise<boolean> {
   return true
 }
 
+/** `tring team-mcp install|uninstall|status`; true when argv was that command. */
+async function teamMcpCommand(argv: string[]): Promise<boolean> {
+  if (argv[0] !== 'team-mcp') return false
+  const verb = argv[1] ?? 'status'
+  const script = bundledScript(path.dirname(fileURLToPath(import.meta.url)), 'tring-mcp', existsSync)
+  const st = verb === 'install' ? await installTeamMcp(process.execPath, script)
+    : verb === 'uninstall' ? await uninstallTeamMcp()
+    : verb === 'status' ? await teamMcpStatus()
+    : null
+  if (!st) throw new UsageError(`unknown team-mcp command ${verb}; use install, uninstall or status`)
+  if (st.error) throw new UsageError(st.error)
+  console.log(st.installed
+    ? 'the tring-team MCP server is installed in Claude Code (user scope)'
+    : 'the tring-team MCP server is not installed\n  run: tring team-mcp install')
+  return true
+}
+
 /** True when `built` is older than `source`; false when either cannot be read. */
 function staleBuild(built: string, source: string): boolean {
   try { return statSync(built).mtimeMs < statSync(source).mtimeMs } catch { return false }
@@ -149,6 +173,7 @@ async function main(): Promise<void> {
   useConfigDir(resolveConfigDir(process.env, fromSource))
   if (await hooksCommand(process.argv.slice(2))) return
   if (await autostartCommand(process.argv.slice(2))) return
+  if (await teamMcpCommand(process.argv.slice(2))) return
   const args = parseArgs(process.argv.slice(2))
   // Before any file is written: see port-check.ts.
   if (await portInUse(args.host, args.port)) {
@@ -274,10 +299,11 @@ async function main(): Promise<void> {
   const mcpScript = bundledScript(here, 'tring-mcp', existsSync)
   // Its Bitbucket token is read at each call (env, bitbucket.json, then git's credential helper): never logged.
   const forge = new Forge({ bitbucket: () => bitbucketCredsOrGit(configDir) })
+  const stackGit = new StackGit()
   const runner = new WorkflowRunner({
     store: tickets,
     settings: workflow,
-    git: new StackGit(),
+    git: stackGit,
     pm: {
       list: () => pm.list(),
       createProject: (name, root, activate) => pm.createProject(name, root, activate),
@@ -311,8 +337,93 @@ async function main(): Promise<void> {
     mcpScript,
     node: process.execPath,
     multiPr: () => workflow.get().multiPr,
+    superOrchestrator: () => workflow.get().superOrchestrator,
   })
-  const tools = new OrchestratorTools({ pm, inbox, workflow: runner })
+  // The team lead: the orchestrator's background conversation, on while the
+  // orchestrator agent and the Super-Orchestrator both are. The team's
+  // "[tring team]" news is typed into it, never into the user's conversation.
+  const lead = new OrchestratorAgent({
+    dir: path.join(configDir, 'team-lead'),
+    statePath: path.join(configDir, 'team-lead.json'),
+    url,
+    token,
+    scrollback: args.scrollback,
+    idleMs: args.idleMs,
+    ...(args.shell ? { shell: args.shell } : {}),
+    mcpScript,
+    node: process.execPath,
+    lead: { trustLike: path.join(configDir, 'orchestrator') },
+  })
+  const syncLead = (): void => { void lead.setEnabled(agent.enabled && workflow.get().superOrchestrator).then(() => lead.retrust()) }
+  // The Super-Orchestrator (off until Settings → Workflow turns it on): feature
+  // workspaces, their task boards and the agent team, broadcast by the hub.
+  let hubRef: Hub | null = null
+  // Mentions, assignments and answers, typed into each tile when it is free (team/deliver.ts).
+  const deliverer = new Deliverer({
+    session: (id) => pm.findSession(id),
+    at: (projectId, slot) => pm.managerFor(projectId)?.list().find((s) => s.slot === slot),
+    orchestrator: () => agentTarget(agent),
+    lead: () => agentTarget(lead),
+    inbox,
+    onDelivered: (id) => team.delivered(id),
+    onTyped: (d) => team.typed(d),
+  })
+  const teamStore = new TeamStore(path.join(configDir, 'team.json'), path.join(configDir, 'workspaces'))
+  await teamStore.load()
+  const team = new Team({
+    store: teamStore,
+    settings: () => workflow.get(),
+    projects: () => pm.list(),
+    session: (id) => pm.findSession(id),
+    inbox,
+    tickets: () => ticketInputs(tickets.list(), runner.ticketViews()),
+    broadcast: (state) => hubRef?.broadcastTeam(state),
+    deliver: deliverer,
+    orchestratorUp: () => lead.enabled && lead.ready(),
+    asleep: (projectId) => pm.asleep(projectId),
+    // A deleted workspace's agent tiles, and its tab (team/remove.ts): never its worktrees or branches.
+    close: (removal) => closeRemoval(removal, {
+      shellPid: (id) => pm.findSession(id)?.pid ?? null,
+      kill: (id) => pm.findManager(id)?.kill(id),
+      forget: (projectId, slots) => pm.forget(projectId, slots),
+      liveAt: (projectId, slot, claude) => {
+        const s = pm.managerFor(projectId)?.at(slot)
+        return s && claude && s.claude?.id === claude ? s.id : null
+      },
+      tabSlots: (projectId) => [...(pm.managerFor(projectId)?.list() ?? []).map((s) => s.slot), ...pm.asleep(projectId).map((p) => p.slot)],
+      deleteProject: (id) => pm.deleteProject(id),
+      processes: () => listProcesses(),
+      killTree: (pid) => killTree(pid),
+    }),
+  })
+  const tileTools = new TileTools({ team, session: (id) => pm.findSession(id) })
+  const teamFlow: TeamFlow = new TeamFlow({
+    team,
+    pm: {
+      list: () => pm.list(),
+      createProject: (name, root, activate) => pm.createProject(name, root, activate),
+      create: (projectId, spec) => pm.create(projectId, spec),
+      findSession: (id) => pm.findSession(id),
+    },
+    worktree: (dir, branch, base) => tools.worktreeFor(dir, { branch, base }),
+    // develop when there is one, else origin's default branch; origin's copy when there is no local one.
+    baseOf: async (dir) => {
+      const b = await stackGit.baseBranch(dir)
+      return (await realGit.branchExists(dir, b)) ? b : `origin/${b}`
+    },
+    promptWhenReady: (s, text, signal) => tools.promptWhenReady(s, text, signal),
+    deliver: deliverer,
+  })
+  const tools: OrchestratorTools = new OrchestratorTools({
+    pm, inbox, workflow: runner, team: teamFlow,
+    // What became of a prompt send_prompt only queued: to the orchestrator, and onto the tile's workspace when it has one.
+    // To whichever conversation sent it: the user's orchestrator, or the team lead.
+    notify: (text, sessionId, to) => {
+      const workspaceId = team.state() ? team.workspaceOf(sessionId) : null
+      if (workspaceId) team.run({ op: 'logActivity', workspaceId, kind: 'note', sessionId, text: text.replace(/^\[tring\] /, '') }, { kind: 'system', label: 'tring' })
+      deliverer.enqueue({ to: { kind: to }, why: 'prompt', workspaceId: workspaceId ?? '', taskId: null, text })
+    },
+  })
   // The cards survive a restart (card-store.ts). Brought back before the hub
   // exists, so the first inbox any screen sees already has them, and before
   // anything is listening for new cards, so none of them buzzes a phone twice.
@@ -329,7 +440,6 @@ async function main(): Promise<void> {
   // them on in settings. The VAPID key is made on first run and kept.
   const pushStore = new PushStore(path.join(configDir, 'push.json'))
   await pushStore.load()
-  let hubRef: Hub | null = null
   const notifier = new Notifier({
     devices: () => pushStore.devices(),
     forget: (endpoint) => { void pushStore.remove(endpoint) },
@@ -377,9 +487,10 @@ async function main(): Promise<void> {
     pm, webRoot, token, sameOrigin, fsRoots: args.fsRoot, uploads, inbox,
     onPermission: (item) => { void auto.offer(item) },
     tools,
-    agentSession: (id) => agent.find(id),
+    agentSession: (id) => agent.find(id) ?? lead.find(id),
     // `hub` is created below; a hook can only arrive once the daemon is listening.
-    onAgentSaid: (text) => hub.agentSaid(text),
+    // The lead's words go to its team's Activity, never to a voice call.
+    onAgentSaid: (text, id) => { if (lead.find(id)) team.leadSaid(text); else hub.agentSaid(text) },
     push: pushApi(pushStore, notifier),
     // Switching the workflow on or off changes the orchestrator's tools and
     // instructions, which Claude reads when it starts: so it starts again, in
@@ -387,9 +498,11 @@ async function main(): Promise<void> {
     workflow: {
       get: () => workflow.get(),
       update: async (patch) => {
-        const was = workflow.get().multiPr
+        const was = workflow.get()
         const next = await workflow.update(patch)
-        if (next.multiPr !== was && agent.enabled) await agent.restart(false)
+        if ((next.multiPr !== was.multiPr || next.superOrchestrator !== was.superOrchestrator) && agent.enabled) await agent.restart(false)
+        syncLead()
+        team.changed()
         return next
       },
     },
@@ -397,11 +510,22 @@ async function main(): Promise<void> {
     forgeCheck: async () => ({ bitbucket: await forge.bitbucketUser() }),
     stack: runner,
     gate: (id, tool, input) => runner.gate(id, tool, input),
-    onHook: (id, event, payload) => runner.onHook(id, event, payload?.source),
+    onHook: (id, event, payload) => { runner.onHook(id, event, payload?.source); team.onHook(id, event, payload) },
     driven: (id) => runner.drives(id),
+    teamAgent: (id) => team.teamAgent(id),
     onUsage: (report) => { limits = report.limits },
     cleanup: { plan: (id) => runner.cleanupPlan(id), run: (id, items) => runner.cleanup(id, items) },
     speech,
+    team: {
+      git: (id) => team.git(id),
+      tools: (session) => tileTools.list(session),
+      call: (session, name, args) => tileTools.call(session, name, args),
+      mcp: {
+        status: () => teamMcpStatus(),
+        install: () => installTeamMcp(process.execPath, mcpScript),
+        uninstall: () => uninstallTeamMcp(),
+      },
+    },
     voice: {
       status: () => whisper.status(),
       install: (model) => whisper.install(model),
@@ -419,7 +543,7 @@ async function main(): Promise<void> {
   // Rejected at the handshake, before Hub ever sees a socket: an origin that
   // is refused here never gets to send a `hello` at all.
   const wss = new WebSocketServer({ server, verifyClient: upgradeGuard(sameOrigin) })
-  const hub = new Hub({ pm, token, inbox, auto, agent, workflow: runner })
+  const hub = new Hub({ pm, token, inbox, auto, agent, workflow: runner, team })
   const allSessions = (): Session[] =>
     pm.list().flatMap((p) => p.sessions).map((i) => pm.findSession(i.id)).filter((x): x is NonNullable<typeof x> => !!x)
   // Idle Claude Code tiles parked to free memory, once a minute (parking.ts):
@@ -456,7 +580,7 @@ async function main(): Promise<void> {
   // A ticket's tiles hand back to the runner, so a reply card one of them
   // left (from before this build, or saved across a restart) is dropped.
   const dropDriven = (): void => { inbox.drop((i) => i.kind === 'reply' && runner.drives(i.sessionId)) }
-  onTickets = () => { inbox.syncWorkflow(runner.cardItems()); dropDriven(); hub.refreshTickets() }
+  onTickets = () => { inbox.syncWorkflow(runner.cardItems()); dropDriven(); hub.refreshTickets(); team.changed() }
   inbox.syncWorkflow(runner.cardItems(), false)
   dropDriven()
   hubRef = hub
@@ -466,12 +590,24 @@ async function main(): Promise<void> {
   // Once now as well, which drops the cards that found no tile to come back to.
   const saveCards = (): void => { void cards.save(inbox.list()) }
   const onInbox = inbox.onChange
-  inbox.onChange = () => { onInbox?.(); saveCards() }
+  inbox.onChange = () => { onInbox?.(); saveCards(); team.changed() }
   const onProjects = pm.onChange
-  pm.onChange = () => { onProjects?.(); saveCards() }
+  pm.onChange = () => { onProjects?.(); saveCards(); team.changed() }
   saveCards()
+  // The board follows every tile's status and exit too.
+  const onStatus = pm.onSessionStatus
+  pm.onSessionStatus = (s) => { onStatus?.(s); team.changed() }
+  const onExit = pm.onSessionExit
+  pm.onSessionExit = (s, code) => { onExit?.(s, code); team.changed() }
+  team.start()
+  deliverer.start()
   // After the hub, so its first state change reaches the sockets.
   await agent.load()
+  // The lead follows the orchestrator agent's switch (the hub set onChange above).
+  await lead.load()
+  const hubOnChange = agent.onChange
+  agent.onChange = () => { hubOnChange?.(); syncLead() }
+  syncLead()
 
   // The one link that carries the secret. The client stores it and scrubs it
   // from the address bar on arrival, so it is needed once per browser.
@@ -528,7 +664,11 @@ async function main(): Promise<void> {
     awake.stop()
     hub.dispose()
     agent.dispose()
+    lead.dispose()
     runner.stop()
+    team.stop()
+    deliverer.stop()
+    await teamStore.flush()
     whisper.stopServer()
     await uploads.dispose()
     await pm.dispose()
@@ -546,3 +686,13 @@ void main().catch((err: unknown) => {
   }
   throw err
 })
+
+/** The orchestrator agent or the team lead, as deliveries see it; null while off. Its hooks report no cwd, so "up" is: running, and not back at its shell's prompt. */
+function agentTarget(a: OrchestratorAgent): DeliverySession | null {
+  const s = a.enabled ? a.session : null
+  return s && {
+    id: s.id, projectId: '', slot: -1, claude: s.claude, tracker: s.tracker, parked: s.parked,
+    agentUp: () => s.tracker.status !== 'exited' && !s.atShellPrompt(),
+    write: (data: string) => s.write(data), prompted: () => s.prompted(),
+  }
+}

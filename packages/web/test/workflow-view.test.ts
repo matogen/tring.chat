@@ -7,19 +7,25 @@ const on = { ...DEFAULT_WORKFLOW, multiPr: true }
 describe('Settings → Workflow', () => {
   it('shows only the switch while the workflow is off', () => {
     const controls = workflowControls(DEFAULT_WORKFLOW)
-    expect(controls.map((c) => c.key)).toEqual(['multiPr', 'parkIdleMinutes', 'parkAwayMinutes', 'wakeAtOnce'])
+    expect(controls.map((c) => c.key)).toEqual(['multiPr', 'superOrchestrator', 'parkIdleMinutes', 'parkAwayMinutes', 'wakeAtOnce'])
     expect(controls[0]).toMatchObject({ kind: 'toggle', value: false, disabled: false, label: 'Multi-PR workflow' })
   })
 
   it('shows its options once it is on, the later ones greyed', () => {
     const controls = workflowControls(on)
     expect(controls.map((c) => c.key)).toEqual([
-      'multiPr', 'parkIdleMinutes', 'parkAwayMinutes', 'wakeAtOnce', 'defaultStrategy', 'combinedPr', 'requireFreshReview', 'autoRestack', 'maxAgents', 'integrationCheck', 'maxActiveAgents', 'maxChecks', 'closeIdleAgents', 'reapOrphans', 'autoMerge',
+      'multiPr', 'superOrchestrator', 'parkIdleMinutes', 'parkAwayMinutes', 'wakeAtOnce', 'defaultStrategy', 'combinedPr', 'requireFreshReview', 'autoRestack', 'maxAgents', 'integrationCheck', 'maxActiveAgents', 'maxChecks', 'closeIdleAgents', 'reapOrphans', 'autoMerge',
       'models', 'models', 'models', 'models', 'maxPrLines', 'testFirst',
     ])
     const later = controls.filter((c) => c.later).map((c) => c.key)
     expect(later).toEqual(['maxPrLines', 'testFirst'])
     for (const c of controls) expect(c.disabled).toBe(c.later)
+  })
+
+  it('offers "Notify me when team agents finish", off by default, only with the Super-Orchestrator on', () => {
+    expect(workflowControls({ ...DEFAULT_WORKFLOW, superOrchestrator: false }).some((c) => c.key === 'notifyTeamFinished')).toBe(false)
+    const c = workflowControls({ ...DEFAULT_WORKFLOW, superOrchestrator: true }).find((x) => x.key === 'notifyTeamFinished')!
+    expect(c).toMatchObject({ kind: 'toggle', value: false, label: 'Notify me when team agents finish' })
   })
 
   it('offers the agents slider from 4 to 16 at its current value', () => {

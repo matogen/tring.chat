@@ -5,6 +5,7 @@ import '@fontsource/jetbrains-mono/700.css'
 import '@xterm/xterm/css/xterm.css'
 import './theme.css'
 import './style.css'
+import './super.css'
 
 import type {
   AgentInfo, ProjectInfo, ScreenSnapshot, ServerMessage, SessionInfo, UpdateInfo,
@@ -22,7 +23,8 @@ import { voiceSection } from './voice-settings.ts'
 import { speechSection } from './speech-settings.ts'
 import { workflowSection } from './workflow-settings.ts'
 import { arrivedTabs, tabBadges, ticketTileLabels, workRows, workTitle } from './workflow-view.ts'
-import type { TicketView } from '@tring/shared/workflow'
+import type { TicketView, WorkflowSettings } from '@tring/shared/workflow'
+import { SuperView } from './super/super-view.ts'
 import { attachTileDrag } from './tile-drag.ts'
 import { attachImagePaste, pasteFromClipboard, type PasteOptions } from './paste.ts'
 import { copyToClipboard, recentLinks, screenText } from './copy.ts'
@@ -31,6 +33,7 @@ import {
   applyRing, fitRing, placeInGrid, ringSize, setRingSize, type RingSize,
 } from './ring-layout.ts'
 import { renderBar } from './project-bar.ts'
+import { isGroupOpen, isGrouped, setGroupOpen, setGrouped, shownOrder, splitTabs, workspaceTabIds } from './tab-groups.ts'
 import { paintSwitcherLabel, renderSwitcher } from './switcher.ts'
 import { barSignature, overviewCovers, stackSignature, switcherSignature } from './repaint.ts'
 import { applyUpright, phoneQuery, readUpright, uprightSection } from './orientation.ts'
@@ -129,6 +132,38 @@ const inboxPanel = new InboxPanel(focusCell, {
 })
 
 /*
+ * The Super-Orchestrator (super/): with Settings → Workflow → Super-Orchestrator
+ * on, the open Orchestrator is a command centre laid over the ring's area. It
+ * hosts the card panel above in its Approvals rail and shows tiles in the same
+ * focus terminal, re-parented (hostTerminal). Off, or the Orchestrator closed,
+ * everything is as it was.
+ */
+const superEl = document.createElement('main')
+superEl.id = 'super'
+superEl.hidden = true
+ringEl.after(superEl)
+/** WorkflowSettings.superOrchestrator, from /api/workflow, Settings and the `team` state. */
+let superSetting = false
+/** The command centre shows the orchestrator agent's terminal, not a tile. */
+let superAgent = false
+/** Where the focus cell sits while the command centre shows a terminal; null: in the ring. */
+let superHost: HTMLElement | null = null
+const superView = new SuperView(superEl, {
+  send: (op) => ws.send({ type: 'team', op }),
+  projects: () => projects,
+  session: (id) => sessionById(id),
+  lastShot: (id) => lastShots.get(id),
+  showTerminal: (into, id) => superShow(into, id),
+  releaseTerminal: () => superRelease(),
+  respawn: (id, resume) => ws.send({ type: 'respawn', id, resume }),
+  openTile: (id) => openFromInbox(id),
+  agentRunning: () => agent.enabled && agent.id !== null,
+  inboxEl: inboxPanel.el,
+  phone: () => mobile.matches,
+  toast: (m) => { showToast(m) },
+})
+
+/*
  * A hands-free voice call with tring (call/): cards are read out as they
  * arrive and answered by voice; anything else goes to the orchestrator agent,
  * whose answers are read out too.
@@ -169,7 +204,7 @@ const chimes = new Chimes(tring)
 let agent: AgentInfo = { enabled: false, id: null, status: null, error: null }
 /** The agent session the centre terminal is showing, or null for the focused tile. */
 let shownAgent: string | null = null
-const agentView = (): boolean => inboxPanel.isOpen && agent.enabled && agent.id !== null
+const agentView = (): boolean => inboxPanel.isOpen && agent.enabled && agent.id !== null && (!superView.mounted || superAgent)
 /**
  * Whether this device owns the PTY size of the session in the centre. Set on
  * focusing (a focus claims) and by the daemon's `size` messages after that.
@@ -356,6 +391,7 @@ function handleMessage(msg: ServerMessage): void {
       focusArrival()
       if (usage.wasActive()) showUsage()
       maybeAskForFirstProject()
+      superView.refresh()
       break
     }
     case 'status': {
@@ -393,6 +429,7 @@ function handleMessage(msg: ServerMessage): void {
     case 'snapshot': {
       lastShots.set(msg.id, msg.snapshot)
       thumbs.get(msg.id)?.paint(msg.snapshot)
+      superView.snapshot(msg.id, msg.snapshot)
       break
     }
     case 'exit':
@@ -416,6 +453,14 @@ function handleMessage(msg: ServerMessage): void {
       inboxPanel.setAgent(agent)
       applyCentre()
       paintSwitcher()
+      superView.refresh()
+      break
+    case 'team':
+      superView.setState(msg.state)
+      setSuperSetting(msg.state.enabled)
+      // Which tabs are a workspace's, for the workspace tab group.
+      workspaceTabs = workspaceTabIds(msg.state)
+      paintBar()
       break
     case 'inbox': {
       inboxItems = msg.items
@@ -432,7 +477,7 @@ function handleMessage(msg: ServerMessage): void {
 /* ---------- render ---------- */
 
 const barCallbacks = () => ({
-  onSelect: (id: string) => { freshTabs.delete(id); activateProject(id) },
+  onSelect: (id: string) => { freshTabs.delete(id); activateProject(id); if (superView.mounted) superView.showProject(id) },
   onAdd: () => promptNewProject(false),
   onContext: (id: string) => projectMenu(id),
   onUpdate: (u: UpdateInfo) => ui.openUpdateNotice(u.current, u.latest),
@@ -443,18 +488,28 @@ const barCallbacks = () => ({
   onInbox: () => toggleInbox(),
 })
 
+/** The tabs started for a Super-Orchestrator workspace (tab-groups.ts), from its last `team` state. */
+let workspaceTabs = new Set<string>()
+
+/** The tabs as the bar and the project picker show them: a workspace's in their group when it is on. */
+const shownTabs = (): ProjectInfo[] => shownOrder(splitTabs(projects, workspaceTabs, isGrouped()))
+
 /** Rebuilt only when what it shows changes: a finger may be on a tab (repaint.ts). */
 let barSig = ''
 function paintBar(): void {
   const inbox = { open: inboxPanel.isOpen, count: inboxPanel.count }
   const badges = tabBadges(tickets)
   const usageActive = viewMode === 'usage'
+  const group = { ids: [...workspaceTabs], grouped: isGrouped(), open: isGroupOpen() }
   const sig = barSignature({
-    projects, viewedId, update, usageActive, inbox, tickets: badges, fresh: freshTabs, sound: soundOn(), usage: usage.isEnabled(),
+    projects, viewedId, update, usageActive, inbox, tickets: badges, fresh: freshTabs, sound: soundOn(), usage: usage.isEnabled(), group,
   })
   if (sig === barSig) return
   barSig = sig
-  renderBar(barEl, projects, viewedId, barCallbacks(), update, usageActive, inbox, badges, freshTabs)
+  renderBar(barEl, projects, viewedId, barCallbacks(), update, usageActive, inbox, badges, freshTabs, {
+    workspaces: workspaceTabs, grouped: group.grouped, open: group.open,
+    onToggle: () => { setGroupOpen(!isGroupOpen()); paintBar() },
+  })
 }
 
 /** Which projects the last state had, to tell a tab that has just opened (arrivedTabs). */
@@ -468,7 +523,9 @@ const freshTabs = new Set<string>()
  * sideways, so it could open where nobody would see it.
  */
 function revealTab(id: string): void {
-  barEl.querySelector<HTMLElement>(`.tab[data-id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' })
+  // A workspace's tab in its folded group: the group's tab, marked fresh, is what there is to see.
+  const tab = barEl.querySelector<HTMLElement>(`.tab[data-id="${CSS.escape(id)}"]`) ?? barEl.querySelector<HTMLElement>('.tab-group')
+  tab?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' })
   setTimeout(() => { if (freshTabs.delete(id)) paintBar() }, 15_000)
 }
 
@@ -494,7 +551,7 @@ function setStackOpen(open: boolean): void {
  */
 function paintStack(): void {
   const t = tickets.find((x) => x.projectId === viewedId)
-  stackEl.hidden = !t || viewMode === 'usage'
+  stackEl.hidden = !t || viewMode === 'usage' || superView.mounted
   // On a phone an open overview is the screen (style.css): only a ticket's that is there, and never over the orchestrator.
   const covers = overviewCovers({ shown: !stackEl.hidden, open: stackOpen, orchestrator: agentView() })
   stackEl.classList.toggle('open', covers)
@@ -625,7 +682,7 @@ function renderRing(): void {
   for (const child of Array.from(ringEl.children)) {
     if (child !== focusCell) child.remove()
   }
-  if (focusCell.parentElement !== ringEl) ringEl.append(focusCell)
+  if (!superHost && focusCell.parentElement !== ringEl) ringEl.append(focusCell)
   tiles.clear()
   thumbs.clear()
 
@@ -952,6 +1009,7 @@ function openInbox(): void {
   showRing()
   // With the agent running the keyboard goes to it, not to the first card.
   inboxPanel.open(!(agent.enabled && agent.id))
+  applySuper()
   applyCentre()
   paintBar()
   paintSwitcher()
@@ -959,6 +1017,7 @@ function openInbox(): void {
 
 function closeInbox(): void {
   inboxPanel.close()
+  applySuper()
   applyCentre()
   paintBar()
   paintSwitcher()
@@ -973,7 +1032,8 @@ function closeInbox(): void {
 function applyCentre(): void {
   const want = agentView() ? agent.id : null
   focusCell.classList.toggle('agent-view', want !== null)
-  inboxPanel.setBeside(want !== null)
+  // In the command centre the cards are in its Approvals rail, never beside the terminal.
+  inboxPanel.setBeside(want !== null && !superView.mounted)
   // A ticket's overview steps aside on a phone while the orchestrator has the centre.
   paintStack()
   if (want === shownAgent) return
@@ -1093,6 +1153,7 @@ function showUsage(): void {
   void refreshUsage()
   usageTimer = setInterval(() => void refreshUsage(), 30_000)
   usage.setActive(true)
+  applySuper()
   paintBar()
   paintSwitcher()
 }
@@ -1105,9 +1166,71 @@ function showRing(): void {
   usageEl.hidden = true
   ringEl.hidden = false
   usage.setActive(false)
+  applySuper()
   paintBar()
   paintSwitcher()
   requestAnimationFrame(() => fitTerminal())
+}
+
+/* ---------- the Super-Orchestrator ---------- */
+
+function setSuperSetting(on: boolean): void {
+  if (on === superSetting) return
+  superSetting = on
+  applySuper()
+}
+
+/** Mounted while the setting is on, the Orchestrator open and the ring (not Usage) in view. */
+function applySuper(): void {
+  const want = superSetting && inboxPanel.isOpen && viewMode === 'ring'
+  ringEl.hidden = viewMode !== 'ring' || want
+  if (want === superView.mounted) return
+  if (want) {
+    superView.mount()
+  } else {
+    superView.unmount()
+    // The card panel goes back over the terminal, where InboxPanel put it.
+    focusCell.insertBefore(inboxPanel.el, heardEl)
+  }
+  applyCentre()
+  paintStack()
+  requestAnimationFrame(() => fitTerminal())
+}
+
+/**
+ * The command centre's Terminals (or its agent view): the real focus cell is
+ * moved into `into`, and pointed at the tile, or at the orchestrator agent.
+ * A tile in another tab opens that tab, as a card's Open does.
+ */
+function superShow(into: HTMLElement, id: string): void {
+  superAgent = id === 'agent'
+  hostTerminal(into)
+  applyCentre()
+  if (superAgent) return
+  const s = sessionById(id)
+  if (!s) return
+  if (s.projectId !== viewedId) {
+    lastFocused.set(s.projectId, s.id)
+    activateProject(s.projectId)
+    return
+  }
+  attachSession(s.id)
+  focusTerm.focus()
+}
+
+function superRelease(): void {
+  superAgent = false
+  hostTerminal(null)
+  applyCentre()
+}
+
+function hostTerminal(into: HTMLElement | null): void {
+  superHost = into
+  const parent = into ?? ringEl
+  if (focusCell.parentElement === parent) return
+  parent.append(focusCell)
+  // Moved, the canvas keeps stale pixels at its old size: refit and redraw.
+  requestAnimationFrame(() => { fitTerminal(); focusTerm.term.refresh(0, focusTerm.term.rows - 1) })
 }
 
 async function refreshUsage(): Promise<void> {
@@ -1120,11 +1243,13 @@ async function refreshUsage(): Promise<void> {
 }
 
 function openSettings(): void {
-  ui.openSettingsDialog({ ring: ringSize(), usage: usage.isEnabled() }, (v) => {
+  ui.openSettingsDialog({ ring: ringSize(), usage: usage.isEnabled(), workspaceGroup: isGrouped() }, (v) => {
+    if (v.workspaceGroup !== isGrouped()) setGrouped(v.workspaceGroup)
     if (v.usage !== usage.isEnabled()) {
       usage.setEnabled(v.usage)
       if (!v.usage) showRing()
     }
+    void refreshSuperSetting()
     if (v.ring !== ringSize()) changeRingSize(v.ring)
     else { paintBar(); void refreshUsage() }
     // Notifications are a phone's: a desktop is not offered them at all.
@@ -1297,6 +1422,11 @@ document.addEventListener('keydown', (e) => {
  */
 document.addEventListener('click', (e) => {
   if (ui.isOpen() || viewMode !== 'ring') return
+  // The command centre's fields keep their clicks; only a click on its terminal goes to it.
+  if (superView.mounted) {
+    if (superHost && focusCell.contains(e.target as Node)) focusTerm.focus()
+    return
+  }
   // Beside the agent, the cards keep the clicks made on them; anywhere else
   // goes back to typing to the agent.
   if (agentView()) {
@@ -1334,9 +1464,10 @@ function pickerKey(e: KeyboardEvent): void {
 
   if (overlayMode === 'projects') {
     const n = Number(e.key)
-    if (n >= 1 && n <= 9 && projects[n - 1]) {
+    const shown = shownTabs()
+    if (n >= 1 && n <= 9 && shown[n - 1]) {
       e.preventDefault()
-      const target = projects[n - 1]!
+      const target = shown[n - 1]!
       ui.close()
       overlayMode = null
       activateProject(target.id)
@@ -1378,7 +1509,8 @@ function pickerKey(e: KeyboardEvent): void {
     case 'projects':
       ui.close()
       overlayMode = 'projects'
-      ui.openProjectPicker(projects, (id) => { overlayMode = null; activateProject(id) })
+      ui.openProjectPicker(shownTabs(), (id) => { overlayMode = null; activateProject(id) },
+        isGrouped() ? projects.filter((p) => !workspaceTabs.has(p.id)).length : null)
       break
     case 'new-session':
       ui.close(); overlayMode = null
@@ -1440,7 +1572,8 @@ function onMobileChange(): void {
   paintSwitcher()
   // The card column turns into a band above the terminal, or back: its size
   // is a width in one layout and a height in the other.
-  inboxPanel.setBeside(agentView())
+  inboxPanel.setBeside(agentView() && !superView.mounted)
+  superView.refresh()
   requestAnimationFrame(() => fitTerminal(true))
 }
 mobile.addEventListener('change', onMobileChange)
@@ -1490,6 +1623,16 @@ if (fromNotification) {
 navigator.serviceWorker?.addEventListener('message', (e: MessageEvent<{ type?: string }>) => {
   if (e.data?.type === 'open-inbox' && !inboxPanel.isOpen) openInbox()
 })
+
+/** Settings → Workflow → Super-Orchestrator, read from the daemon. */
+async function refreshSuperSetting(): Promise<void> {
+  try {
+    setSuperSetting((await api<WorkflowSettings>('/api/workflow')).superOrchestrator === true)
+  } catch { /* the `team` state says so too */ }
+}
+// The switch in Settings acts at once (workflow-settings.ts).
+window.addEventListener('tring-workflow', (e) => setSuperSetting((e as CustomEvent<WorkflowSettings>).detail.superOrchestrator === true))
+void refreshSuperSetting()
 
 if (fromNotification || InboxPanel.wanted()) openInbox()
 // A desktop that subscribed while 0.1.24 offered it there lets go now.
