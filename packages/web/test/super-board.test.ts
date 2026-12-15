@@ -125,8 +125,13 @@ describe('a card dot is for its task, not its agent (Bug 9)', () => {
     // Two unfinished, none in progress: which one it is on is not known.
     const other = task({ id: 'o', key: 'T10', column: 'backlog', assignee: rev })
     expect(cardSignal(solo, { ...st, tasks: [solo, done, other] })!.label).toBe('assigned, idle')
-    // At rest: assigned, idle.
-    expect(cardSignal(solo, { ...st, agents: [agent({ sessionId: 'rev', status: 'idle', slot: 3 })] })!.label).toBe('assigned, idle')
+    // At rest, finished a turn, or exited: not at work on it, and never a green "done" on a task that is not.
+    for (const status of ['idle', 'done', 'exited'] as const) {
+      expect(cardSignal(solo, { ...st, agents: [agent({ sessionId: 'rev', status, slot: 3 })] }), status).toEqual({ cls: 'st-idle', label: 'assigned, idle' })
+    }
+    // Waiting on you counts as at work.
+    expect(cardSignal(solo, { ...st, agents: [agent({ sessionId: 'rev', status: 'idle', waiting: 'question', slot: 3 })] }))
+      .toEqual({ cls: 'st-wait', label: 'waiting on you (question); the task is not moved to In Progress' })
   })
 
   it('a respawned agent (new session id) is found by its taskIds, not taken for a closed tile', () => {

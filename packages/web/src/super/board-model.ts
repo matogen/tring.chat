@@ -111,7 +111,7 @@ export function cardSignal(t: TeamTask, state: Pick<TeamState, 'tasks' | 'agents
   if (on) return { cls: 'st-idle', label: `queued: its agent is on ${on.key}` }
   // Nothing in progress: an agent that works on its only unfinished task, never moved there, is on it.
   const open = state.tasks.filter((x) => x.column !== 'done' && holds(a, x))
-  if (open.length === 1 && open[0]!.id === t.id && a.status !== 'idle') {
+  if (open.length === 1 && open[0]!.id === t.id && (a.status === 'busy' || a.waiting)) {
     return { ...live, label: `${live.label}; the task is not moved to In Progress` }
   }
   return { cls: 'st-idle', label: 'assigned, idle' }
