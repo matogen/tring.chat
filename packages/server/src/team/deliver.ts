@@ -41,6 +41,10 @@ export interface DelivererDeps {
   at(projectId: string, slot: number): DeliverySession | undefined
   /** The orchestrator agent's session while it runs, else null. */
   orchestrator(): DeliverySession | null
+  /** The team lead's session while it runs, else null. */
+  lead?(): DeliverySession | null
+  /** Something was typed into its target (Team.typed). */
+  onTyped?(d: Delivery): void
   inbox: { list(): InboxItem[] }
   /** A decision's answer was typed (Team.delivered). */
   onDelivered?(decisionId: string): void
@@ -101,6 +105,7 @@ export class Deliverer implements DeliveryQueue {
       if (!text) continue
       s.prompted?.()
       if (item.decisionId) this.d.onDelivered?.(item.decisionId)
+      this.d.onTyped?.(item)
       if (this.d.type || s.promptedAt === undefined) { (this.d.type ?? typePrompt)(s, text); continue }
       // Confirmed, as create_session's first prompt is: a brief that names an image loses a lone Enter (Bug 4).
       this.typing.add(key)
@@ -113,6 +118,7 @@ export class Deliverer implements DeliveryQueue {
 
   private target(to: Delivery['to']): DeliverySession | undefined {
     if (to.kind === 'orchestrator') return this.d.orchestrator() ?? undefined
+    if (to.kind === 'lead') return this.d.lead?.() ?? undefined
     const live = to.sessionId ? this.d.session(to.sessionId) : undefined
     if (live || !to.tile) return live
     // Reopened in its slot: the same tile only if it carries on the same conversation, when both are known.
@@ -131,6 +137,7 @@ export class Deliverer implements DeliveryQueue {
 /** One queue per tab and slot (it outlives the session), or per session when the tile is unknown. */
 function keyOf(to: Delivery['to']): string | null {
   if (to.kind === 'orchestrator') return 'orchestrator'
+  if (to.kind === 'lead') return 'lead'
   const t: TileRef | null = to.tile
   if (t) return `${t.projectId}:${t.slot}`
   return to.sessionId ? `session:${to.sessionId}` : null

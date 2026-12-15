@@ -48,7 +48,7 @@ import { WorkflowRunner } from './workflow/runner.ts'
 import type { Limit } from './usage.ts'
 import { TeamStore } from './team/store.ts'
 import { Team, ticketInputs } from './team/team.ts'
-import { Deliverer } from './team/deliver.ts'
+import { Deliverer, type DeliverySession } from './team/deliver.ts'
 import { TileTools } from './team/tools.ts'
 import { TeamFlow } from './team/orchestrate.ts'
 import { installTeamMcp, teamMcpStatus, uninstallTeamMcp } from './team/mcp-install.ts'
@@ -338,6 +338,22 @@ async function main(): Promise<void> {
     multiPr: () => workflow.get().multiPr,
     superOrchestrator: () => workflow.get().superOrchestrator,
   })
+  // The team lead: the orchestrator's background conversation, on while the
+  // orchestrator agent and the Super-Orchestrator both are. The team's
+  // "[tring team]" news is typed into it, never into the user's conversation.
+  const lead = new OrchestratorAgent({
+    dir: path.join(configDir, 'team-lead'),
+    statePath: path.join(configDir, 'team-lead.json'),
+    url,
+    token,
+    scrollback: args.scrollback,
+    idleMs: args.idleMs,
+    ...(args.shell ? { shell: args.shell } : {}),
+    mcpScript,
+    node: process.execPath,
+    lead: { trustLike: path.join(configDir, 'orchestrator') },
+  })
+  const syncLead = (): void => { void lead.setEnabled(agent.enabled && workflow.get().superOrchestrator) }
   // The Super-Orchestrator (off until Settings → Workflow turns it on): feature
   // workspaces, their task boards and the agent team, broadcast by the hub.
   let hubRef: Hub | null = null
@@ -345,17 +361,11 @@ async function main(): Promise<void> {
   const deliverer = new Deliverer({
     session: (id) => pm.findSession(id),
     at: (projectId, slot) => pm.managerFor(projectId)?.list().find((s) => s.slot === slot),
-    // Its hooks report no cwd, so "up" is: running, and not back at its shell's prompt.
-    orchestrator: () => {
-      const s = agent.enabled ? agent.session : null
-      return s && {
-        id: s.id, projectId: '', slot: -1, claude: s.claude, tracker: s.tracker, parked: s.parked,
-        agentUp: () => s.tracker.status !== 'exited' && !s.atShellPrompt(),
-        write: (data: string) => s.write(data), prompted: () => s.prompted(),
-      }
-    },
+    orchestrator: () => agentTarget(agent),
+    lead: () => agentTarget(lead),
     inbox,
     onDelivered: (id) => team.delivered(id),
+    onTyped: (d) => team.typed(d),
   })
   const teamStore = new TeamStore(path.join(configDir, 'team.json'), path.join(configDir, 'workspaces'))
   await teamStore.load()
@@ -368,7 +378,7 @@ async function main(): Promise<void> {
     tickets: () => ticketInputs(tickets.list(), runner.ticketViews()),
     broadcast: (state) => hubRef?.broadcastTeam(state),
     deliver: deliverer,
-    orchestratorUp: () => agent.enabled,
+    orchestratorUp: () => lead.enabled,
   })
   const tileTools = new TileTools({ team, session: (id) => pm.findSession(id) })
   const teamFlow: TeamFlow = new TeamFlow({
@@ -391,10 +401,11 @@ async function main(): Promise<void> {
   const tools: OrchestratorTools = new OrchestratorTools({
     pm, inbox, workflow: runner, team: teamFlow,
     // What became of a prompt send_prompt only queued: to the orchestrator, and onto the tile's workspace when it has one.
-    notify: (text, sessionId) => {
+    // To whichever conversation sent it: the user's orchestrator, or the team lead.
+    notify: (text, sessionId, to) => {
       const workspaceId = team.state() ? team.workspaceOf(sessionId) : null
       if (workspaceId) team.run({ op: 'logActivity', workspaceId, kind: 'note', sessionId, text: text.replace(/^\[tring\] /, '') }, { kind: 'system', label: 'tring' })
-      deliverer.enqueue({ to: { kind: 'orchestrator' }, why: 'prompt', workspaceId: workspaceId ?? '', taskId: null, text })
+      deliverer.enqueue({ to: { kind: to }, why: 'prompt', workspaceId: workspaceId ?? '', taskId: null, text })
     },
   })
   // The cards survive a restart (card-store.ts). Brought back before the hub
@@ -460,9 +471,10 @@ async function main(): Promise<void> {
     pm, webRoot, token, sameOrigin, fsRoots: args.fsRoot, uploads, inbox,
     onPermission: (item) => { void auto.offer(item) },
     tools,
-    agentSession: (id) => agent.find(id),
+    agentSession: (id) => agent.find(id) ?? lead.find(id),
     // `hub` is created below; a hook can only arrive once the daemon is listening.
-    onAgentSaid: (text) => hub.agentSaid(text),
+    // The lead's words go to its team's Activity, never to a voice call.
+    onAgentSaid: (text, id) => { if (lead.find(id)) team.leadSaid(text); else hub.agentSaid(text) },
     push: pushApi(pushStore, notifier),
     // Switching the workflow on or off changes the orchestrator's tools and
     // instructions, which Claude reads when it starts: so it starts again, in
@@ -473,6 +485,7 @@ async function main(): Promise<void> {
         const was = workflow.get()
         const next = await workflow.update(patch)
         if ((next.multiPr !== was.multiPr || next.superOrchestrator !== was.superOrchestrator) && agent.enabled) await agent.restart(false)
+        syncLead()
         team.changed()
         return next
       },
@@ -574,6 +587,11 @@ async function main(): Promise<void> {
   deliverer.start()
   // After the hub, so its first state change reaches the sockets.
   await agent.load()
+  // The lead follows the orchestrator agent's switch (the hub set onChange above).
+  await lead.load()
+  const hubOnChange = agent.onChange
+  agent.onChange = () => { hubOnChange?.(); syncLead() }
+  syncLead()
 
   // The one link that carries the secret. The client stores it and scrubs it
   // from the address bar on arrival, so it is needed once per browser.
@@ -630,6 +648,7 @@ async function main(): Promise<void> {
     awake.stop()
     hub.dispose()
     agent.dispose()
+    lead.dispose()
     runner.stop()
     team.stop()
     deliverer.stop()
@@ -651,3 +670,13 @@ void main().catch((err: unknown) => {
   }
   throw err
 })
+
+/** The orchestrator agent or the team lead, as deliveries see it; null while off. Its hooks report no cwd, so "up" is: running, and not back at its shell's prompt. */
+function agentTarget(a: OrchestratorAgent): DeliverySession | null {
+  const s = a.enabled ? a.session : null
+  return s && {
+    id: s.id, projectId: '', slot: -1, claude: s.claude, tracker: s.tracker, parked: s.parked,
+    agentUp: () => s.tracker.status !== 'exited' && !s.atShellPrompt(),
+    write: (data: string) => s.write(data), prompted: () => s.prompted(),
+  }
+}

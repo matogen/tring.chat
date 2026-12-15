@@ -7,7 +7,8 @@ import type { Actor, TeamState } from '@tring/shared/team'
 import { routeHook } from '../src/hook-route.ts'
 import { Inbox, type Timers } from '../src/inbox.ts'
 import { TeamStore } from '../src/team/store.ts'
-import { DECISION_CARD, PLAN_CARD, Team, type Delivery, type TeamSession } from '../src/team/team.ts'
+import { DECISION_CARD, DONE_CARD, PLAN_CARD, Team, type Delivery, type TeamSession } from '../src/team/team.ts'
+import { Deliverer, type DeliverySession } from '../src/team/deliver.ts'
 import type { TilePlace } from '../src/team/discover.ts'
 
 /** Timers run by hand. */
@@ -270,13 +271,13 @@ describe('Team service: live state', () => {
     expect(await r.team.act(card.id, 'change')).toMatch(/what to change/)
     expect(await r.team.act(card.id, 'change', 'add a tester')).toBeNull()
     expect(r.store.get().workspaces[0]!.phase).toBe('planning')
-    expect(r.delivered.at(-1)).toMatchObject({ why: 'mention', to: { kind: 'orchestrator' } })
+    expect(r.delivered.at(-1)).toMatchObject({ why: 'mention', to: { kind: 'lead' } })
     await r.settle()
     expect(r.inbox.get(card.id)).toBeUndefined()
     r.team.apply({ op: 'proposePlan', workspaceId: ws, tasks: [{ title: 'Tests', role: 'tester' }] }, orch)
     expect(await r.team.act(card.id, 'approve')).toBeNull()
     expect(r.store.get().workspaces[0]!.phase).toBe('active')
-    expect(r.delivered.at(-1)).toMatchObject({ why: 'plan', to: { kind: 'orchestrator' } })
+    expect(r.delivered.at(-1)).toMatchObject({ why: 'plan', to: { kind: 'lead' } })
   })
 
   it('delivers @mentions to the tiles they name, never the author, and assignments to the assignee', async () => {
@@ -415,7 +416,7 @@ describe('Team service: a team agent reports to the orchestrator, not the user',
     r.team.onHook('s1', 'Stop', { last_assistant_message: 'Started T1: reproducing the bug.' })
     expect(wakes(r.delivered)).toEqual([])
     await r.settle()
-    expect(wakes(r.delivered)).toEqual([expect.objectContaining({ to: { kind: 'orchestrator' }, workspaceId: r.ws, taskId: r.t1 })])
+    expect(wakes(r.delivered)).toEqual([expect.objectContaining({ to: { kind: 'lead' }, workspaceId: r.ws, taskId: r.t1 })])
     const text = wakes(r.delivered)[0]!.text
     expect(text).toContain('tile0 finished a turn on T1 (in-progress)')
     expect(text).toContain('Unassigned backlog: T2')
@@ -503,6 +504,69 @@ describe('Team service: a team agent reports to the orchestrator, not the user',
     r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'done', index: 0 }, orch)
     await r.settle()
     expect(wakes(r.delivered)).toHaveLength(1)
+  })
+
+  it('a task moving to review wakes the team lead, never the user\'s orchestrator', async () => {
+    const r = await team()
+    r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'review', index: 0 }, agent)
+    await r.settle()
+    expect(wakes(r.delivered)).toEqual([expect.objectContaining({ to: { kind: 'lead' }, taskId: r.t1 })])
+    expect(r.delivered.filter((d) => d.to.kind === 'orchestrator')).toEqual([])
+  })
+
+  it('the user\'s orchestrator conversation gets no "[tring team]" turn: every team event is typed into the lead', async () => {
+    const r = await team()
+    // Every kind of team news: a turn that moved the board, a review, a question, @orchestrator, a decision answered.
+    r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'in-progress', index: 0 }, agent)
+    r.team.onHook('s1', 'Stop', { last_assistant_message: 'Started T1.' })
+    await r.settle()
+    r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'review', index: 0 }, agent)
+    r.team.onHook('s1', 'Stop', { last_assistant_message: 'T1 is ready. Shall I take T2?' })
+    r.team.apply({ op: 'comment', workspaceId: r.ws, taskId: r.t1, text: '@orchestrator T1 is in review' }, agent)
+    const x = r.team.apply({ op: 'requestDecision', workspaceId: r.ws, question: 'Flag?' }, orch).id!
+    r.team.apply({ op: 'answerDecision', decisionId: x, answer: 'yes' }, { kind: 'user', label: 'you' })
+    await r.settle()
+    const news = r.delivered.filter((d) => d.text.startsWith('[tring team]'))
+    expect(news.length).toBeGreaterThanOrEqual(4)
+    // Through the real queue: the user's orchestrator and the lead are both idle and free.
+    const fake = (id: string): DeliverySession & { typed: string[] } => ({
+      id, projectId: '', slot: -1, claude: { id: `c-${id}` }, tracker: { status: 'idle', since: 0 }, typed: [],
+      agentUp: () => true, write: () => {},
+    })
+    const user = fake('orchestrator')
+    const lead = fake('lead')
+    const d = new Deliverer({
+      session: () => undefined, at: () => undefined, orchestrator: () => user, lead: () => lead, inbox: { list: () => [] },
+      type: (s, text) => (s as typeof user).typed.push(text), now: () => 1e9,
+    })
+    for (const item of news) { d.enqueue(item); for (let i = 0; i < 10; i++) d.tick() }
+    expect(user.typed).toEqual([])
+    expect(lead.typed.length).toBe(news.length)
+  })
+
+  it('the lead\'s reply goes into the Activity of the workspace it was told about', async () => {
+    const r = await team()
+    r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'review', index: 0 }, agent)
+    await r.settle()
+    r.team.typed(wakes(r.delivered)[0]!)
+    r.team.leadSaid('Gave T1 to the reviewer.\nNothing else to do.')
+    expect(r.store.get().activity[0]).toMatchObject({ workspaceId: r.ws, kind: 'note', text: 'team lead: Gave T1 to the reviewer.' })
+  })
+
+  it('a team whose every task is done is one card for the user, until dismissed', async () => {
+    const r = await team()
+    const t2 = r.store.get().tasks.find((t) => t.key === 'T2')!.id
+    r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'done', index: 0 }, agent)
+    await r.settle()
+    expect(r.inbox.list().filter((i) => i.id.startsWith(DONE_CARD))).toEqual([])
+    r.team.apply({ op: 'moveTask', taskId: t2, column: 'done', index: 0 }, agent)
+    await r.settle()
+    const card = r.inbox.get(`${DONE_CARD}${r.ws}`)!
+    expect(card).toMatchObject({ kind: 'team', title: 'Team done · fix/1' })
+    expect(card.message).toContain('All 2 tasks reviewed and done.')
+    expect(await r.team.act(card.id, 'dismiss')).toBeNull()
+    await r.settle()
+    expect(r.inbox.get(card.id)).toBeUndefined()
   })
 
   it('counts agents as the limit does: one whose every task is done frees its place', async () => {

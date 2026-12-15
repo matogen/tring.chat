@@ -39,6 +39,8 @@ const urlFlag = flag('--url')
 // `--api team`: a tile's Super-Orchestrator tools, as that tile.
 const apiFlag = flag('--api')
 const api = apiFlag === 'stack' || apiFlag === 'team' ? apiFlag : 'orchestrator'
+// `--as lead`: the orchestrator's tools, called by the team lead, so what its send_prompt becomes is told to it.
+const asLead = flag('--as') === 'lead'
 const base = urlFlag ?? process.env['TRING_URL'] ?? ''
 const sessionId = process.env['TRING_SESSION_ID'] ?? ''
 /** Claude Code outside a tring tile: the team server is there, with nothing in it. */
@@ -65,6 +67,7 @@ function call(method: 'GET' | 'POST', route: string, payload?: unknown, signal?:
         ...(body ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } : {}),
         ...(token ? { authorization: `Bearer ${token}` } : {}),
         ...(api === 'team' ? { 'x-tring-session': sessionId } : {}),
+        ...(asLead ? { 'x-tring-caller': 'lead' } : {}),
       },
       // A self-signed --tls-cert on this machine is still our daemon.
       ...(https && LOOPBACK.has(url.hostname) ? { rejectUnauthorized: false } : {}),

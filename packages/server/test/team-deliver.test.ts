@@ -19,19 +19,24 @@ function rig() {
   const cards: InboxItem[] = []
   const delivered: string[] = []
   let orch: Fake | null = null
+  let lead: Fake | null = null
+  const typedItems: Delivery[] = []
   const d = new Deliverer({
     session: (id) => live.get(id),
     at: (projectId, slot) => [...live.values()].find((s) => s.projectId === projectId && s.slot === slot),
     orchestrator: () => orch,
+    lead: () => lead,
+    onTyped: (x) => typedItems.push(x),
     inbox: { list: () => cards },
     onDelivered: (id) => delivered.push(id),
     type: (s, text) => (s as Fake).typed.push(text),
     now: () => now,
   })
   return {
-    d, live, cards, delivered,
+    d, live, cards, delivered, typedItems,
     add: (s: Fake) => { live.set(s.id, s); return s },
     setOrch: (s: Fake | null) => { orch = s },
+    setLead: (s: Fake | null) => { lead = s },
     later: (ms: number) => { now += ms },
   }
 }
@@ -130,6 +135,23 @@ describe('Deliverer', () => {
     const s = r.add(tile('s1', 0))
     r.d.enqueue(toTile(s, 'answer: B', { why: 'decision', decisionId: 'd1' }))
     expect(r.delivered).toEqual(['d1'])
+  })
+
+  it('the team lead is its own queue: a wake for it never goes into the user\'s orchestrator', () => {
+    const r = rig()
+    const o = tile('agent', -1)
+    r.setOrch(o)
+    const wake: Delivery = { to: { kind: 'lead' }, text: '[tring team] W: tile0 moved T1 to review.', why: 'wake', workspaceId: 'w', taskId: null }
+    r.d.enqueue(wake)
+    r.d.tick()
+    expect(o.typed).toEqual([])
+    expect(r.d.pending()).toEqual([wake])
+    const l = tile('lead', -1)
+    r.setLead(l)
+    r.d.tick()
+    expect(l.typed).toEqual(['[tring team] W: tile0 moved T1 to review.'])
+    expect(o.typed).toEqual([])
+    expect(r.typedItems).toEqual([wake])
   })
 
   it('strips keystrokes from the text before typing it', () => {

@@ -104,7 +104,7 @@ export interface ToolDeps {
    * it is free (index.ts: the team's deliverer, and the tile's workspace
    * activity when it has one).
    */
-  notify?: (text: string, sessionId: string) => void
+  notify?: (text: string, sessionId: string, to: Caller) => void
 }
 
 /** How long send_prompt watches for a busy tile's Claude Code to take a prompt it queued. */
@@ -377,6 +377,9 @@ const TRUST_PROMPT = /Do you trust the files in this folder|Is this a project yo
 /** Why Claude Code in a new tile is not ready for its first prompt. */
 export type NotReady = 'timeout' | 'trust' | 'no-conversation' | 'exited' | 'aborted'
 
+/** Whose conversation called a tool: the user's orchestrator, or the team lead in the background (mcp-cli.ts --as lead). */
+export type Caller = 'orchestrator' | 'lead'
+
 /** What became of a prompt typed once a tile's Claude Code was ready; `note` says it for the orchestrator. */
 export interface PromptOutcome {
   /** It was typed in; `note` is empty once Claude Code took it, else says it may still sit in the input box. */
@@ -427,6 +430,8 @@ export class OrchestratorTools {
   private readonly drops = new Map<string, { what: string[]; why: string }>()
   /** Per tile, the queued prompt being typed now: the next waits for it (queueUntilUp). */
   private readonly typingQueued = new Map<string, Promise<void>>()
+  /** Per tile, who last sent it a prompt: told what became of it. */
+  private readonly askers = new Map<string, Caller>()
 
   /** The tools to offer: the ticket tools only while the workflow is on, so off means off. */
   list(): ToolDef[] {
@@ -434,7 +439,8 @@ export class OrchestratorTools {
     return this.d.team?.enabled() ? [...base, ...this.d.team.tools()] : base
   }
 
-  async call(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+  /** `caller`: whose conversation made the call; what becomes of its send_prompt is told there. */
+  async call(name: string, args: Record<string, unknown>, signal?: AbortSignal, caller: Caller = 'orchestrator'): Promise<string> {
     if (this.d.team?.has(name)) return this.d.team.call(name, args, signal)
     const wf = this.d.workflow
     if (TICKET_TOOLS.some((t) => t.name === name)) {
@@ -456,7 +462,11 @@ export class OrchestratorTools {
       case 'session_history': return this.sessionHistory(this.resolve(args['session']), num(args['turns']) ?? 12, str(args['search']))
       case 'read_session': return this.readSession(this.resolve(args['session']), num(args['lines']) ?? 80)
       case 'session_changes': return this.changes(this.resolve(args['session']), str(args['file']))
-      case 'send_prompt': return this.sendPrompt(this.resolve(args['session']), String(args['text'] ?? ''))
+      case 'send_prompt': {
+        const s = this.resolve(args['session'])
+        this.askers.set(s.id, caller)
+        return this.sendPrompt(s, String(args['text'] ?? ''))
+      }
       case 'create_session': return this.createSession(args, signal)
       case 'wait_for': return this.waitFor(args, signal)
     }
@@ -1029,7 +1039,7 @@ export class OrchestratorTools {
   }
 
   private tell(s: ToolSession, text: string): void {
-    this.d.notify?.(text, s.id)
+    this.d.notify?.(text, s.id, this.askers.get(s.id) ?? 'orchestrator')
   }
 
   /**

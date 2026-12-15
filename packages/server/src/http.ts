@@ -59,7 +59,7 @@ export interface HttpOptions {
   /** The orchestrator agent's own session, which is in no project. */
   agentSession?: (id: string) => Session | undefined
   /** The orchestrator agent stopped and said this (its Stop hook). */
-  onAgentSaid?: (text: string) => void
+  onAgentSaid?: (text: string, sessionId: string) => void
   /** Phone notifications for orchestrator cards. Null answers 503. */
   push?: PushApi | null
   /** Local speech recognition for the desktop microphone (whisper.ts). Null answers 503. */
@@ -379,7 +379,7 @@ export function createHandler(opts: HttpOptions) {
         const conv = body.event === 'SessionStart' ? claudeConversation({ id: payload.session_id, cwd: payload.cwd }) : null
         if (conv) agent.setClaude(conv)
         const said = body.event === 'Stop' ? payload.last_assistant_message?.trim() : ''
-        if (said) opts.onAgentSaid?.(said)
+        if (said) opts.onAgentSaid?.(said, id)
         return json(res, 200, { output: null })
       }
       if (!s) return json(res, 404, { error: 'no such session' })
@@ -429,7 +429,7 @@ export function createHandler(opts: HttpOptions) {
       const gone = new AbortController()
       res.on('close', () => { if (!res.writableFinished) gone.abort() })
       try {
-        const text = await tools.call(body.name, args, gone.signal)
+        const text = await tools.call(body.name, args, gone.signal, headerOf(req, 'x-tring-caller') === 'lead' ? 'lead' : 'orchestrator')
         if (gone.signal.aborted) return
         return json(res, 200, { text, isError: false })
       } catch (err) {

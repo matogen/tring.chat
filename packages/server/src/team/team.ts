@@ -26,9 +26,13 @@ import type { TeamStore } from './store.ts'
  * cards, no git reads.
  */
 
-/** Something to type into a tile (or the orchestrator agent) when it is next idle. */
+/**
+ * Something to type into a tile, the orchestrator agent or the team lead when
+ * it is next idle. The team's news goes to the lead (`lead`), the
+ * orchestrator's background conversation, never into the user's own.
+ */
 export interface Delivery {
-  to: { kind: 'tile'; sessionId: string | null; tile: TileRef | null } | { kind: 'orchestrator' }
+  to: { kind: 'tile'; sessionId: string | null; tile: TileRef | null } | { kind: 'orchestrator' } | { kind: 'lead' }
   text: string
   /** `prompt`: what became of a prompt send_prompt only queued (orchestrator-tools.ts notify). */
   why: 'mention' | 'assignment' | 'decision' | 'plan' | 'wake' | 'prompt'
@@ -75,7 +79,7 @@ export interface TeamDeps {
   tickets(): TicketInput[]
   broadcast(state: TeamState): void
   deliver?: DeliveryQueue
-  /** The orchestrator agent is on, so a team agent's news has someone to go to; absent, it is. */
+  /** The team lead is on, so a team agent's news has someone to go to; absent, it is. */
   orchestratorUp?(): boolean
   place?(dir: string): Promise<TilePlace | null>
   model?(transcript: string): Promise<string | null>
@@ -127,6 +131,9 @@ interface BoardSig {
 
 export const DECISION_CARD = 'team-decision:'
 export const PLAN_CARD = 'team-plan:'
+/** A team whose every task is done, said once as a card. */
+export const DONE_CARD = 'team-done:'
+const LEAD: Actor = { kind: 'orchestrator', label: 'team lead' }
 
 export class Team {
   private timer: unknown = null
@@ -166,6 +173,11 @@ export class Team {
   private readonly waking = new Map<string, { events: string[]; taskId: string | null; actionable: boolean }>()
   /** Per workspace, the board as the orchestrator last heard of it. */
   private readonly heard = new Map<string, BoardSig>()
+  /** The workspace whose news was last typed into the team lead: where its reply goes. */
+  private leadOn: string | null = null
+  /** Workspaces seen with unfinished tasks in this run, and those since all done (their card, until dismissed). */
+  private readonly unfinished = new Set<string>()
+  private readonly doneCards = new Map<string, { name: string; total: number; at: number }>()
 
   constructor(private readonly d: TeamDeps) {
     this.now = d.now ?? Date.now
@@ -276,6 +288,11 @@ export class Team {
       }
       return 'unknown action'
     }
+    if (itemId.startsWith(DONE_CARD)) {
+      if (actionId !== 'dismiss') return 'unknown action'
+      if (this.doneCards.delete(itemId.slice(DONE_CARD.length))) this.changed()
+      return null
+    }
     if (itemId.startsWith(STALL_CARD)) {
       if (actionId !== 'dismiss') return 'unknown action'
       if (this.stallWatch.dismiss(itemId.slice(STALL_CARD.length))) this.changed()
@@ -287,6 +304,23 @@ export class Team {
   /** deliver.ts typed a decision's answer into the asking tile. */
   delivered(decisionId: string): void {
     this.run({ op: 'markDelivered', decisionId }, SYSTEM)
+  }
+
+  /** deliver.ts typed this into its target: the team lead's next reply is about this workspace. */
+  typed(d: Delivery): void {
+    if (d.to.kind === 'lead' && d.workspaceId) this.leadOn = d.workspaceId
+  }
+
+  /**
+   * The team lead ended a turn: its first line goes into the Activity of the
+   * workspace it was last told about, the team's own lane. Nothing of it
+   * reaches the user's conversation.
+   */
+  leadSaid(text: string): void {
+    const w = this.leadOn
+    const first = text.split(/\r?\n/).map((l) => l.trim()).find(Boolean)
+    if (!w || !first || !this.enabled) return
+    this.run({ op: 'logActivity', workspaceId: w, kind: 'note', text: `team lead: ${cut(first, 300)}` }, LEAD)
   }
 
   /**
@@ -414,7 +448,7 @@ export class Team {
       `In review: ${keys(review)}. Unassigned backlog: ${keys(backlog)}. Agents: ${this.liveAgents(workspaceId)} of ${w.maxAgents}.`,
       'Hand review tasks to the code-reviewer, assign the next backlog task while under the limit, and request_decision only for what only the user can decide. If nothing needs doing, do nothing.',
     ].join(' ')
-    this.deliver.enqueue({ to: { kind: 'orchestrator' }, why: 'wake', workspaceId, taskId: p.taskId, text, replaces: `wake:${workspaceId}` })
+    this.deliver.enqueue({ to: { kind: 'lead' }, why: 'wake', workspaceId, taskId: p.taskId, text, replaces: `wake:${workspaceId}` })
   }
 
   /** The limit's rule (orchestrate.ts liveAgents): an agent whose every task is done frees its place. */
@@ -652,6 +686,20 @@ export class Team {
         ],
       })
     }
+    // A team that finished while tring watched: the user hears it once, as a card, not in their conversation.
+    for (const w of this.found.map((f) => f.workspace)) {
+      const tasks = board.tasks.filter((t) => t.workspaceId === w.id)
+      if (tasks.some((t) => t.column !== 'done')) { this.unfinished.add(w.id); this.doneCards.delete(w.id); continue }
+      if (tasks.length && this.unfinished.delete(w.id)) this.doneCards.set(w.id, { name: w.name, total: tasks.length, at: this.now() })
+    }
+    for (const [id, x] of this.doneCards) {
+      items.push({
+        id: `${DONE_CARD}${id}`, sessionId: '', kind: 'team', createdAt: x.at,
+        title: `Team done · ${x.name}`,
+        message: `All ${x.total} task${x.total === 1 ? '' : 's'} reviewed and done. Nothing was pushed: that is yours to ask for.`,
+        actions: [{ id: 'dismiss', label: 'Dismiss' }],
+      })
+    }
     for (const [id, { name, stall }] of this.stallCards) {
       items.push({
         id: `${STALL_CARD}${id}`, sessionId: '', kind: 'team', createdAt: this.now(),
@@ -679,7 +727,7 @@ export class Team {
       const text = `[tring team] Your decision${task ? ` on ${task.key}` : ''} was answered.\nQuestion: ${x.question}\nAnswer: ${x.answer ?? ''}`
       const to: Delivery['to'] = x.askedBy.kind === 'agent'
         ? { kind: 'tile', sessionId: x.askedBy.sessionId ?? null, tile: x.askedBy.sessionId ? this.tileOf(x.askedBy.sessionId) : null }
-        : { kind: 'orchestrator' }
+        : { kind: 'lead' }
       this.deliver.enqueue({ to, why: 'decision', workspaceId: x.workspaceId, taskId: x.taskId, decisionId: x.id, text })
     }
     if (op.op === 'assignTask' && op.sessionId && actor.sessionId !== op.sessionId) {
@@ -713,7 +761,7 @@ export class Team {
     }
     if (op.op === 'approvePlan') {
       const w = board.workspaces.find((x) => x.id === op.workspaceId)
-      if (w && this.manages(w.id)) this.deliver.enqueue({ to: { kind: 'orchestrator' }, why: 'plan', workspaceId: w.id, taskId: null, text: `[tring team] The plan for ${w.name} is approved: assign its tasks.` })
+      if (w && this.manages(w.id)) this.deliver.enqueue({ to: { kind: 'lead' }, why: 'plan', workspaceId: w.id, taskId: null, text: `[tring team] The plan for ${w.name} is approved: assign its tasks.` })
     }
   }
 
@@ -731,7 +779,7 @@ export class Team {
     for (const match of text.matchAll(MENTION)) {
       const m = match[1]!.toLowerCase()
       if (m === 'user' || m === 'you') continue
-      if (m === 'orchestrator') { out.set('orchestrator', { kind: 'orchestrator' }); continue }
+      if (m === 'orchestrator') { out.set('lead', { kind: 'lead' }); continue }
       const said = slug(text.slice(match.index! + 1, match.index! + 1 + 80))
       const named = mine.filter((a) => a.name && namedAt(said, slug(a.name))).sort((a, b) => b.name!.length - a.name!.length)[0]
       if (named && !(slug(named.name!) === m && mine.some((a) => a.role === m))) { reach(named); continue }
