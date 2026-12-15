@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { Parker, type ParkableSession } from '../src/parking.ts'
-import { claudeUnder } from '../src/workflow/reaper.ts'
+import type { Proc } from '../src/workflow/reaper.ts'
+import { claudeUnder, parsePs } from '../src/workflow/reaper.ts'
 
 const MIN = 60_000
 
@@ -20,6 +21,8 @@ function tile(id: string, over: Partial<ParkableSession> = {}): Tile {
 
 function parker(sessions: ParkableSession[], o: {
   minutes?: number; away?: number; viewed?: Set<string>; tabs?: Set<string>; driven?: string[]; waiting?: string[]; now?: () => number
+  /** Processes under each tile's Claude Code (pid + 1), by tile id. */
+  under?: Record<string, Proc[]>
 } = {}) {
   const killed: number[] = []
   const lists = { n: 0 }
@@ -34,7 +37,7 @@ function parker(sessions: ParkableSession[], o: {
     // Each tile's shell is its pid, with its Claude Code at pid + 1.
     processes: async () => {
       lists.n++
-      return sessions.flatMap((s) => [{ pid: s.pid!, ppid: 1, started: 'a', name: 'pwsh.exe' }, { pid: s.pid! + 1, ppid: s.pid!, started: 'b', name: 'claude.exe' }])
+      return sessions.flatMap((s) => [{ pid: s.pid!, ppid: 1, started: 'a', name: 'pwsh.exe' }, { pid: s.pid! + 1, ppid: s.pid!, started: 'b', name: 'claude.exe' }, ...(o.under?.[s.id] ?? [])])
     },
     kill: async (pid) => { killed.push(pid) },
     now: o.now ?? (() => 60 * MIN),
@@ -149,6 +152,58 @@ describe('parking idle Claude Code tiles to free memory', () => {
   it('never parks on a closed tab when that setting is 0', async () => {
     const { p } = parker([tile('a', { projectId: 'q' })], { away: 0 })
     expect(await p.sweep()).toEqual([])
+  })
+})
+
+describe('a tile running a background job', () => {
+  // What Claude Code's Bash tool leaves running (run_in_background, Monitor):
+  // a shell sourcing its shell snapshot, straight under claude.
+  const job = (claude: number, pid = 900): Proc[] => [
+    { pid, ppid: claude, started: 'c', name: 'bash', args: '/usr/bin/bash -c source /home/u/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true && npm run dev' },
+    { pid: pid + 1, ppid: pid, started: 'd', name: 'node', args: 'node vite' },
+  ]
+  const mcp = (claude: number): Proc[] => [
+    { pid: 800, ppid: claude, started: 'c', name: 'node', args: '/usr/bin/node /home/u/goby-mcp/build/index.js' },
+    { pid: 801, ppid: claude, started: 'c', name: 'npm', args: 'npm exec @azure/mcp@latest server start' },
+  ]
+
+  it('is not parked while the job runs, since parking would kill it, and is once it has ended', async () => {
+    const a = tile('a', { pid: 100 })
+    const under: Record<string, Proc[]> = { a: [...mcp(101), ...job(101)] }
+    const { p, killed } = parker([a], { under })
+    expect(await p.sweep()).toEqual([])
+    expect(killed).toEqual([])
+    under['a'] = mcp(101)
+    expect(await p.sweep()).toEqual(['a'])
+    expect(killed).toEqual([101])
+  })
+
+  it('on a tab nobody has open too', async () => {
+    const a = tile('a')
+    const { p } = parker([a], { tabs: new Set(), under: { a: job(101) } })
+    expect(await p.sweep()).toEqual([])
+  })
+
+  it('counts a shell under Claude Code as a job where the command line is not known (Windows)', async () => {
+    const a = tile('a')
+    const { p } = parker([a], { under: { a: [{ pid: 900, ppid: 101, started: 'c', name: 'bash.exe' }] } })
+    expect(await p.sweep()).toEqual([])
+  })
+})
+
+describe('the process list on Linux and macOS', () => {
+  it('keeps each command line, and names a process after its program', () => {
+    const out = [
+      '    1     0 Mon Dec 15 08:01:02 2026 /sbin/init splash',
+      ' 4242  4100 Tue Dec  2 10:00:00 2026 /home/u/.local/bin/claude --resume abc',
+      ' 4300  4242 Tue Dec  2 10:00:05 2026 /usr/bin/bash -c source /home/u/.claude/shell-snapshots/s.sh',
+      '',
+    ].join('\n')
+    expect(parsePs(out)).toEqual([
+      { pid: 1, ppid: 0, started: 'Mon Dec 15 08:01:02 2026', name: 'init', args: '/sbin/init splash' },
+      { pid: 4242, ppid: 4100, started: 'Tue Dec  2 10:00:00 2026', name: 'claude', args: '/home/u/.local/bin/claude --resume abc' },
+      { pid: 4300, ppid: 4242, started: 'Tue Dec  2 10:00:05 2026', name: 'bash', args: '/usr/bin/bash -c source /home/u/.claude/shell-snapshots/s.sh' },
+    ])
   })
 })
 

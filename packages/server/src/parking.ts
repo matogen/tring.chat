@@ -11,9 +11,32 @@
  * has open ('away': it comes back when its tab is opened, waking.ts). Parking
  * ends that Claude Code process and what it started; the shell and the tile
  * stay, and so does the conversation on disk (Session.unpark: --resume).
+ *
+ * A tile whose Claude Code still runs a command it started in the background
+ * (a dev server, a long build, a Monitor) is not parked: that would end the
+ * command too (runsJob).
  */
 
 import { claudeUnder, type Proc } from './workflow/reaper.ts'
+
+/**
+ * Whether a Claude Code is still running a command it started: a background
+ * Bash command, a dev server, a Monitor. Parking would end it with Claude
+ * Code. Its Bash tool runs each command in a shell that sources Claude Code's
+ * shell snapshot; where command lines are not known (Windows), any shell under
+ * it counts. Its MCP servers are not shells, and do not count.
+ */
+export function runsJob(procs: Proc[], claudePid: number): boolean {
+  const kids = new Map<number, Proc[]>()
+  for (const p of procs) if (p.pid !== p.ppid) kids.set(p.ppid, [...(kids.get(p.ppid) ?? []), p])
+  const shell = /^(bash|sh|zsh|dash|fish)(\.exe)?$/i
+  for (let q = [...(kids.get(claudePid) ?? [])]; q.length;) {
+    const p = q.shift()!
+    if (p.args !== undefined ? /[\\/]shell-snapshots[\\/]/.test(p.args) : shell.test(p.name ?? '')) return true
+    q.push(...(kids.get(p.pid) ?? []))
+  }
+  return false
+}
 
 export interface ParkableSession {
   id: string
@@ -112,7 +135,7 @@ export class Parker {
     const parked: string[] = []
     for (const { s, why } of due) {
       const pid = claudeUnder(procs, s.pid!)
-      if (pid === null) continue
+      if (pid === null || runsJob(procs, pid)) continue
       if (!s.park(why)) continue
       await this.d.kill(pid)
       parked.push(s.id)
