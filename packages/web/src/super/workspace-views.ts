@@ -5,6 +5,7 @@ import * as ui from '../overlay.ts'
 import { Thumbnail } from '../thumbnail.ts'
 import { api } from '../ws-client.ts'
 import { exitActions, statusWords } from './agents-model.ts'
+import { seats } from './roster-model.ts'
 import { decisionEl } from './board-view.ts'
 import { actorLabel, agentDot, agentFor, button, chip, dot, el, sig, tileName, typingIn } from './dom.ts'
 import { ACTIVITY_FILTERS, ACTIVITY_ICON, notesByKind, workspaceActivity, type ActivityFilter } from './nav-model.ts'
@@ -197,6 +198,7 @@ type GitResult = { at: number; data: WorkspaceGit | null; error: string | null }
 export class ContextView {
   readonly el = el('div', 'so-context')
   private readonly brief = el('section', 'so-ctx-section')
+  private readonly team = el('section', 'so-ctx-section so-team')
   private readonly decisions = el('section', 'so-ctx-section')
   private readonly notes = el('section', 'so-ctx-section')
   private readonly noteForm = el('div', 'so-note-form')
@@ -204,7 +206,7 @@ export class ContextView {
   private readonly git = el('section', 'so-ctx-section so-git')
   private readonly kind = el('select', 'so-input')
   private readonly text = el('textarea', 'so-input')
-  private sigs = { brief: '', notes: '', git: '', decisions: '' }
+  private sigs = { brief: '', team: '', notes: '', git: '', decisions: '' }
   private readonly results = new Map<string, GitResult>()
   private timer: ReturnType<typeof setInterval> | null = null
   private workspaceId: string | null = null
@@ -220,7 +222,36 @@ export class ContextView {
     this.text.onkeydown = (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); this.addNote() } }
     this.noteForm.append(this.kind, this.text, button('Add note', 'so-small primary', () => this.addNote()))
     this.notes.append(el('div', 'so-section-title', 'Memory'), this.noteForm, this.notesList)
-    this.el.append(this.brief, this.decisions, this.notes, this.git)
+    this.el.append(this.brief, this.team, this.decisions, this.notes, this.git)
+  }
+
+  /** The workspace's named team (T9): who is on it, and the means to change it. */
+  private paintTeam(ctx: Ctx, w: WorkspaceView): void {
+    const team = seats(ctx.state, w)
+    const s = sig(w.id, team.map((x) => [x.member.id, x.member.name, x.member.role, x.state, x.tasks]))
+    if (s === this.sigs.team) return
+    this.sigs.team = s
+    const roleMenu = (title: string, pick: (role: string) => void): void => ui.openMenu(title, 'Its role decides its brief and who @role reaches.', [
+      ...TEAM_ROLES.map((r) => ({ label: r, onPick: () => pick(r) })),
+      { label: 'Another role…', onPick: () => ui.openTextPrompt({ title, label: 'Role' }, (r) => pick(r)) },
+    ])
+    const head = el('div', 'so-section-head')
+    head.append(el('span', 'so-section-title', `Team (${team.length})`),
+      button('Add member…', 'so-small', () => roleMenu(`Add a member to ${w.name}`, (role) => ctx.host.send({ op: 'addMember', workspaceId: w.id, role }))))
+    const list = el('div', 'so-team-list')
+    for (const x of team) {
+      const row = el('div', 'so-team-row')
+      row.append(el('b', undefined, x.member.name), el('span', 'so-meta', ` · ${x.member.role} · ${x.state}${x.tasks.length ? ` · ${x.tasks.join(', ')}` : ''}`), el('span', 'so-spacer'),
+        button('Rename…', 'so-small', () => ui.openTextPrompt({ title: `Rename ${x.member.name}`, label: 'Name', value: x.member.name },
+          (name) => ctx.host.send({ op: 'updateMember', workspaceId: w.id, memberId: x.member.id, name }))),
+        button('Role…', 'so-small', () => roleMenu(`${x.member.name}'s role`, (role) => ctx.host.send({ op: 'updateMember', workspaceId: w.id, memberId: x.member.id, role }))),
+        button('Remove', 'so-small danger', () => ui.openConfirm(`Remove ${x.member.name} from the team?`,
+          x.agent ? 'Its tile keeps running; it is only no longer a member.' : 'No agent runs for it.',
+          () => ctx.host.send({ op: 'removeMember', workspaceId: w.id, memberId: x.member.id }), 'Remove')))
+      list.append(row)
+    }
+    if (!team.length) list.append(el('p', 'so-empty-note', 'No named members. Add one; it runs nothing until it is given a task.'))
+    this.team.replaceChildren(head, list)
   }
 
   private addNote(): void {
@@ -247,9 +278,10 @@ export class ContextView {
     this.w = w
     if (w.id !== this.workspaceId) {
       this.workspaceId = w.id
-      this.sigs = { brief: '', notes: '', git: '', decisions: '' }
+      this.sigs = { brief: '', team: '', notes: '', git: '', decisions: '' }
       if (this.timer) void this.fetchGit(false)
     }
+    this.paintTeam(ctx, w)
     const bs = sig(w.brief, w.ticketKey, w.repos)
     if (bs !== this.sigs.brief) {
       this.sigs.brief = bs

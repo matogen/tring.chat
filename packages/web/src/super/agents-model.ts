@@ -48,7 +48,7 @@ export function agentRows(state: Pick<TeamState, 'agents' | 'workspaces' | 'task
   const keys = new Map(state.tasks.map((t) => [t.id, t.key]))
   return sortAgents(inWorkspace ? membersOf(state, inWorkspace) : state.agents).map((a) => ({
     sessionId: a.sessionId,
-    name: a.name ?? `slot ${a.slot}`,
+    name: a.member ?? a.name ?? `slot ${a.slot}`,
     project: a.projectName,
     workspaceId: a.workspaceId,
     workspace: a.workspaceId ? ws.get(a.workspaceId) ?? null : null,

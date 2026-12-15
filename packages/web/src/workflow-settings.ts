@@ -142,6 +142,17 @@ function control(c: WorkflowControl, set: (patch: Partial<WorkflowSettings>) => 
     }
     row.append(pick(c.options ?? [], m.model, 'model'), pick(c.efforts ?? [], m.effort, 'effort'))
     wrap.append(row)
+  } else if (c.kind === 'text') {
+    const label = el('label', 'workflow-text')
+    const input = el('input')
+    input.type = 'text'
+    input.value = typeof c.value === 'string' ? c.value : ''
+    input.disabled = c.disabled
+    input.setAttribute('aria-label', c.label)
+    // Saved on leaving the field or Enter, not per keystroke.
+    input.onchange = () => set({ [c.key]: input.value })
+    label.append(el('span', 'workflow-label', c.label), input)
+    wrap.append(label)
   } else {
     const label = el('label', 'workflow-slider')
     const shown = el('b', undefined, c.value === null ? '—' : String(c.value))

@@ -9,7 +9,7 @@ type Key = keyof WorkflowSettings
 
 export interface WorkflowControl {
   key: Key
-  kind: 'toggle' | 'choice' | 'slider' | 'model'
+  kind: 'toggle' | 'choice' | 'slider' | 'model' | 'text'
   label: string
   hint: string
   value: boolean | string | number | RoleModel | null
@@ -43,6 +43,10 @@ export function workflowControls(s: WorkflowSettings): WorkflowControl[] {
       key: 'notifyTeamFinished', kind: 'toggle', value: s.notifyTeamFinished, label: 'Notify me when team agents finish',
       hint: 'Off, a workspace agent finishing a turn tells the orchestrator, which assigns the next task or hands it to review; ' +
         'you get a card only for permission prompts, questions and decisions. On, you also get its "finished" card.',
+    }), now({
+      key: 'teamRoster', kind: 'text', value: s.teamRoster, label: 'A new team\'s members',
+      hint: 'The roles a workspace the orchestrator starts is staffed with, one per member, comma-separated. Each gets a made-up name; ' +
+        'none runs until it is given a task, so idle members cost nothing. Change a team in its workspace\'s Context.',
     }))
   }
   // Any tile, workflow or not.

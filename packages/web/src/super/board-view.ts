@@ -7,6 +7,7 @@ import {
   boardColumns, cardSignal, columnChips, COLUMN_LABEL, dropIndex, moveFor, moveOptions, reportedPercent, type BoardColumn,
 } from './board-model.ts'
 import { membersOf } from './agents-model.ts'
+import { assigneeLabel, seats } from './roster-model.ts'
 import { actorLabel, agentFor, button, chip, dot, el, sig, tileName, typingIn } from './dom.ts'
 import { relTime, stamp } from './time.ts'
 import type { Ctx } from './types.ts'
@@ -23,6 +24,8 @@ export class BoardView {
   readonly el = el('div', 'so-board-wrap')
   private readonly chips = el('div', 'so-colswitch')
   private readonly board = el('div', 'so-board')
+  /** The workspace's team: a chip per member, which a card can be dropped on to give it that task. */
+  private readonly team = el('div', 'so-team-strip')
   private readonly drawer = new TaskDrawer((t, c) => this.move(t, c), (t) => this.moveMenu(t), () => this.openTask(null))
   private boardSig = ''
   private workspaceId: string | null = null
@@ -37,7 +40,7 @@ export class BoardView {
   private ctx: Ctx | null = null
 
   constructor() {
-    this.el.append(this.chips, this.board, this.drawer.el)
+    this.el.append(this.chips, this.team, this.board, this.drawer.el)
     this.bindDrag()
   }
 
@@ -56,10 +59,11 @@ export class BoardView {
     const s = sig(
       w.id, ctx.phone, ctx.phone ? this.phoneColumn : null,
       this.columns.map((c) => c.tasks.map((t) => [
-        t.id, t.key, t.title, t.priority, t.role, t.assignee, t.blockedReason, t.report, t.updatedAt,
+        t.id, t.key, t.title, t.priority, t.role, t.assignee, t.member ?? null, t.blockedReason, t.report, t.updatedAt,
         commentCount.get(t.id) ?? 0, openDecisions.get(t.id) ?? 0,
         cardSignal(t, ctx.state),
       ])),
+      seats(ctx.state, w).map((x) => [x.member.id, x.member.name, x.member.role, x.state, x.tasks]),
     )
     // Never under a finger: a drag in progress keeps its cards (repaint.ts's rule).
     if (s !== this.boardSig && !this.dragging) {
@@ -118,6 +122,15 @@ export class BoardView {
         return b
       }))
     }
+    const team = seats(ctx.state, w)
+    this.team.hidden = team.length === 0
+    this.team.replaceChildren(...(team.length ? [el('span', 'so-team-label', 'Team')] : []), ...team.map((x) => {
+      const chipEl = el('div', `so-seat st-${x.state === 'working' ? 'busy' : x.state === 'exited' ? 'exited' : x.state === 'waiting' ? 'wait' : 'idle'}`)
+      chipEl.dataset['member'] = x.member.id
+      chipEl.title = `${x.member.name}, ${x.member.role}: ${x.state}${x.tasks.length ? `, on ${x.tasks.join(', ')}` : ''}. Drop a card here to give it the task.`
+      chipEl.append(el('b', undefined, x.member.name), el('span', 'so-meta', ` · ${x.member.role}${x.tasks.length ? ` · ${x.tasks.join(' ')}` : ''}`))
+      return chipEl
+    }))
     const shown = ctx.phone ? this.columns.filter((c) => c.column === this.phoneColumn) : this.columns
     this.board.classList.toggle('single', ctx.phone)
     this.board.replaceChildren(...shown.map((c) => {
@@ -128,14 +141,14 @@ export class BoardView {
         button('+', 'so-icon', () => this.addTask(ctx, w, c.column), `Add a task to ${c.label}`))
       const list = el('div', 'so-col-list')
       list.dataset['column'] = c.column
-      for (const t of c.tasks) list.append(this.card(ctx, t, comments.get(t.id) ?? 0, decisions.get(t.id) ?? 0))
+      for (const t of c.tasks) list.append(this.card(ctx, w, t, comments.get(t.id) ?? 0, decisions.get(t.id) ?? 0))
       if (c.tasks.length === 0) list.append(el('p', 'so-col-empty', c.column === 'backlog' ? 'No tasks yet. Add one, or let the orchestrator propose a plan.' : 'Nothing here.'))
       col.append(head, list)
       return col
     }))
   }
 
-  private card(ctx: Ctx, t: TeamTask, comments: number, decisions: number): HTMLElement {
+  private card(ctx: Ctx, w: WorkspaceView, t: TeamTask, comments: number, decisions: number): HTMLElement {
     const card = el('article', `so-card prio-${t.priority}`)
     card.tabIndex = 0
     card.dataset['id'] = t.id
@@ -157,13 +170,15 @@ export class BoardView {
       const a = agentFor(ctx.state, t.assignee.sessionId)
       const who = el('span', 'so-assignee')
       if (signal) who.append(dot(signal.cls, signal.label))
-      who.append(el('span', undefined, tileName(t.assignee) + (a ? '' : ' (closed)')))
+      who.append(el('span', undefined, (assigneeLabel(t, w, tileName) ?? '') + (a ? '' : ' (closed)')))
       foot.append(who)
       const sid = t.assignee.sessionId
       if (a && sid) foot.append(button('▣', 'so-icon', () => ctx.showTile(t.workspaceId, sid), 'Open its terminal'))
     } else {
       if (signal) foot.append(dot(signal.cls, signal.label))
-      foot.append(el('span', 'so-unassigned', 'unassigned'))
+      // A member holds it, its agent not started yet; or nobody does.
+      const held = assigneeLabel(t, w, tileName)
+      foot.append(held ? el('span', 'so-assignee', held) : el('span', 'so-unassigned', 'unassigned'))
     }
     if (ctx.phone) foot.append(button('Move to…', 'so-small', () => this.moveMenu(t)))
     card.append(foot)
@@ -235,6 +250,20 @@ export class BoardView {
     let d: Drag | null = null
     const line = el('div', 'so-drop-line')
     let target: { column: TaskColumn; index: number } | null = null
+    let seatTarget: HTMLElement | null = null
+    const seatAt = (x: number, y: number): HTMLElement | null => {
+      for (const c of Array.from(this.team.querySelectorAll<HTMLElement>('.so-seat'))) {
+        const r = c.getBoundingClientRect()
+        if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return c
+      }
+      return null
+    }
+    const hover = (c: HTMLElement | null): void => {
+      if (c === seatTarget) return
+      seatTarget?.classList.remove('drop')
+      seatTarget = c
+      c?.classList.add('drop')
+    }
 
     const listAt = (x: number, y: number): HTMLElement | null => {
       for (const list of Array.from(this.board.querySelectorAll<HTMLElement>('.so-col'))) {
@@ -267,6 +296,9 @@ export class BoardView {
       }
       e.preventDefault()
       if (d.ghost) d.ghost.style.transform = `translate(${e.clientX - d.dx}px, ${e.clientY - d.dy}px)`
+      const seat = seatAt(e.clientX, e.clientY)
+      hover(seat)
+      if (seat) { line.remove(); target = null; return }
       const list = listAt(e.clientX, e.clientY)
       if (!list) { line.remove(); target = null; return }
       const cards = Array.from(list.querySelectorAll<HTMLElement>('.so-card')).filter((c) => c !== d!.card)
@@ -291,8 +323,11 @@ export class BoardView {
       this.swallowClick = true
       setTimeout(() => { this.swallowClick = false }, 0)
       const t = this.ctx?.state.tasks.find((x) => x.id === was.id)
-      if (drop && t && target) this.move(t, target.column, target.index)
+      const member = seatTarget?.dataset['member']
+      if (drop && t && member) this.ctx?.host.send({ op: 'assignMember', taskId: t.id, memberId: member })
+      else if (drop && t && target) this.move(t, target.column, target.index)
       target = null
+      hover(null)
       // Whatever arrived meanwhile is drawn now.
       this.boardSig = ''
       const w = this.ctx?.state.workspaces.find((x) => x.id === this.workspaceId)
@@ -451,12 +486,13 @@ class TaskDrawer {
       const a = agentFor(ctx.state, t.assignee.sessionId)
       const signal = cardSignal(t, ctx.state)
       if (signal) who.append(dot(signal.cls, signal.label))
-      who.append(el('span', undefined, tileName(t.assignee) + (a ? ` · ${a.projectName}` : ' (closed)')))
+      who.append(el('span', undefined, (assigneeLabel(t, w, tileName) ?? '') + (a ? ` · ${a.projectName}` : ' (closed)')))
     } else {
-      who.append(el('span', 'so-unassigned', 'unassigned'))
+      const held = assigneeLabel(t, w, tileName)
+      who.append(held ? el('span', undefined, held) : el('span', 'so-unassigned', 'unassigned'))
     }
     assign.append(labelled('Assignee', who), button('Assign…', 'so-small', () => this.assignMenu(ctx, w, t)))
-    if (t.assignee) assign.append(button('Unassign', 'so-small', () => send({ op: 'assignTask', taskId: t.id, sessionId: null })))
+    if (t.assignee || t.member) assign.append(button('Unassign', 'so-small', () => send(t.member ? { op: 'assignMember', taskId: t.id, memberId: null } : { op: 'assignTask', taskId: t.id, sessionId: null })))
 
     const actions = el('div', 'so-drawer-actions')
     if (t.column !== 'done') actions.append(button('Mark done', 'so-small primary', () => this.move(t, 'done')))
@@ -489,18 +525,30 @@ class TaskDrawer {
     this.form.replaceChildren(...parts)
   }
 
-  /** Only this workspace's own agents (membersOf): another workspace's are never offered. */
+  /**
+   * The team's members first (a seat with no agent yet is started by the
+   * orchestrator), then this workspace's other agents (membersOf): another
+   * workspace's are never offered.
+   */
   private assignMenu(ctx: Ctx, w: WorkspaceView, t: TeamTask): void {
-    const agents = membersOf(ctx.state, w)
-    ui.openMenu(`Assign ${t.key}`, agents.length
-      ? 'Its assignee is told when it is next idle.'
-      : `${w.name} has no agents yet: attach a tile to it (Terminals → Attach a tile…), then assign.`, agents.map((a) => ({
+    const team = seats(ctx.state, w)
+    const seated = new Set(team.map((x) => x.agent?.sessionId).filter(Boolean))
+    const agents = membersOf(ctx.state, w).filter((a) => !seated.has(a.sessionId))
+    const members = team.map((x) => ({
+      label: `${x.member.name} · ${x.member.role}`,
+      tag: x.tasks.length ? `${x.state}, on ${x.tasks.join(', ')}` : x.state === 'no agent' ? 'free, started on assignment' : `${x.state}, free`,
+      disabled: x.member.id === t.member,
+      onPick: () => ctx.host.send({ op: 'assignMember', taskId: t.id, memberId: x.member.id }),
+    }))
+    ui.openMenu(`Assign ${t.key}`, team.length || agents.length
+      ? 'Its assignee is told when it is next idle; a member with no agent yet is started by the orchestrator.'
+      : `${w.name} has no team or agents yet: add a member in Context, or attach a tile (Terminals → Attach a tile…).`, [...members, ...agents.map((a) => ({
       label: `${tileName(a)}${a.role ? ` · ${a.role}` : ''}`,
       // An exited tile could not take the brief: restart it first.
       tag: a.status === 'exited' ? 'exited: restart it first' : a.role ?? '',
       disabled: a.sessionId === t.assignee?.sessionId || a.status === 'exited',
       onPick: () => ctx.host.send({ op: 'assignTask', taskId: t.id, sessionId: a.sessionId }),
-    })))
+    }))])
   }
 
   private paintThread(ctx: Ctx, t: TeamTask, comments: Ctx['state']['comments'], decisions: TeamDecision[]): void {

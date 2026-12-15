@@ -445,7 +445,7 @@ export class SuperView {
     w.sessionIds.forEach((id, i) => {
       const a = agents[i]
       const sess = ctx.host.session(id)
-      const name = a?.name ?? sess?.name ?? sess?.title ?? `slot ${a?.slot ?? sess?.slot ?? '?'}`
+      const name = a?.member ?? a?.name ?? sess?.name ?? sess?.title ?? `slot ${a?.slot ?? sess?.slot ?? '?'}`
       const role = a?.role ?? (sess ? w.roles[`${sess.projectId}:${sess.slot}`] : undefined) ?? null
       const b = button('', 'so-agent-chip', () => ctx.showTile(w.id, id), 'Open its terminal')
       b.append(dot(a ? agentDot(a) : 'st-idle'), el('span', undefined, role ? `${name} · ${role}` : name))
