@@ -62,6 +62,12 @@ export function workflowControls(s: WorkflowSettings): WorkflowControl[] {
       'and comes back when you open its tab again. 0 never parks them.',
   }))
   out.push(now({
+    key: 'autoTrustTiles', kind: 'toggle', value: s.autoTrustTiles, label: 'Auto-trust folders for tiles tring starts',
+    hint: 'Before Claude Code starts in a tile tring opens (a new session, a team agent, a resume, a worktree tring made), ' +
+      'its folder is marked trusted in ~/.claude.json, so Claude Code\'s "Is this a project you created or one you trust?" prompt never stops it. ' +
+      'Off, only a worktree of a repository you already trust is; the rest ask in the tile.',
+  }))
+  out.push(now({
     key: 'wakeAtOnce', kind: 'slider', value: s.wakeAtOnce, min: MIN_WAKE, max: MAX_WAKE, label: 'Claude tiles started at once',
     hint: 'After a restart, or on opening a tab, its tiles\' Claude Code comes back this many at a time, the next once one is up, ' +
       'and none while the machine has under 4 GB free.',

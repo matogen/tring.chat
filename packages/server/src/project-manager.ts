@@ -40,6 +40,8 @@ export interface ProjectManagerOptions {
   statePath?: string
   tickMs?: number
   shell?: string
+  /** Marks a tile's folder trusted before Claude Code starts in it (SessionManagerOptions.trust). */
+  trust?: (cwd: string) => void
 }
 
 interface ProjectEntry {
@@ -259,6 +261,7 @@ export class ProjectManager {
       scrollback: this.opts.scrollback,
       idleMs: this.opts.idleMs,
       ...(this.opts.shell ? { shell: this.opts.shell } : {}),
+      ...(this.opts.trust ? { trust: this.opts.trust } : {}),
     })
     mgr.onSessionData = (s, d) => this.onSessionData?.(s, d)
     mgr.onSessionStatus = (s) => this.onSessionStatus?.(s)

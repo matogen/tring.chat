@@ -81,6 +81,14 @@ export interface TeamDeps {
   deliver?: DeliveryQueue
   /** The team lead is on, so a team agent's news has someone to go to; absent, it is. */
   orchestratorUp?(): boolean
+  /**
+   * The team lead, for when it is not up: why, in words for the user (null
+   * while it is up), and turning it on (and the orchestrator agent it follows):
+   * resolves to why it could not, or null.
+   */
+  lead?: { down(): string | null; start(): Promise<string | null> }
+  /** The user's own orchestrator conversation is taking prompts: where a plan approval goes while the lead is down. */
+  agentUp?(): boolean
   place?(dir: string): Promise<TilePlace | null>
   model?(transcript: string): Promise<string | null>
   /** A conversation's first prompt and title, for its ticket key. */
@@ -138,6 +146,8 @@ interface BoardSig {
 
 export const DECISION_CARD = 'team-decision:'
 export const PLAN_CARD = 'team-plan:'
+/** An approved plan that no one is there to assign, said at once rather than when the stall watch notices. */
+export const LEAD_OFF_CARD = 'team-lead-off:'
 /** A team whose every task is done, said once as a card. */
 export const DONE_CARD = 'team-done:'
 const LEAD: Actor = { kind: 'orchestrator', label: 'team lead' }
@@ -185,6 +195,8 @@ export class Team {
   /** Workspaces seen with unfinished tasks in this run, and those since all done (their card, until dismissed). */
   private readonly unfinished = new Set<string>()
   private readonly doneCards = new Map<string, { name: string; total: number; at: number }>()
+  /** Approved plans with no team lead to assign them, by workspace: until it is on, the work moves, or the card is put away. */
+  private readonly leadOffCards = new Map<string, { name: string; at: number }>()
 
   constructor(private readonly d: TeamDeps) {
     this.now = d.now ?? Date.now
@@ -304,12 +316,20 @@ export class Team {
       }
       return 'unknown action'
     }
+    if (itemId.startsWith(LEAD_OFF_CARD)) {
+      const id = itemId.slice(LEAD_OFF_CARD.length)
+      if (actionId === 'lead-on') return this.turnOnLead(id)
+      if (actionId !== 'dismiss') return 'unknown action'
+      if (this.leadOffCards.delete(id)) this.changed()
+      return null
+    }
     if (itemId.startsWith(DONE_CARD)) {
       if (actionId !== 'dismiss') return 'unknown action'
       if (this.doneCards.delete(itemId.slice(DONE_CARD.length))) this.changed()
       return null
     }
     if (itemId.startsWith(STALL_CARD)) {
+      if (actionId === 'lead-on') return this.turnOnLead(itemId.slice(STALL_CARD.length))
       if (actionId !== 'dismiss') return 'unknown action'
       if (this.stallWatch.dismiss(itemId.slice(STALL_CARD.length))) this.changed()
       return null
@@ -483,6 +503,51 @@ export class Team {
     return !workspaceId || this.d.store.get().workspaces.find((w) => w.id === workspaceId)?.managed !== false
   }
 
+  /** Why no one manages a workspace's team now, in words for the user. */
+  private leadWhy(workspaceId: string): string {
+    if (this.d.store.get().workspaces.find((w) => w.id === workspaceId)?.managed === false) {
+      return '"Orchestrator manages this team" is off for this workspace, so the team lead leaves it to you.'
+    }
+    return this.d.lead?.down() ?? 'The team lead is off.'
+  }
+
+  /**
+   * "Turn on team lead" on a stall or plan card: the workspace is left to the
+   * orchestrator again, the lead (and the orchestrator agent it follows) is
+   * started, and its first turn is this board.
+   */
+  private async turnOnLead(workspaceId: string): Promise<string | null> {
+    const w = this.d.store.get().workspaces.find((x) => x.id === workspaceId)
+    if (!w) return 'that workspace is gone'
+    if (w.managed === false) {
+      const err = this.run({ op: 'updateWorkspace', workspaceId, managed: true }, USER).error
+      if (err) return err
+    }
+    if (!this.orchestratorUp()) {
+      if (!this.d.lead) return 'tring has no team lead to start here'
+      const err = await this.d.lead.start()
+      if (err && !this.orchestratorUp()) return err
+    }
+    this.leadOffCards.delete(workspaceId)
+    this.stallWatch.dismiss(workspaceId)
+    this.heard.set(workspaceId, this.boardSig(workspaceId))
+    this.deliver.enqueue({
+      to: { kind: 'lead' }, why: 'wake', workspaceId, taskId: null, replaces: `plan:${workspaceId}`,
+      text: `[tring team] ${w.name}: the user turned the team lead on for this workspace. ${this.boardLine(workspaceId, w.maxAgents)} ` +
+        'Assign the next backlog tasks while under the limit, in dependency order, and hand review tasks to the code-reviewer.',
+    })
+    this.changed()
+    return null
+  }
+
+  /** The board in one line, as a wake says it. */
+  private boardLine(workspaceId: string, maxAgents: number): string {
+    const tasks = this.d.store.get().tasks.filter((t) => t.workspaceId === workspaceId).sort((a, b) => a.order - b.order)
+    const keys = (xs: typeof tasks): string => xs.length ? xs.map((t) => t.key).join(', ') : 'none'
+    return `In review: ${keys(tasks.filter((t) => t.column === 'review'))}. ` +
+      `Unassigned backlog: ${keys(tasks.filter((t) => t.column === 'backlog' && !t.assignee))}. Agents: ${this.liveAgents(workspaceId)} of ${maxAgents}.`
+  }
+
   /**
    * The orchestrator, told what happened in a workspace and what is left, so it
    * assigns the next task and hands review to the code-reviewer without the
@@ -515,13 +580,9 @@ export class Team {
     this.heard.set(workspaceId, now)
     const news = !before || now.tasks !== before.tasks || now.errors !== before.errors || (now.free && !before.free)
     if (!p.actionable && !news) return
-    const tasks = board.tasks.filter((t) => t.workspaceId === workspaceId).sort((a, b) => a.order - b.order)
-    const keys = (xs: typeof tasks): string => xs.length ? xs.map((t) => t.key).join(', ') : 'none'
-    const backlog = tasks.filter((t) => t.column === 'backlog' && !t.assignee)
-    const review = tasks.filter((t) => t.column === 'review')
     const text = [
       `[tring team] ${w.name}: ${p.events.join(' ')}`,
-      `In review: ${keys(review)}. Unassigned backlog: ${keys(backlog)}. Agents: ${this.liveAgents(workspaceId)} of ${w.maxAgents}.`,
+      this.boardLine(workspaceId, w.maxAgents),
       'Hand review tasks to the code-reviewer, assign the next backlog task while under the limit, and request_decision only for what only the user can decide. If nothing needs doing, do nothing.',
     ].join(' ')
     this.deliver.enqueue({ to: { kind: 'lead' }, why: 'wake', workspaceId, taskId: p.taskId, text, replaces: `wake:${workspaceId}` })
@@ -780,12 +841,26 @@ export class Team {
         actions: [{ id: 'dismiss', label: 'Dismiss' }],
       })
     }
+    // A plan approved with no one to assign it: until the lead is on, a task moves, or the user puts it away.
+    for (const [id, x] of this.leadOffCards) {
+      const w = board.workspaces.find((y) => y.id === id)
+      const waiting = board.tasks.some((t) => t.workspaceId === id && t.column === 'backlog' && !t.assignee)
+      if (!w || w.phase !== 'active' || !waiting || this.manages(id)) { this.leadOffCards.delete(id); continue }
+      items.push({
+        id: `${LEAD_OFF_CARD}${id}`, sessionId: '', kind: 'team', createdAt: x.at,
+        title: `Plan approved · ${x.name} · no one to assign it`,
+        message: `**The plan is approved, but nothing will be assigned.** ${this.leadWhy(id)}\n\n` +
+          'Turn on the team lead and it assigns the tasks within the agent limit, or assign them yourself on the board.',
+        actions: [{ id: 'lead-on', label: 'Turn on team lead', primary: true }, { id: 'dismiss', label: 'Dismiss' }],
+      })
+    }
     for (const [id, { name, stall }] of this.stallCards) {
+      const managed = this.manages(id)
       items.push({
         id: `${STALL_CARD}${id}`, sessionId: '', kind: 'team', createdAt: this.now(),
         title: `Workspace stalled · ${name}`,
-        message: `**${stall.reason}.** ${this.manages(id) ? 'The orchestrator was told and has not moved it.' : this.orchestratorUp() ? 'The orchestrator does not manage this team.' : 'The orchestrator agent is off.'}\n\n${stall.detail}`,
-        actions: [{ id: 'dismiss', label: 'Dismiss' }],
+        message: `**${stall.reason}.** ${managed ? 'The orchestrator was told and has not moved it.' : `No one is assigning its tasks: ${this.leadWhy(id)}`}\n\n${stall.detail}`,
+        actions: [...managed ? [] : [{ id: 'lead-on', label: 'Turn on team lead', primary: true }], { id: 'dismiss', label: 'Dismiss' }],
       })
     }
     return items
@@ -841,7 +916,25 @@ export class Team {
     }
     if (op.op === 'approvePlan') {
       const w = board.workspaces.find((x) => x.id === op.workspaceId)
-      if (w && this.manages(w.id)) this.deliver.enqueue({ to: { kind: 'lead' }, why: 'plan', workspaceId: w.id, taskId: null, text: `[tring team] The plan for ${w.name} is approved: assign its tasks.` })
+      if (!w) return
+      const text = `[tring team] The plan for ${w.name} is approved: assign its tasks.`
+      if (this.manages(w.id)) { this.deliver.enqueue({ to: { kind: 'lead' }, why: 'plan', workspaceId: w.id, taskId: null, text }); return }
+      // The lead is down: an approval must not lead nowhere. The user's own
+      // orchestrator assigns them when it is up and the team is left to it;
+      // otherwise the user is told now, not when the stall watch notices.
+      const why = this.leadWhy(w.id)
+      if (w.managed !== false && this.d.agentUp?.()) {
+        this.deliver.enqueue({
+          to: { kind: 'orchestrator' }, why: 'plan', workspaceId: w.id, taskId: null,
+          text: `${text} tring's team lead is down (${why}), so assign them yourself with assign_task: ` +
+            `${this.boardLine(w.id, w.maxAgents)} Stay within the limit and respect dependencies.`,
+        })
+        this.run({ op: 'logActivity', workspaceId: w.id, kind: 'note', text: `plan approved; the team lead is down, so the orchestrator was asked to assign the tasks (${why})` }, SYSTEM, { deliver: false })
+        return
+      }
+      this.leadOffCards.set(w.id, { name: w.name, at: this.now() })
+      // Kept for the lead: one that comes back by itself (retrust) takes it then, without the user.
+      if (w.managed !== false) this.deliver.enqueue({ to: { kind: 'lead' }, why: 'plan', workspaceId: w.id, taskId: null, text, replaces: `plan:${w.id}` })
     }
   }
 

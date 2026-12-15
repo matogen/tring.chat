@@ -95,6 +95,8 @@ export function claudeConversation(v: unknown): ClaudeConversation | null {
 }
 
 export interface SessionOptions {
+  /** Marks a folder trusted for Claude Code just before `claude --resume` is typed there (claude-trust.ts). */
+  trust?: (cwd: string) => void
   id: string
   projectId: string
   projectName: string
@@ -188,6 +190,7 @@ export class Session {
   private disposed = false
 
   private readonly spawnCwd: string
+  private readonly trust: ((cwd: string) => void) | null
   /** When a program last turned reports on, as printed (0 once off again); see REPORTS_ON_GRACE_MS. */
   private reportsOnAt = 0
   /** Its shell is a POSIX one (bash, zsh…), not PowerShell or cmd. */
@@ -253,6 +256,7 @@ export class Session {
     this.projectId = opts.projectId
     this.slot = opts.slot
     this.spawnCwd = opts.cwd
+    this.trust = opts.trust ?? null
     this.command = opts.command ?? null
     this.claudeArgs = opts.claudeArgs ?? null
     this.name = opts.name ?? null
@@ -722,7 +726,8 @@ export class Session {
   }
 
   /** Types `claude --resume <id>`, and watches what it prints for a conversation that is not there. */
-  private resumeIn(conv: { id: string }, cd: string): void {
+  private resumeIn(conv: { id: string; cwd?: string | null }, cd: string): void {
+    this.trust?.(conv.cwd || this.spawnCwd)
     this.resumeWatch = { id: conv.id, tail: '', until: Date.now() + RESUME_WATCH_MS }
     this.typeClean(`${cd}claude ${this.claudeArgs ? `${this.claudeArgs} ` : ''}--resume ${conv.id}\r`)
   }

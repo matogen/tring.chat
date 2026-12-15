@@ -28,6 +28,11 @@ export interface SessionManagerOptions {
   scrollback: number
   idleMs: number
   shell?: string
+  /**
+   * Run before Claude Code starts in a tile, with its folder: marks it trusted
+   * (claude-trust.ts trustTile). Absent, a worktree of a trusted repo is.
+   */
+  trust?: (cwd: string) => void
 }
 
 /** One number for both sides: the keymap binds exactly these slots. */
@@ -56,8 +61,10 @@ export class SessionManager {
     if (this.bySlot.has(slot)) throw new Error(`slot ${slot} is occupied`)
 
     const cwd = spec.cwd ?? this.opts.root
-    // A worktree of a trusted repo: its Claude Code starts working rather than asking.
-    if (spec.resume || /^claude(\s|$)/.test(spec.command ?? '')) trustWorktree(cwd)
+    // Its Claude Code starts working rather than asking "trust this folder?" (Settings → Auto-trust).
+    // A resumed conversation is trusted by the session itself, when it types claude --resume: a restored tile may wake hours later.
+    const trust = this.opts.trust ?? trustWorktree
+    if (!spec.resume && /^claude(\s|$)/.test(spec.command ?? '')) trust(cwd)
 
     const session = new Session({
       // Globally unique across every project, which is what lets the HTTP API
@@ -79,6 +86,7 @@ export class SessionManager {
       autorun: spec.autorun,
       resume: spec.resume ?? null,
       asleep: spec.asleep ?? false,
+      trust,
       claudeArgs: spec.claudeArgs ?? null,
     })
 

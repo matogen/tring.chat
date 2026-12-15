@@ -395,6 +395,7 @@ describe('create_session', () => {
    */
   function live(takes: (enters: number) => boolean, screen = '', agentUp: () => boolean = () => true) {
     const wrote: string[] = []
+    const trustShown: string[] = []
     const base = deps().pm
     const t = new OrchestratorTools(deps({
       type: undefined,
@@ -411,13 +412,14 @@ describe('create_session', () => {
           return s
         },
       },
+      trustPrompt: (s) => trustShown.push(s.id),
       sleep: async (ms) => {
         clock.t += ms
         const s = sessions.find((x) => x.id === 'new1')
         if (s && !screen && clock.t > 3000) s.claude ??= { id: 'c9', cwd: '/repo' }
       },
     }))
-    return { t, wrote }
+    return { t, wrote, trustShown }
   }
 
   it('submits a first prompt that names an image, pressing Enter until Claude Code takes it (GENERAL/4)', async () => {
@@ -441,13 +443,21 @@ describe('create_session', () => {
   })
 
   it('reports the folder-trust prompt instead of waiting it out', async () => {
-    const { t, wrote } = live(() => true, ' Do you trust the files in this folder?\n\n ❯ 1. Yes, proceed\n   2. No, exit')
+    const { t, wrote, trustShown } = live(() => true, ' Do you trust the files in this folder?\n\n ❯ 1. Yes, proceed\n   2. No, exit')
     const at = clock.t
     const msg = await t.call('create_session', { prompt: 'x' })
     expect(msg).toMatch(/NOT sent: Claude Code in tring.chat\/9 is asking whether to trust the folder/)
     expect(msg).toMatch(/ask them to accept it in the tile/)
     expect(clock.t - at).toBeLessThan(1000)
     expect(wrote).toEqual([])
+    // Shown to the user, whose answer it is (an inbox card, index.ts).
+    expect(trustShown).toEqual(['new1'])
+  })
+
+  it('knows the newer wording of the folder-trust prompt', async () => {
+    const { t, trustShown } = live(() => true, ' Accessing workspace:\n C:\\QuantumComputingLayer.worktrees\\research-qcl-ideation\n Quick safety check: Is this a project you created or one you trust?\n ❯ 1. Yes, I trust this folder')
+    expect(await t.call('create_session', { prompt: 'x' })).toMatch(/NOT sent: .*asking whether to trust the folder/)
+    expect(trustShown).toEqual(['new1'])
   })
 
   it('reports a resume that found no conversation, rather than a tile that never came up', async () => {
