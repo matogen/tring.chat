@@ -544,6 +544,27 @@ describe('Team service: a team agent reports to the orchestrator, not the user',
     expect(lead.typed.length).toBe(news.length)
   })
 
+  it('the lead\'s own words are not a board move: an agent\'s new task, then its Stop, still wakes it', async () => {
+    const r = await team()
+    r.team.apply({ op: 'createTask', workspaceId: r.ws, title: 'Found another bug' }, agent)
+    // The lead's reply to an earlier wake lands meanwhile.
+    r.team.typed({ to: { kind: 'lead' }, why: 'wake', workspaceId: r.ws, taskId: null, text: 'x' })
+    r.team.leadSaid('Nothing to do.')
+    r.team.onHook('s1', 'Stop', { last_assistant_message: 'Logged T3 for the bug I found.' })
+    await r.settle()
+    expect(wakes(r.delivered)).toHaveLength(1)
+    expect(wakes(r.delivered)[0]!.text).toContain('Unassigned backlog: T2, T3.')
+  })
+
+  it('where the orchestrator does not manage the team, @orchestrator and its decisions\' answers go to the user\'s orchestrator', async () => {
+    const r = await team()
+    r.team.apply({ op: 'updateWorkspace', workspaceId: r.ws, managed: false }, { kind: 'user', label: 'you' })
+    r.team.apply({ op: 'comment', workspaceId: r.ws, taskId: null, text: '@orchestrator which task next?' }, agent)
+    const x = r.team.apply({ op: 'requestDecision', workspaceId: r.ws, question: 'Flag?' }, orch).id!
+    r.team.apply({ op: 'answerDecision', decisionId: x, answer: 'yes' }, { kind: 'user', label: 'you' })
+    expect(r.delivered.filter((d) => d.why === 'mention' || d.why === 'decision').map((d) => d.to.kind)).toEqual(['orchestrator', 'orchestrator'])
+  })
+
   it('the lead\'s reply goes into the Activity of the workspace it was told about', async () => {
     const r = await team()
     r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'review', index: 0 }, agent)

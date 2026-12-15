@@ -353,7 +353,7 @@ async function main(): Promise<void> {
     node: process.execPath,
     lead: { trustLike: path.join(configDir, 'orchestrator') },
   })
-  const syncLead = (): void => { void lead.setEnabled(agent.enabled && workflow.get().superOrchestrator) }
+  const syncLead = (): void => { void lead.setEnabled(agent.enabled && workflow.get().superOrchestrator).then(() => lead.retrust()) }
   // The Super-Orchestrator (off until Settings → Workflow turns it on): feature
   // workspaces, their task boards and the agent team, broadcast by the hub.
   let hubRef: Hub | null = null
@@ -378,7 +378,7 @@ async function main(): Promise<void> {
     tickets: () => ticketInputs(tickets.list(), runner.ticketViews()),
     broadcast: (state) => hubRef?.broadcastTeam(state),
     deliver: deliverer,
-    orchestratorUp: () => lead.enabled,
+    orchestratorUp: () => lead.enabled && lead.ready(),
   })
   const tileTools = new TileTools({ team, session: (id) => pm.findSession(id) })
   const teamFlow: TeamFlow = new TeamFlow({

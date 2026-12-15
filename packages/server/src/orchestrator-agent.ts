@@ -64,8 +64,11 @@ export const DENIED = [
 export const LEAD_ALLOWED = [
   ...PRE_ALLOWED,
   ...TEAM_PRE_ALLOWED,
-  ...['assign_task', 'create_session'].map((t) => `mcp__tring__${t}`),
+  ...['assign_task', 'create_session', 'request_decision'].map((t) => `mcp__tring__${t}`),
 ]
+
+/** How long a new session counts as ready before its conversation is known (ready). */
+const READY_GRACE_MS = 60_000
 
 /** An exit this soon after a resume is a conversation that no longer exists. */
 const RESUME_FAIL_MS = 10_000
@@ -122,6 +125,25 @@ export class OrchestratorAgent {
 
   get session(): Session | null {
     return this.current
+  }
+
+  /**
+   * Its Claude Code is taking prompts: it has a conversation, or started
+   * moments ago. A lead stuck on a dialog no one sees never gets there.
+   */
+  ready(now = Date.now()): boolean {
+    const s = this.current
+    return !!s && s.tracker.status !== 'exited' && (!!s.claude || now - this.startedAt < READY_GRACE_MS)
+  }
+
+  /**
+   * The lead, started before the user trusted the orchestrator's folder, waits
+   * on "Do you trust this folder?" in a terminal no one sees: once that folder
+   * is trusted, its own is too, and it starts again past the dialog.
+   */
+  async retrust(): Promise<void> {
+    if (!this.opts.lead || !this.on || this.ready()) return
+    if (trustLike(this.opts.dir, this.opts.lead.trustLike)) await this.restart(false)
   }
 
   /** The agent's session, if `id` is it. */

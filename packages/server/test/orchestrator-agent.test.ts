@@ -48,6 +48,8 @@ describe('the team lead', () => {
     // No one watches its terminal: nothing it is not given is ever asked for.
     expect(settings.permissions).toEqual({ defaultMode: 'dontAsk', allow: LEAD_ALLOWED, deny: DENIED })
     expect(LEAD_ALLOWED).toContain('mcp__tring__assign_task')
+    // Its instructions send what only the user can decide there.
+    expect(LEAD_ALLOWED).toContain('mcp__tring__request_decision')
     expect(LEAD_ALLOWED).not.toContain('mcp__tring__start_workspace')
     expect(JSON.parse(readFileSync(path.join(ws, 'tring-mcp.json'), 'utf8')).mcpServers.tring.args.slice(-2)).toEqual(['--as', 'lead'])
     expect(commands).toEqual(['Team lead: claude --strict-mcp-config --mcp-config tring-mcp.json'])

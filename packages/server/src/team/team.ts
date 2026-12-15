@@ -119,6 +119,9 @@ export const WAKE_MS = 30_000
 /** The newest events a wake lists; older ones in the same window are dropped. */
 const MAX_WAKE_EVENTS = 6
 
+/** Ops that change nothing a wake is about: the orchestrator's taking them is no reason to forget news. */
+const QUIET_OPS: ReadonlySet<string> = new Set(['logActivity', 'comment', 'addNote', 'requestDecision', 'markDelivered', 'noteClaude'])
+
 /** What the orchestrator acts on in a workspace, to tell news from a turn that changed nothing. */
 interface BoardSig {
   /** Each task's key and column, and whether it waits unassigned in the backlog. */
@@ -170,7 +173,7 @@ export class Team {
   private readonly timers: Timers
   private readonly deliver: DeliveryQueue
   /** Wakes gathering their window, per workspace: what happened, newest last. */
-  private readonly waking = new Map<string, { events: string[]; taskId: string | null; actionable: boolean }>()
+  private readonly waking = new Map<string, { events: string[]; taskId: string | null; actionable: boolean; timer: unknown }>()
   /** Per workspace, the board as the orchestrator last heard of it. */
   private readonly heard = new Map<string, BoardSig>()
   /** The workspace whose news was last typed into the team lead: where its reply goes. */
@@ -209,6 +212,8 @@ export class Team {
     this.stallTimer = null
     if (this.timer !== null) this.timers.clear(this.timer)
     this.timer = null
+    for (const p of this.waking.values()) this.timers.clear(p.timer)
+    this.waking.clear()
   }
 
   /** Something it reads changed: recomputed and broadcast shortly, once per burst. */
@@ -254,7 +259,7 @@ export class Team {
     if (r.error) return r
     this.d.store.set(r.state)
     // Its own change is not news to it: a turn that ends on it wakes no one.
-    if (actor.kind === 'orchestrator') {
+    if (actor.kind === 'orchestrator' && !QUIET_OPS.has(op.op)) {
       for (const id of new Set(r.events.map((e) => e.workspaceId))) if (id && !this.waking.has(id)) this.heard.set(id, this.boardSig(id))
     }
     if (opts.deliver !== false) this.afterApply(op, r, actor)
@@ -422,8 +427,7 @@ export class Team {
       p.actionable ||= actionable
       return
     }
-    this.waking.set(workspaceId, { events: [event], taskId, actionable })
-    this.timers.set(() => this.sendWake(workspaceId), this.d.wakeMs ?? WAKE_MS)
+    this.waking.set(workspaceId, { events: [event], taskId, actionable, timer: this.timers.set(() => this.sendWake(workspaceId), this.d.wakeMs ?? WAKE_MS) })
   }
 
   private sendWake(workspaceId: string): void {
@@ -687,6 +691,9 @@ export class Team {
       })
     }
     // A team that finished while tring watched: the user hears it once, as a card, not in their conversation.
+    for (const id of [...this.doneCards.keys(), ...this.unfinished]) {
+      if (!this.found.some((f) => f.workspace.id === id)) { this.doneCards.delete(id); this.unfinished.delete(id) }
+    }
     for (const w of this.found.map((f) => f.workspace)) {
       const tasks = board.tasks.filter((t) => t.workspaceId === w.id)
       if (tasks.some((t) => t.column !== 'done')) { this.unfinished.add(w.id); this.doneCards.delete(w.id); continue }
@@ -727,7 +734,7 @@ export class Team {
       const text = `[tring team] Your decision${task ? ` on ${task.key}` : ''} was answered.\nQuestion: ${x.question}\nAnswer: ${x.answer ?? ''}`
       const to: Delivery['to'] = x.askedBy.kind === 'agent'
         ? { kind: 'tile', sessionId: x.askedBy.sessionId ?? null, tile: x.askedBy.sessionId ? this.tileOf(x.askedBy.sessionId) : null }
-        : { kind: 'lead' }
+        : { kind: this.manages(x.workspaceId) ? 'lead' : 'orchestrator' }
       this.deliver.enqueue({ to, why: 'decision', workspaceId: x.workspaceId, taskId: x.taskId, decisionId: x.id, text })
     }
     if (op.op === 'assignTask' && op.sessionId && actor.sessionId !== op.sessionId) {
@@ -779,7 +786,7 @@ export class Team {
     for (const match of text.matchAll(MENTION)) {
       const m = match[1]!.toLowerCase()
       if (m === 'user' || m === 'you') continue
-      if (m === 'orchestrator') { out.set('lead', { kind: 'lead' }); continue }
+      if (m === 'orchestrator') { out.set('orchestrator', { kind: this.manages(workspaceId) ? 'lead' : 'orchestrator' }); continue }
       const said = slug(text.slice(match.index! + 1, match.index! + 1 + 80))
       const named = mine.filter((a) => a.name && namedAt(said, slug(a.name))).sort((a, b) => b.name!.length - a.name!.length)[0]
       if (named && !(slug(named.name!) === m && mine.some((a) => a.role === m))) { reach(named); continue }
