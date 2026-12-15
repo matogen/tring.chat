@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import type { InboxAction, InboxItem, ProjectInfo, SessionInfo } from '@tring/shared/protocol'
 import type { Actor, AgentView, TeamState, TileRef, Workspace, WorkspaceGit, WorkspaceView } from '@tring/shared/team'
+import { rosterRoles } from '@tring/shared/workflow'
 import { asksUser, handBackDelay } from '../hand-back.ts'
 import type { HookPayload, Timers } from '../inbox.ts'
 import { agentViews, transcriptModel, type AgentInput } from './agents.ts'
@@ -11,6 +12,7 @@ import { teamPlace, workspaceGit, type GitTarget } from './git.ts'
 import { EDIT_TOOLS, readTranscript, transcriptOpening } from '../transcript.ts'
 import { ErrorWatch, type ErrorLine, type ErrorTick } from './errors.ts'
 import { STALL_CARD, STALL_CHECK_MS, stallOf, StallWatch, type Stall } from './stall.ts'
+import { findMember, memberLabel } from './roster.ts'
 import type { TeamStore } from './store.ts'
 
 /**
@@ -66,7 +68,7 @@ export interface TeamSession {
 
 export interface TeamDeps {
   store: TeamStore
-  settings(): { superOrchestrator: boolean; maxAgents: number; notifyTeamFinished?: boolean }
+  settings(): { superOrchestrator: boolean; maxAgents: number; notifyTeamFinished?: boolean; teamRoster?: string }
   projects(): ProjectInfo[]
   session(id: string): TeamSession | undefined
   inbox: { list(): InboxItem[]; syncTeam(items: InboxItem[], announce?: boolean): void }
@@ -212,6 +214,8 @@ export class Team {
       tile: (id) => this.tileOf(id),
       discovered: (id) => found.get(id) ?? null,
       maxAgents: this.d.settings().maxAgents,
+      rosterRoles: rosterRoles(this.d.settings().teamRoster ?? ''),
+      gone: (tile) => this.gone(tile),
     })
     if (r.error) return r
     this.d.store.set(r.state)
@@ -607,6 +611,20 @@ export class Team {
         })
       }
     }
+    // A seat given a task: its running agent is told; one with none is the orchestrator's to start.
+    if (op.op === 'assignMember' && op.memberId) {
+      const t = board.tasks.find((x) => x.id === op.taskId)
+      const m = board.workspaces.find((x) => x.id === t?.workspaceId)?.roster?.find((x) => x.id === op.memberId)
+      if (t && m && t.assignee?.sessionId && actor.sessionId !== t.assignee.sessionId) {
+        this.deliver.enqueue({
+          to: { kind: 'tile', sessionId: t.assignee.sessionId, tile: t.assignee }, why: 'assignment', workspaceId: t.workspaceId, taskId: t.id,
+          text: `[tring team] ${actor.label} assigned you ${t.key}: ${t.title}. Call team_context, then get_task ${t.key}.`,
+        })
+      } else if (t && m && !t.assignee && actor.kind !== 'orchestrator') {
+        this.wake(t.workspaceId, t.id, `task:${t.id}`, `${actor.label} gave ${t.key} ${t.title} to ${memberLabel(m)}, who has no agent running: ` +
+          `start ${m.name} with assign_task (member "${m.name}").`)
+      }
+    }
     // Ready for review, or done: the orchestrator moves the work on (its own moves it knows of).
     if (op.op === 'moveTask' && (op.column === 'review' || op.column === 'done') && actor.kind !== 'orchestrator') {
       const t = board.tasks.find((x) => x.id === op.taskId)
@@ -636,6 +654,10 @@ export class Team {
       const said = slug(text.slice(match.index! + 1, match.index! + 1 + 80))
       const named = mine.filter((a) => a.name && namedAt(said, slug(a.name))).sort((a, b) => b.name!.length - a.name!.length)[0]
       if (named && !(slug(named.name!) === m && mine.some((a) => a.role === m))) { reach(named); continue }
+      // A roster member by name ("@Maya"): the tile running that seat.
+      const seat = findMember(this.d.store.get().workspaces.find((x) => x.id === workspaceId)?.roster, m)
+      const seated = seat?.tile ? mine.find((a) => a.projectId === seat.tile!.projectId && a.slot === seat.tile!.slot) : undefined
+      if (seated) { reach(seated); continue }
       const key = /^\s+(T\d+)\b/i.exec(text.slice(match.index! + match[0].length))
       const task = key ? tasks.find((t) => t.key === key[1]!.toUpperCase()) : undefined
       const holder = task && mine.find((a) => a.taskIds.includes(task.id) && (!a.role || a.role === m))
@@ -677,6 +699,16 @@ export class Team {
     // tiles and puts a tile in one workspace only, where stored attachments can name two.
     if (!this.current || this.stale) this.compute()
     return this.found.find((f) => f.workspace.id === workspaceId)?.sessionIds.includes(sessionId) ?? false
+  }
+
+  /**
+   * The agent once holding `tile` has exited, or no tile runs in its tab and
+   * slot as that session any more: its tasks can be taken over (claim_task).
+   */
+  private gone(tile: TileRef): boolean {
+    if (!this.current || this.stale) this.compute()
+    const a = this.agents.find((x) => x.projectId === tile.projectId && x.slot === tile.slot)
+    return !a || a.status === 'exited' || (tile.sessionId !== null && a.sessionId !== tile.sessionId)
   }
 
   /** The workspace a live tile is in, or null. */

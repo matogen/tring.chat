@@ -16,6 +16,8 @@ export interface BriefInput {
   branch: string | null
   /** The orchestrator's own words for this agent. */
   extra: string | null
+  /** The roster member it is, when it is one ("Maya"). */
+  member?: string | null
 }
 
 /** Each suggested role's duties, in a line. Any other role gets none and works from its task. */
@@ -31,7 +33,7 @@ export const ROLE_DUTIES: Record<string, string> = {
 export function roleBrief(b: BriefInput): string {
   const duties = b.role ? ROLE_DUTIES[b.role] : undefined
   const lines = [
-    `You are the ${b.role ?? 'agent'} on ${b.task.key} in the tring workspace "${b.workspace}"${b.ticketKey ? ` (ticket ${b.ticketKey})` : ''}.`,
+    `You are ${b.member ? `${b.member}, ` : ''}the ${b.role ?? 'agent'} on ${b.task.key} in the tring workspace "${b.workspace}"${b.ticketKey ? ` (ticket ${b.ticketKey})` : ''}.`,
     `You work in ${b.dir}${b.branch ? ` on the branch ${b.branch}` : ''}, shared with the other agents of this repository.`,
     '',
     `Your task: ${b.task.key} ${b.task.title}`,

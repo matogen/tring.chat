@@ -69,6 +69,8 @@ export interface TeamTask {
   /** A role label (TEAM_ROLES or free text), or null. */
   role: string | null
   assignee: TileRef | null
+  /** The roster seat holding it (RosterMember.id); it may have no tile yet. */
+  member?: string | null
   /** Set when the task is in `blocked`: why, in words. */
   blockedReason: string | null
   report: TaskReport | null
@@ -200,6 +202,23 @@ export interface Workspace {
   taskSeq?: number
   /** Named by someone: a derived workspace no longer follows its branch or tab name. */
   renamed?: boolean
+  /** Its team's named members (a team workspace's); absent on one that has none yet. */
+  roster?: RosterMember[]
+}
+
+/**
+ * A named seat on a workspace's team: "Maya, developer". A seat, not a process:
+ * no Claude Code runs for it until it is given a task, and then `tile` is the
+ * one running it. It keeps its name across tasks and restarts.
+ */
+export interface RosterMember {
+  /** Unique in its workspace: "m1", "m2"… */
+  id: string
+  /** A made-up personal name, unique in its workspace. */
+  name: string
+  role: string
+  /** The tile running it now, or last; null before its first task. */
+  tile: TileRef | null
 }
 
 /** What the running system says about one tile. Reported only. */
@@ -241,6 +260,8 @@ export interface AgentView {
    * whose command failed is still alive and still takes prompts.
    */
   note: string | null
+  /** The roster seat it runs ("Maya"), when it runs one. */
+  member?: string | null
 }
 
 export interface WorkspaceView extends Workspace {
@@ -330,7 +351,13 @@ export type TeamOp =
   | { op: 'createTask'; workspaceId: string; title: string; description?: string; priority?: TaskPriority; role?: string | null; column?: TaskColumn }
   | { op: 'updateTask'; taskId: string; title?: string; description?: string; priority?: TaskPriority; role?: string | null; blockedReason?: string | null }
   | { op: 'moveTask'; taskId: string; column: TaskColumn; index: number; blockedReason?: string }
-  | { op: 'assignTask'; taskId: string; sessionId: string | null }
+  /** `memberId`: the roster seat this tile now runs (the orchestrator's assign_task by member). */
+  | { op: 'assignTask'; taskId: string; sessionId: string | null; memberId?: string }
+  /** A roster seat takes the task: its tile if it runs one, else it waits for the orchestrator to start it. */
+  | { op: 'assignMember'; taskId: string; memberId: string | null }
+  | { op: 'addMember'; workspaceId: string; role: string; name?: string }
+  | { op: 'updateMember'; workspaceId: string; memberId: string; name?: string; role?: string }
+  | { op: 'removeMember'; workspaceId: string; memberId: string }
   | { op: 'deleteTask'; taskId: string }
   | { op: 'comment'; workspaceId: string; taskId: string | null; text: string }
   | { op: 'answerDecision'; decisionId: string; answer: string }

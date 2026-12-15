@@ -79,6 +79,21 @@ export interface WorkflowSettings {
    * of its turn goes to the orchestrator and the workspace's activity only (team.ts).
    */
   notifyTeamFinished: boolean
+  /**
+   * The roles a new team workspace's roster starts with, comma-separated, a
+   * role once per member: "developer, developer, code-reviewer, tester".
+   */
+  teamRoster: string
+}
+
+/** What a team starts with when the setting says nothing usable. */
+export const DEFAULT_TEAM_ROSTER = 'developer, developer, code-reviewer, tester'
+/** The most members a roster setting can name. */
+export const MAX_ROSTER = 12
+
+/** The roles in a roster setting, in order; empty when it names none. */
+export function rosterRoles(text: string): string[] {
+  return String(text ?? '').split(/[,\n]/).map((r) => r.trim().toLowerCase().replace(/\s+/g, '-')).filter((r) => /^[a-z][a-z0-9-]{0,39}$/.test(r)).slice(0, MAX_ROSTER)
 }
 
 export const MIN_ACTIVE = 1
@@ -116,6 +131,7 @@ export const DEFAULT_WORKFLOW: Readonly<WorkflowSettings> = Object.freeze({
   wakeAtOnce: 2,
   superOrchestrator: false,
   notifyTeamFinished: false,
+  teamRoster: DEFAULT_TEAM_ROSTER,
 })
 
 /** Whole agents, within the slider's range. */
@@ -160,6 +176,9 @@ export function mergeWorkflow(base: WorkflowSettings, patch: unknown): WorkflowS
     wakeAtOnce: whole(p['wakeAtOnce'], MIN_WAKE, MAX_WAKE, base.wakeAtOnce ?? DEFAULT_WORKFLOW.wakeAtOnce),
     superOrchestrator: typeof p['superOrchestrator'] === 'boolean' ? p['superOrchestrator'] : base.superOrchestrator ?? false,
     notifyTeamFinished: typeof p['notifyTeamFinished'] === 'boolean' ? p['notifyTeamFinished'] : base.notifyTeamFinished ?? false,
+    // Kept as typed when it names at least one role; else what it was.
+    teamRoster: typeof p['teamRoster'] === 'string' && rosterRoles(p['teamRoster']).length ? p['teamRoster'].trim().slice(0, 400)
+      : base.teamRoster ?? DEFAULT_TEAM_ROSTER,
   }
 }
 

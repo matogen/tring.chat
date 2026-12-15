@@ -280,3 +280,77 @@ describe('orchestrator workspace while the Super-Orchestrator is on', () => {
     }
   })
 })
+
+describe('a named team (T9)', () => {
+  async function planned(r: Awaited<ReturnType<typeof rig>>, tasks: Array<Record<string, unknown>>) {
+    const ws = await started(r)
+    await r.call('propose_plan', { workspace: ws.id, tasks })
+    await r.team.act(`${PLAN_CARD}${ws.id}`, 'approve')
+    const roster = r.team.board().workspaces.find((w) => w.id === ws.id)!.roster!
+    return { ws, roster }
+  }
+
+  it('start_workspace seats the default team and names it; no agent runs yet', async () => {
+    const r = await rig()
+    const text = await r.call('start_workspace', { name: 'Refunds', ticket_key: 'ABC-12', brief: '', repos: [{ path: REPO }] })
+    const roster = r.team.board().workspaces[0]!.roster!
+    expect(roster.map((m) => m.role)).toEqual(['developer', 'developer', 'code-reviewer', 'tester'])
+    expect(text).toContain(`Its team: ${roster.map((m) => `${m.name} (${m.role})`).join(', ')}. No agent runs until a member is given a task.`)
+    expect(r.created).toEqual([])
+  })
+
+  it('assign_task by member opens a tile under its name, in its role, and binds the seat', async () => {
+    const r = await rig()
+    const { ws, roster } = await planned(r, [{ title: 'Endpoint' }])
+    const maya = roster[0]!
+    const text = await r.call('assign_task', { workspace: ws.id, task: 'T1', member: maya.name.toUpperCase() })
+    expect(r.created[0]).toMatchObject({ name: `${maya.name} (developer)` })
+    const tile = [...r.tiles.values()][0]!
+    const board = r.team.board()
+    expect(board.tasks[0]).toMatchObject({ member: maya.id, assignee: { sessionId: tile.id } })
+    expect(board.workspaces[0]!.roster!.find((m) => m.id === maya.id)!.tile).toMatchObject({ sessionId: tile.id })
+    expect(r.typed[0]!.text).toContain(`You are ${maya.name}, the developer on T1`)
+    expect(text).toContain(`assigned T1 to ${maya.name} as developer`)
+  })
+
+  it('a member whose agent is idle takes its next task in its own tile; one still at work is refused', async () => {
+    const r = await rig()
+    const { ws, roster } = await planned(r, [{ title: 'A' }, { title: 'B' }, { title: 'C' }])
+    const maya = roster[0]!
+    await r.call('assign_task', { workspace: ws.id, task: 'T1', member: maya.name })
+    await expect(r.call('assign_task', { workspace: ws.id, task: 'T2', member: maya.name })).rejects.toThrow(`${maya.name} is still on T1`)
+    r.team.run({ op: 'moveTask', taskId: r.team.board().tasks[0]!.id, column: 'done', index: 0 }, r.orch)
+    expect(await r.call('assign_task', { workspace: ws.id, task: 'T2', member: maya.name })).toContain(`Gave T2 to ${maya.name} (developer), whose agent is idle in slot 0`)
+    expect(r.created).toHaveLength(1)
+    expect(r.team.board().tasks[1]).toMatchObject({ member: maya.id, assignee: { slot: 0 } })
+    await expect(r.call('assign_task', { workspace: ws.id, task: 'T3', member: 'Nobody' })).rejects.toThrow(/has no member Nobody; its team: /)
+  })
+
+  it('idle seats never count toward the agent limit; only running agents do', async () => {
+    const r = await rig()
+    const { ws, roster } = await planned(r, [{ title: 'A' }, { title: 'B' }])
+    expect(roster).toHaveLength(4)
+    r.team.run({ op: 'updateWorkspace', workspaceId: ws.id, maxAgents: 1 }, r.orch)
+    // Four seats, no agents: room for one.
+    await r.call('assign_task', { workspace: ws.id, task: 'T1', member: roster[0]!.name })
+    await expect(r.call('assign_task', { workspace: ws.id, task: 'T2', member: roster[1]!.name })).rejects.toThrow(/already runs 1 agent/)
+  })
+
+  it('propose_plan passes each task\'s suggested member on', async () => {
+    const r = await rig()
+    const ws = await started(r)
+    const roster = r.team.board().workspaces.find((w) => w.id === ws.id)!.roster!
+    await r.call('propose_plan', { workspace: ws.id, tasks: [{ title: 'Review', member: roster[2]!.name }] })
+    expect(r.team.board().tasks[0]!.member).toBe(roster[2]!.id)
+  })
+
+  it('update_task reassigns by member name or slot, within the workspace, and says to whom', async () => {
+    const r = await rig()
+    const { ws, roster } = await planned(r, [{ title: 'A' }])
+    const text = await r.call('update_task', { workspace: ws.id, task: 'T1', assignee: roster[1]!.name })
+    expect(text).toBe(`T1 is in backlog, assigned to ${roster[1]!.name} (developer).`)
+    expect(r.team.board().tasks[0]!.member).toBe(roster[1]!.id)
+    await expect(r.call('update_task', { workspace: ws.id, task: 'T1', assignee: 'slot-9' })).rejects.toThrow(/no member or agent "slot-9" in Refunds/)
+    expect(await r.call('update_task', { workspace: ws.id, task: 'T1', assignee: 'nobody' })).toBe('T1 is in backlog, assigned to nobody.')
+  })
+})

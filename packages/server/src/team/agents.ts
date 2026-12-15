@@ -1,6 +1,7 @@
 import { open, stat } from 'node:fs/promises'
 import type { InboxItem, SessionInfo } from '@tring/shared/protocol'
 import type { AgentView, TeamDecision, TeamTask, Workspace } from '@tring/shared/team'
+import { memberOfTile } from './roster.ts'
 
 /**
  * What the running system says about each tile (spec §4): reported, never
@@ -74,6 +75,7 @@ export function agentViews(sessions: AgentInput[], cards: InboxItem[], board: Bo
       openCards: waits.length,
       error,
       note: info.status === 'exited' ? null : s.lastError,
+      member: (w ? memberOfTile(w.roster, info) : undefined)?.name ?? null,
     }
   })
 }

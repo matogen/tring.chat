@@ -20,6 +20,7 @@ describe('workflow settings', () => {
       autoMerge: true, maxActiveAgents: 8, maxChecks: 2, closeIdleAgents: true, reapOrphans: true, parkIdleMinutes: 30, parkAwayMinutes: 10, wakeAtOnce: 2,
       superOrchestrator: false,
       notifyTeamFinished: false,
+      teamRoster: 'developer, developer, code-reviewer, tester',
       multiPr: false,
       requireFreshReview: true,
       autoRestack: 'auto',
@@ -123,5 +124,14 @@ describe('workflow settings: strategy and models', () => {
     }
     expect((await s.update({ models: { coder: { effort: 'maximum' } } })).models.coder.effort).toBeNull()
     expect((await s.update({ models: { coder: { model: 'opus[1m]', effort: 'max' } } })).models.coder).toEqual({ model: 'opus[1m]', effort: 'max' })
+  })
+})
+
+describe('workflow settings: the team roster (T9)', () => {
+  it('keeps a roster that names at least one role, and keeps the old one otherwise', async () => {
+    const { mergeWorkflow, DEFAULT_WORKFLOW } = await import('@tring/shared/workflow')
+    expect(mergeWorkflow(DEFAULT_WORKFLOW, { teamRoster: 'developer, architect' }).teamRoster).toBe('developer, architect')
+    expect(mergeWorkflow(DEFAULT_WORKFLOW, { teamRoster: ' ,, ' }).teamRoster).toBe(DEFAULT_WORKFLOW.teamRoster)
+    expect(mergeWorkflow(DEFAULT_WORKFLOW, { teamRoster: 42 }).teamRoster).toBe(DEFAULT_WORKFLOW.teamRoster)
   })
 })

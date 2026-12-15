@@ -6,6 +6,7 @@ import {
 } from '@tring/shared/team'
 import { writeAtomic } from '../card-store.ts'
 import { ACTIVITY_CAP, emptyBoard, type BoardState } from './board.ts'
+import { withRosters } from './roster.ts'
 
 /**
  * The board, kept in `<configDir>/team.json`, and each stored workspace's
@@ -52,14 +53,15 @@ export class TeamStore {
       if (parsed?.version !== 1) await this.keepUnreadable()
     }
     const arr = <T>(v: unknown): T[] => Array.isArray(v) ? v as T[] : []
-    this.state = parsed?.version === 1 ? {
+    // A team workspace saved before rosters gets one, from the agents it has (roster.ts).
+    this.state = withRosters(parsed?.version === 1 ? {
       workspaces: arr<Workspace>(parsed.workspaces).filter((w) => typeof w?.id === 'string' && typeof w.name === 'string'),
       tasks: arr<TeamTask>(parsed.tasks).filter((t) => typeof t?.id === 'string' && typeof t.workspaceId === 'string' && TASK_COLUMNS.includes(t.column)),
       comments: arr<TeamComment>(parsed.comments),
       decisions: arr<TeamDecision>(parsed.decisions).filter((x) => typeof x?.id === 'string'),
       notes: parsed.notes && typeof parsed.notes === 'object' && !Array.isArray(parsed.notes) ? parsed.notes : {},
       activity: arr<ActivityEvent>(parsed.activity).slice(0, ACTIVITY_CAP),
-    } : emptyBoard()
+    } : emptyBoard())
     this.last = serialize(this.state)
     return this.state
   }

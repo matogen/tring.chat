@@ -5,6 +5,7 @@ import { TAB_NAME_MAX, ToolError, type PromptOutcome, type ToolDef, type ToolSes
 import { branchSlug } from '../git-worktrees.ts'
 import { findTask, onUnfinishedWork } from './board.ts'
 import { roleBrief } from './brief.ts'
+import { findMember, memberLabel } from './roster.ts'
 import type { TilePlace } from './discover.ts'
 import { teamPlace } from './git.ts'
 import { TEAM_OFF, type DeliveryQueue, type Team } from './team.ts'
@@ -56,7 +57,10 @@ export const TEAM_FLOW_TOOLS: ToolDef[] = [
           type: 'array', minItems: 1,
           items: {
             type: 'object',
-            properties: { title: { type: 'string' }, description: { type: 'string' }, role: { type: 'string' }, priority: { type: 'string', enum: [...TASK_PRIORITIES] } },
+            properties: {
+              title: { type: 'string' }, description: { type: 'string' }, role: { type: 'string' }, priority: { type: 'string', enum: [...TASK_PRIORITIES] },
+              member: { type: 'string', description: 'The roster member you suggest takes it, by name; the user approves the plan as usual.' },
+            },
             required: ['title'], additionalProperties: false,
           },
         },
@@ -67,13 +71,14 @@ export const TEAM_FLOW_TOOLS: ToolDef[] = [
   },
   {
     name: 'assign_task',
-    description: 'Give a task to a new agent: opens a tile running Claude Code in the workspace\'s tab, in the repository\'s worktree, records it as the assignee with its role, and types its role brief once it is ready. Refused before the plan is approved and when the workspace already runs its agent limit.',
+    description: 'Give a task to an agent: opens a tile running Claude Code in the workspace\'s tab, in the repository\'s worktree, records it as the assignee with its role, and types its role brief once it is ready. With `member`, a roster member takes it: one whose agent is idle gets it in its own tile; otherwise a tile is opened for it, under its name. Refused before the plan is approved and when the workspace already runs its agent limit.',
     inputSchema: {
       type: 'object',
       properties: {
         workspace: WORKSPACE,
         task: { type: 'string', description: 'A task key such as "T3", or a task id.' },
-        role: { type: 'string', description: 'developer, tester, code-reviewer, security-reviewer, architect, researcher or another label; default the task\'s role.' },
+        member: { type: 'string', description: 'A roster member by name ("Maya"): it takes the task, in its role.' },
+        role: { type: 'string', description: 'developer, tester, code-reviewer, security-reviewer, architect, researcher or another label; default the member\'s, else the task\'s role.' },
         repo: { type: 'string', description: 'Which of the workspace\'s repositories to work in; default the first.' },
         model: { type: 'string', description: 'A Claude model for this agent (claude --model).' },
         prompt: { type: 'string', description: 'Extra instructions for this agent, added to its brief.' },
@@ -194,8 +199,10 @@ export class TeamFlow {
     const projectId = this.d.pm.createProject(tab, made[0]!.worktree!, false)
     const r = this.d.team.run({ op: 'startWorkspace', name, projectId, brief, ticketKey, repos: made }, ORCHESTRATOR)
     if (r.error) throw new ToolError(r.error)
+    const roster = this.d.team.board().workspaces.find((w) => w.id === r.id)?.roster ?? []
     return `Started workspace "${name}" (id ${r.id}) in a new tab "${tab}", on ${branch}.\n${notes.join('\n')}\n` +
-      'Next: propose_plan with its tasks, then wait for the user to approve the plan.'
+      (roster.length ? `Its team: ${roster.map(memberLabel).join(', ')}. No agent runs until a member is given a task.\n` : '') +
+      'Next: propose_plan with its tasks (each may name a member), then wait for the user to approve the plan.'
   }
 
   private proposePlan(args: Record<string, unknown>): string {
@@ -204,6 +211,7 @@ export class TeamFlow {
       title: String(t['title'] ?? ''),
       ...(str(t['description']) ? { description: str(t['description'])! } : {}),
       ...(str(t['role']) ? { role: str(t['role'])! } : {}),
+      ...(str(t['member']) ? { member: str(t['member'])! } : {}),
       ...(str(t['priority']) ? { priority: str(t['priority']) as TaskPriority } : {}),
     }))
     const r = this.d.team.run({ op: 'proposePlan', workspaceId: ws.id, tasks }, ORCHESTRATOR)
@@ -235,30 +243,46 @@ export class TeamFlow {
     if (live >= ws.maxAgents) {
       throw new ToolError(`${ws.name} already runs ${live} agent${live === 1 ? '' : 's'} on unfinished tasks, its limit; wait for one to finish its task (done frees its place), or ask the user to raise the limit`)
     }
+    const memberRef = str(args['member'])
+    const roster = team.board().workspaces.find((w) => w.id === ws.id)?.roster ?? []
+    const member = memberRef ? findMember(roster, memberRef) : undefined
+    if (memberRef && !member) throw new ToolError(`${ws.name} has no member ${memberRef}; its team: ${roster.map(memberLabel).join(', ') || 'none'}`)
+    // A member whose agent still runs takes the task in its own tile, once it has finished what it held.
+    const seat = member?.tile?.sessionId ? this.d.pm.findSession(member.tile.sessionId) : undefined
+    if (member && seat && seat.tracker.status !== 'exited') {
+      const open = team.board().tasks.filter((t) => t.member === member.id && t.id !== task.id && t.column !== 'done')
+      if (open.length) {
+        throw new ToolError(`${member.name} is still on ${open.map((t) => t.key).join(', ')}; give ${task.key} to another member, or wait until ${member.name} has finished`)
+      }
+      const again = team.run({ op: 'assignTask', taskId: task.id, sessionId: seat.id, memberId: member.id }, ORCHESTRATOR)
+      if (again.error) throw new ToolError(again.error)
+      return `Gave ${task.key} to ${memberLabel(member)}, whose agent is idle in slot ${seat.slot}; it is told when it is next free.`
+    }
     const repoName = str(args['repo'])
     const repo = repoName ? ws.repos.find((r) => r.repo === repoName) : ws.repos[0]
     if (repoName && !repo) throw new ToolError(`${ws.name} has no repository ${repoName}`)
     const dir = repo ? repo.worktree ?? repo.root : this.d.pm.list().find((p) => p.id === ws.projectId)?.root
     if (!dir) throw new ToolError(`${ws.name} has no repository or tab folder to work in`)
-    const role = str(args['role'])?.toLowerCase() ?? task.role
-    const s = this.d.pm.create(ws.projectId, { cwd: dir, command: model ? `claude --model ${model}` : 'claude', name: `${role ?? 'agent'} ${task.key}` })
+    const role = str(args['role'])?.toLowerCase() ?? member?.role ?? task.role
+    const tileName = member ? memberLabel({ name: member.name, role: role ?? member.role }) : `${role ?? 'agent'} ${task.key}`
+    const s = this.d.pm.create(ws.projectId, { cwd: dir, command: model ? `claude --model ${model}` : 'claude', name: tileName })
     if (!s) throw new ToolError(`could not open a tile in ${ws.name}'s tab (is it full?)`)
 
     // The brief says it all, so the assignment itself is not typed again.
     const fail = (e: string | undefined): void => { if (e) throw new ToolError(e) }
     // In the workspace first: only its own agents take its tasks.
     fail(team.run({ op: 'attachTile', workspaceId: ws.id, sessionId: s.id }, ORCHESTRATOR).error)
-    fail(team.run({ op: 'assignTask', taskId: task.id, sessionId: s.id }, ORCHESTRATOR, { deliver: false }).error)
+    fail(team.run({ op: 'assignTask', taskId: task.id, sessionId: s.id, ...(member ? { memberId: member.id } : {}) }, ORCHESTRATOR, { deliver: false }).error)
     if (role) {
       fail(team.run({ op: 'setRole', workspaceId: ws.id, sessionId: s.id, role }, ORCHESTRATOR).error)
       if (!task.role) fail(team.run({ op: 'updateTask', taskId: task.id, role }, ORCHESTRATOR).error)
     }
     const text = roleBrief({
       workspace: ws.name, ticketKey: ws.ticketKey, brief: ws.brief, task, role, dir, branch: repo?.branch ?? null,
-      extra: str(args['prompt']) ?? null,
+      extra: str(args['prompt']) ?? null, member: member?.name ?? null,
     })
     const started = `Opened slot ${s.slot} (id ${s.id}) in ${ws.projectName ?? 'its tab'} running claude${model ? ` --model ${model}` : ''} in ${dir}, ` +
-      `assigned ${task.key}${role ? ` as ${role}` : ''}.`
+      `assigned ${task.key}${member ? ` to ${member.name}` : ''}${role ? ` as ${role}` : ''}.`
     const brief = await this.d.promptWhenReady(s, text, signal)
     if (brief.typed) return `${started} Its brief is typed in.${brief.note ? ` ${brief.note}` : ''}`
     this.d.deliver?.enqueue({

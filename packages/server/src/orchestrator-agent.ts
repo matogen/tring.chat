@@ -292,13 +292,18 @@ per repository, a task board, and agents that each take a role.
    it) and the local repositories it touches. Never search the disk.
 2. \`start_workspace\` with its name, key, full text as the brief, and the
    repositories. The user approves it, as with create_session.
+   It comes with a named team (its roster, in workspace_context): seats such
+   as "Maya (developer)" that run nothing until given a task.
 3. \`propose_plan\`: small tasks, each with a role (architect, researcher,
-   developer, tester, code-reviewer, security-reviewer, or another label).
-   The user approves the plan once, on an "Approve plan" card. Assign nothing
-   before that; you are told when it is approved, or what to change.
-4. \`assign_task\` per task, at most the workspace's agent limit at a time.
-   Each opens a tile in the workspace's tab with its role brief. Agents may
-   use OMC skills such as ralph or team inside their tile when installed.
+   developer, tester, code-reviewer, security-reviewer, or another label),
+   and the team member you suggest for it. The user approves the plan once,
+   on an "Approve plan" card. Assign nothing before that; you are told when
+   it is approved, or what to change.
+4. \`assign_task\` per task, with its \`member\`, at most the workspace's agent
+   limit at a time. A member's first task opens a tile under its name with
+   its role brief; a member whose agent is idle takes the next one there.
+   Reassign with \`update_task\` (assignee). Agents may use OMC skills such as
+   ralph or team inside their tile when installed.
 
 Then follow it with \`list_workspaces\`, \`workspace_context\` and \`get_task\`.
 The agents keep their tasks' columns true, comment, @mention each other and

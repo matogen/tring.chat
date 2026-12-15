@@ -1,9 +1,10 @@
 import {
   NOTE_KINDS, TASK_COLUMNS, TASK_PRIORITIES,
-  type Actor, type TaskColumn, type TeamState, type TeamTask, type WorkspaceView,
+  type Actor, type AgentView, type RosterMember, type TaskColumn, type TeamState, type TeamTask, type WorkspaceView,
 } from '@tring/shared/team'
 import { ToolError, type ToolDef } from '../orchestrator-tools.ts'
 import { findTask, type BoardOp } from './board.ts'
+import { findMember, memberLabel } from './roster.ts'
 import { slug, TEAM_OFF, type Team } from './team.ts'
 
 /**
@@ -26,8 +27,8 @@ export const TILE_TOOLS: ToolDef[] = [
   { name: 'list_tasks', description: 'The workspace\'s tasks, optionally one column.', inputSchema: obj({ column: COLUMN }) },
   { name: 'get_task', description: 'One task with its description, report, decisions and comment thread.', inputSchema: obj({ task: TASK_REF }, ['task']) },
   { name: 'create_task', description: 'Add a backlog task to the workspace.', inputSchema: obj({ title: { type: 'string' }, description: { type: 'string' }, priority: PRIORITY, role: { type: 'string', description: 'A role label such as developer, tester, code-reviewer.' } }, ['title']) },
-  { name: 'update_task', description: 'Move or edit a task. Keep your task\'s column true: in-progress while you work on it, review when it is ready to be checked, done when finished. Moving to blocked needs blocked_reason.', inputSchema: obj({ task: TASK_REF, column: COLUMN, title: { type: 'string' }, description: { type: 'string' }, priority: PRIORITY, blocked_reason: { type: 'string' } }, ['task']) },
-  { name: 'claim_task', description: 'Take a task: it is assigned to you and moves from backlog to in-progress.', inputSchema: obj({ task: TASK_REF }, ['task']) },
+  { name: 'update_task', description: 'Move, edit or reassign a task. Keep your task\'s column true: in-progress while you work on it, review when it is ready to be checked, done when finished. Moving to blocked needs blocked_reason.', inputSchema: obj({ task: TASK_REF, column: COLUMN, title: { type: 'string' }, description: { type: 'string' }, priority: PRIORITY, blocked_reason: { type: 'string' }, assignee: { type: 'string', description: 'Reassign it, within this workspace: a team member\'s name ("Maya"), slot-N, an agent\'s tile name, or "nobody".' } }, ['task']) },
+  { name: 'claim_task', description: 'Take a task: it is assigned to you and moves from backlog to in-progress. A task whose assignee has exited can be taken over.', inputSchema: obj({ task: TASK_REF }, ['task']) },
   { name: 'report_progress', description: 'Say how far you are with a task. Shown on the board as reported progress; it does not move the task.', inputSchema: obj({ task: TASK_REF, note: { type: 'string' }, percent: { type: 'number', minimum: 0, maximum: 100 } }, ['task', 'note']) },
   { name: 'comment', description: 'Write in a task\'s thread (or the workspace\'s, with no task). @role, @slot-N, @<tile name> and @orchestrator reach those agents when they are next idle; @user is the person.', inputSchema: obj({ task: TASK_REF, text: { type: 'string' } }, ['text']) },
   { name: 'request_decision', description: 'Ask the user for a decision only they can make. It becomes a card in their approval queue (and a phone notification); you may keep working on something else. The answer arrives later as a prompt and as a comment. Returns the decision id.', inputSchema: obj({ question: { type: 'string' }, options: { type: 'array', items: { type: 'string' }, maxItems: 8 }, context: { type: 'string', description: 'Why it matters, markdown.' }, task: TASK_REF }, ['question']) },
@@ -87,6 +88,23 @@ export function runBoardTool(team: Team, name: string, args: Record<string, unkn
     return r.id
   }
   const keyOf = (id: string | undefined): string => team.board().tasks.find((t) => t.id === id)?.key ?? '?'
+  const roster = board.workspaces.find((w) => w.id === ws.id)?.roster
+  /** Gives `t` to a member, slot or agent of this workspace only (T10); who it went to, in words. */
+  const reassign = (t: TeamTask, who: string): string => {
+    if (/^(none|nobody|no-?one|unassigned?)$/i.test(who)) { apply({ op: 'assignTask', taskId: t.id, sessionId: null }); return 'nobody' }
+    const m = findMember(roster, who)
+    if (m) { apply({ op: 'assignMember', taskId: t.id, memberId: m.id }); return memberLabel(m) }
+    const mine = state.agents.filter((a) => ws.sessionIds.includes(a.sessionId))
+    const slot = /^@?slot-?(\d+)$/i.exec(who)
+    const name = who.replace(/^@/, '').toLowerCase()
+    const a = slot ? mine.find((x) => x.slot === Number(slot[1])) : mine.find((x) => x.name?.toLowerCase() === name)
+    if (!a) {
+      throw new ToolError(`no member or agent "${who}" in ${ws.name}. Its team: ${(roster ?? []).map(memberLabel).join(', ') || 'none'}; ` +
+        `its agents: ${mine.map((x) => `${x.name ?? 'unnamed'} (slot-${x.slot})`).join(', ') || 'none'}`)
+    }
+    apply({ op: 'assignTask', taskId: t.id, sessionId: a.sessionId })
+    return a.name ?? `slot ${a.slot}`
+  }
 
   switch (name) {
     case 'team_context':
@@ -96,7 +114,7 @@ export function runBoardTool(team: Team, name: string, args: Record<string, unkn
       const column = str(args['column'])
       if (column && !TASK_COLUMNS.includes(column as TaskColumn)) throw new ToolError(`unknown column ${column}`)
       const tasks = tasksOf(state, ws.id).filter((t) => !column || t.column === column)
-      return tasks.length ? tasks.map(taskLine).join('\n') : `No tasks${column ? ` in ${column}` : ''} in ${ws.name}.`
+      return tasks.length ? tasks.map((t) => taskLine(t, roster)).join('\n') : `No tasks${column ? ` in ${column}` : ''} in ${ws.name}.`
     }
     case 'get_task':
       return taskDetail(state, task(args['task']))
@@ -118,12 +136,14 @@ export function runBoardTool(team: Team, name: string, args: Record<string, unkn
         ...(str(args['priority']) ? { priority: str(args['priority']) as TeamTask['priority'] } : {}),
       }
       const reason = str(args['blocked_reason'])
-      if (!column && !Object.keys(fields).length && !reason) throw new ToolError('nothing to change: give column, title, description, priority or blocked_reason')
+      const who = str(args['assignee'])
+      if (!column && !Object.keys(fields).length && !reason && !who) throw new ToolError('nothing to change: give column, title, description, priority, blocked_reason or assignee')
+      const to = who ? reassign(t, who) : null
       if (Object.keys(fields).length) apply({ op: 'updateTask', taskId: t.id, ...fields })
       if (column) apply({ op: 'moveTask', taskId: t.id, column, index: Number.MAX_SAFE_INTEGER, ...(reason ? { blockedReason: reason } : {}) })
       else if (reason) apply({ op: 'updateTask', taskId: t.id, blockedReason: reason })
       const now = team.board().tasks.find((x) => x.id === t.id)!
-      return `${now.key} is in ${now.column}.`
+      return `${now.key} is in ${now.column}${to ? `, assigned to ${to}` : ''}.`
     }
     case 'claim_task': {
       const t = task(args['task'])
@@ -175,15 +195,18 @@ function tasksOf(state: TeamState, workspaceId: string): TeamTask[] {
     .sort((a, b) => TASK_COLUMNS.indexOf(a.column) - TASK_COLUMNS.indexOf(b.column) || a.order - b.order)
 }
 
-export function taskLine(t: TeamTask): string {
-  const bits = [t.priority, t.role, t.assignee ? `assigned to ${t.assignee.name ?? `slot ${t.assignee.slot}`}` : 'unassigned']
+export function taskLine(t: TeamTask, roster?: readonly RosterMember[]): string {
+  const m = t.member ? roster?.find((x) => x.id === t.member) : undefined
+  const who = m ? `assigned to ${memberLabel(m)}${t.assignee ? '' : ', no agent started yet'}`
+    : t.assignee ? `assigned to ${t.assignee.name ?? `slot ${t.assignee.slot}`}` : 'unassigned'
+  const bits = [t.priority, t.role, who]
     .filter(Boolean).join(', ')
   const report = t.report ? ` — reported${t.report.percent !== null ? ` ${t.report.percent}%` : ''}: ${t.report.note}` : ''
   return `- **${t.key}** [${t.column}] ${t.title} (${bits})${t.blockedReason ? ` — blocked: ${t.blockedReason}` : ''}${report}`
 }
 
 function taskDetail(state: TeamState, t: TeamTask): string {
-  const out = [`# ${t.key} ${t.title}`, '', taskLine(t), '']
+  const out = [`# ${t.key} ${t.title}`, '', taskLine(t, state.workspaces.find((w) => w.id === t.workspaceId)?.roster), '']
   if (t.description) out.push(t.description, '')
   const decisions = state.decisions.filter((x) => x.taskId === t.id)
   if (decisions.length) {
@@ -214,7 +237,15 @@ function context(state: TeamState, ws: WorkspaceView, actor: Actor): string {
     out.push('')
   }
   const tasks = tasksOf(state, ws.id)
-  out.push('## Board', '', ...(tasks.length ? tasks.map(taskLine) : ['_No tasks yet._']), '')
+  out.push('## Board', '', ...(tasks.length ? tasks.map((t) => taskLine(t, ws.roster)) : ['_No tasks yet._']), '')
+  if (ws.roster?.length) {
+    const agentOf = (m: RosterMember): AgentView | undefined => m.tile ? state.agents.find((a) => a.projectId === m.tile!.projectId && a.slot === m.tile!.slot) : undefined
+    out.push('## Team', '', ...ws.roster.map((m) => {
+      const held = tasks.filter((t) => t.member === m.id && t.column !== 'done').map((t) => `${t.key} ${t.column}`)
+      const a = agentOf(m)
+      return `- ${memberLabel(m)}: ${held.length ? held.join(', ') : 'free'}; ${a ? `agent ${a.status}` : 'no agent running'}`
+    }), '')
+  }
   const open = state.decisions.filter((x) => x.workspaceId === ws.id && x.status === 'open')
   if (open.length) out.push('## Open decisions (waiting on the user)', '', ...open.map((x) => `- ${x.question} (asked by ${x.askedBy.label})`), '')
   const agents = state.agents.filter((a) => ws.sessionIds.includes(a.sessionId))

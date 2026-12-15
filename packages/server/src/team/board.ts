@@ -1,9 +1,11 @@
 import {
   NOTE_KINDS, TASK_COLUMNS, TASK_PRIORITIES,
   type ActivityEvent, type ActivityKind, type Actor, type NoteKind, type TaskColumn, type TaskPriority,
-  type TeamComment, type TeamDecision, type TeamOp, type TeamTask, type TileRef, type Workspace,
+  type RosterMember, type TeamComment, type TeamDecision, type TeamOp, type TeamTask, type TileRef, type Workspace,
   type WorkspaceNote, type WorkspacePhase, type WorkspaceRepo,
 } from '@tring/shared/team'
+import { DEFAULT_TEAM_ROSTER, rosterRoles } from '@tring/shared/workflow'
+import { findMember, memberLabel, memberName, memberOfTile, nextMemberId, pickName, seatRoster } from './roster.ts'
 
 /**
  * The Super-Orchestrator board: workspaces, their tasks, comments, decisions
@@ -42,6 +44,8 @@ export interface PlannedTask {
   description?: string
   priority?: TaskPriority
   role?: string | null
+  /** The roster member suggested to take it, by name. */
+  member?: string | null
 }
 
 /** What the agents' and orchestrator's tools do beyond the user's TeamOps. */
@@ -64,6 +68,7 @@ export type BoardOp = TeamOp | AgentOp
 export const TEAM_OPS: ReadonlySet<string> = new Set<TeamOp['op']>([
   'createWorkspace', 'updateWorkspace', 'deleteWorkspace', 'attachTile', 'detachTile', 'setRole', 'createTask',
   'updateTask', 'moveTask', 'assignTask', 'deleteTask', 'comment', 'answerDecision', 'addNote', 'approvePlan', 'dismissError',
+  'assignMember', 'addMember', 'updateMember', 'removeMember',
 ])
 
 export interface BoardContext {
@@ -73,6 +78,10 @@ export interface BoardContext {
   discovered?(workspaceId: string): Workspace | null
   /** The agent limit a new workspace starts with. */
   maxAgents?: number
+  /** The roles a new team's roster starts with (Settings → teamRoster). */
+  rosterRoles?: readonly string[]
+  /** This tile's agent has exited, or its tile is gone: its tasks can be taken over. */
+  gone?(tile: TileRef): boolean
 }
 
 export interface ApplyResult {
@@ -121,7 +130,10 @@ export function apply(
   ctx: BoardContext = {},
 ): ApplyResult {
   const d: BoardState = {
-    workspaces: state.workspaces.map((w) => ({ ...w, repos: [...w.repos], tiles: [...w.tiles], detached: [...w.detached], roles: { ...w.roles } })),
+    workspaces: state.workspaces.map((w) => ({
+      ...w, repos: [...w.repos], tiles: [...w.tiles], detached: [...w.detached], roles: { ...w.roles },
+      ...(w.roster ? { roster: w.roster.map((m) => ({ ...m })) } : {}),
+    })),
     tasks: state.tasks.map((t) => ({ ...t })),
     // Comments and events are never edited, only added or removed.
     comments: [...state.comments],
@@ -166,6 +178,15 @@ function run(d: BoardState, op: BoardOp, actor: Actor, now: number, newId: () =>
     return ctx.tile?.(sessionId) ?? fail(`no live tile ${sessionId}`)
   }
   const touch = (w: Workspace): void => { w.updatedAt = now }
+  const memberIn = (w: Workspace, id: unknown): RosterMember => {
+    if (typeof id !== 'string') return fail('memberId is required')
+    return w.roster?.find((m) => m.id === id) ?? fail(`${w.name} has no member ${id}`)
+  }
+  const nameFor = (w: Workspace, raw: unknown, except: RosterMember | null): string => {
+    const n = memberName(String(raw ?? '')) ?? fail('a member name is letters, spaces, apostrophes or hyphens, at most 24')
+    if (w.roster?.some((m) => m !== except && m.name.toLowerCase() === n.toLowerCase())) return fail(`${w.name} already has a member called ${n}`)
+    return n
+  }
 
   switch (op.op) {
     case 'createWorkspace': {
@@ -179,8 +200,9 @@ function run(d: BoardState, op: BoardOp, actor: Actor, now: number, newId: () =>
       w.ticketKey = op.ticketKey ?? null
       w.repos = (op.repos ?? []).map((r) => ({ ...r }))
       if (op.maxAgents !== undefined) w.maxAgents = agents(op.maxAgents)
+      w.roster = seatRoster(w.id, ctx.rosterRoles?.length ? ctx.rosterRoles : rosterRoles(DEFAULT_TEAM_ROSTER))
       d.workspaces.push(w)
-      log(w.id, 'workspace-created', `started workspace ${w.name}`)
+      log(w.id, 'workspace-created', `started workspace ${w.name} with ${w.roster.map(memberLabel).join(', ')}`)
       return w.id
     }
     case 'updateWorkspace': {
@@ -293,8 +315,62 @@ function run(d: BoardState, op: BoardOp, actor: Actor, now: number, newId: () =>
       const w = ws(t.workspaceId)
       // Working on a task puts the tile in its workspace.
       moveTile(d, w, tile)
-      log(t.workspaceId, 'task-assigned', `assigned ${t.key} to ${tileLabel(tile)}`, { taskId: t.id, sessionId: op.sessionId })
+      // A seat runs in the tile the orchestrator opened for it; any other tile holds the task as itself.
+      const m = op.memberId !== undefined ? memberIn(w, op.memberId) : memberOfTile(w.roster, tile)
+      if (m && op.memberId !== undefined) m.tile = tile
+      t.member = m?.id ?? null
+      log(t.workspaceId, 'task-assigned', `assigned ${t.key} to ${m ? memberLabel(m) : tileLabel(tile)}`, { taskId: t.id, sessionId: op.sessionId })
       return t.id
+    }
+    case 'assignMember': {
+      const t = task(op.taskId)
+      const w = ws(t.workspaceId)
+      t.updatedAt = now
+      if (op.memberId === null) {
+        t.member = null
+        t.assignee = null
+        log(w.id, 'task-assigned', `unassigned ${t.key}`, { taskId: t.id })
+        return t.id
+      }
+      const m = memberIn(w, op.memberId)
+      t.member = m.id
+      // Its running tile takes it at once; a seat without one waits for the orchestrator to start it.
+      const live = m.tile && !ctx.gone?.(m.tile) ? m.tile : null
+      t.assignee = live
+      if (live) moveTile(d, w, live)
+      log(w.id, 'task-assigned', `assigned ${t.key} to ${memberLabel(m)}`, { taskId: t.id, ...(live?.sessionId ? { sessionId: live.sessionId } : {}) })
+      return t.id
+    }
+    case 'addMember': {
+      const w = ws(op.workspaceId)
+      w.roster ??= []
+      const r = role(op.role) ?? fail('a member needs a role')
+      const m: RosterMember = { id: nextMemberId(w.roster), name: op.name === undefined ? pickName(w.id, w.roster.map((x) => x.name)) : nameFor(w, op.name, null), role: r, tile: null }
+      w.roster.push(m)
+      touch(w)
+      log(w.id, 'workspace-updated', `added ${memberLabel(m)} to ${w.name}'s team`)
+      return m.id
+    }
+    case 'updateMember': {
+      const w = ws(op.workspaceId)
+      const m = memberIn(w, op.memberId)
+      const was = memberLabel(m)
+      if (op.name !== undefined) m.name = nameFor(w, op.name, m)
+      if (op.role !== undefined) m.role = role(op.role) ?? fail('a member needs a role')
+      touch(w)
+      log(w.id, 'workspace-updated', `${was} is now ${memberLabel(m)}`)
+      return m.id
+    }
+    case 'removeMember': {
+      const w = ws(op.workspaceId)
+      const m = memberIn(w, op.memberId)
+      const open = d.tasks.filter((t) => t.workspaceId === w.id && t.member === m.id && t.column !== 'done')
+      if (open.length) return fail(`${m.name} holds ${open.map((t) => t.key).join(', ')}; reassign ${open.length === 1 ? 'it' : 'them'} first`)
+      w.roster = w.roster!.filter((x) => x.id !== m.id)
+      for (const t of d.tasks) if (t.member === m.id) t.member = null
+      touch(w)
+      log(w.id, 'workspace-updated', `removed ${memberLabel(m)} from ${w.name}'s team`)
+      return m.id
     }
     case 'deleteTask': {
       const t = task(op.taskId)
@@ -355,7 +431,13 @@ function run(d: BoardState, op: BoardOp, actor: Actor, now: number, newId: () =>
         d.tasks = d.tasks.filter((t) => !replaced.has(t.id))
         renumber(d, w.id, 'backlog')
       }
-      for (const p of op.tasks) newTask(d, w, newId(), p, 'backlog', actor, now)
+      for (const p of op.tasks) {
+        const t = newTask(d, w, newId(), p, 'backlog', actor, now)
+        // A suggestion only: the user approves the plan, and the orchestrator starts the member.
+        const m = p.member ? findMember(w.roster, p.member) : undefined
+        if (p.member && !m) return fail(`${w.name} has no member ${p.member}; its team: ${(w.roster ?? []).map((x) => x.name).join(', ') || 'none'}`)
+        if (m) t.member = m.id
+      }
       w.phase = 'awaiting-approval'
       touch(w)
       log(w.id, 'plan-proposed', `proposed ${op.tasks.length} task${op.tasks.length === 1 ? '' : 's'} for ${w.name}${replaced.size ? `, replacing ${replaced.size}` : ''}`)
@@ -365,8 +447,12 @@ function run(d: BoardState, op: BoardOp, actor: Actor, now: number, newId: () =>
       const t = task(op.taskId)
       if (actor.kind !== 'agent' || !actor.sessionId) return fail('only a tile agent can claim a task')
       const tile = tileOf(actor.sessionId)
-      if (t.assignee && !sameTile(t.assignee, tile)) return fail(`${t.key} is assigned to ${tileLabel(t.assignee)}`)
+      const from = t.assignee && !sameTile(t.assignee, tile) ? t.assignee : null
+      // Taken over only from an agent that has exited or gone: a live one still has it.
+      if (from && !ctx.gone?.(from)) return fail(`${t.key} is assigned to ${tileLabel(from)}, which is still running`)
       t.assignee = tile
+      t.member = memberOfTile(ws(t.workspaceId).roster, tile)?.id ?? null
+      if (from) log(t.workspaceId, 'task-assigned', `${actor.label} took over ${t.key} from ${tileLabel(from)}, which has exited`, { taskId: t.id, sessionId: actor.sessionId })
       if (t.column === 'backlog') {
         place(d, t, 'in-progress', Number.MAX_SAFE_INTEGER)
         if (t.startedAt === null) t.startedAt = now
