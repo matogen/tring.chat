@@ -130,6 +130,23 @@ export function parseTranscript(lines: string[]): Omit<Transcript, 'partial'> {
   return { title, turns }
 }
 
+/**
+ * What a conversation opened with: its first prompt and the title Claude Code
+ * gave it, from the head of the file only. Null before anything is in it or
+ * when it cannot be read.
+ */
+export async function transcriptOpening(file: string): Promise<{ title: string | null; prompt: string | null } | null> {
+  let size
+  try { size = (await stat(file)).size } catch { return null }
+  let lines: string[]
+  try { lines = (await readRange(file, 0, Math.min(size, HEAD_BYTES))).split('\n') } catch { return null }
+  // The line the cut lands in is dropped rather than parsed half-way.
+  if (size > HEAD_BYTES) lines = lines.slice(0, -1)
+  const { title, turns } = parseTranscript(lines)
+  const prompt = turns.find((t) => t.role === 'user')?.text ?? null
+  return title || prompt ? { title, prompt } : null
+}
+
 async function readRange(file: string, start: number, length: number): Promise<string> {
   const fh = await open(file, 'r')
   try {

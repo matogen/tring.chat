@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import path from 'node:path'
 import {
   TASK_COLUMNS,
   type AgentView, type TaskColumn, type TeamDecision, type TeamTask, type TileRef, type Workspace, type WorkspaceRepo,
@@ -35,6 +36,14 @@ export interface DiscoverTile {
   /** The Claude conversation running in it. */
   claude: string | null
   place: TilePlace | null
+  /** What its conversation opened with (transcript head), when read. */
+  opening?: { title: string | null; prompt: string | null } | null
+  /**
+   * The linked worktree whose files its agent has edited most (transcript),
+   * when its own directory is not one: an agent that works on a worktree by
+   * its paths, from the main checkout it was started in, works there.
+   */
+  workedIn?: TilePlace | null
 }
 
 export interface DiscoverProject {
@@ -58,6 +67,8 @@ export interface DiscoverInput {
   projects: DiscoverProject[]
   tickets: TicketInput[]
   stored: Workspace[]
+  /** Workspaces with anything on the board (tasks, comments, decisions, notes). */
+  inUse: ReadonlySet<string>
   /** For workspaces made up on the spot (derived, ticket). */
   now: number
   maxAgents: number
@@ -105,26 +116,64 @@ export function discover(input: DiscoverInput): Found[] {
     out.push({ workspace: { ...w, projectId }, projectName, sessionIds: [...new Set(sessionIds)], stored })
   }
 
-  // Each tab's tiles, by repo and branch. Not a ticket's tab: that is the ticket's workspace.
+  // A tile with the ticket key of a workspace the user or the orchestrator
+  // started joins it, rather than a derived workspace for the same ticket.
+  const joined = new Map<string, string[]>()
+  const homeOf = (projectId: string, ticket: string): Workspace | undefined => input.stored.find((w) =>
+    (w.source === 'team' || w.source === 'manual') && w.ticketKey?.toUpperCase() === ticket &&
+    (w.projectId === projectId || w.projectId === null) && w.phase !== 'done' && w.phase !== 'archived')
+  // A stored derived workspace is found again by its key, once.
+  const taken = new Set<string>()
+  const storedWhere = (f: (w: Workspace) => boolean): Workspace | undefined => {
+    const w = input.stored.find((x) => x.source === 'derived' && !taken.has(x.id) && f(x))
+    if (w) taken.add(w.id)
+    return w
+  }
+
+  // Each tab's tiles, by ticket or linked worktree (spec §3). Not a ticket's tab: that is the ticket's workspace.
   for (const p of input.projects) {
     if (ticketTabs.has(p.id)) continue
-    const groups = new Map<string, { place: TilePlace | null; tiles: DiscoverTile[] }>()
+    const groups = new Map<string, Group>()
     for (const s of p.sessions) {
       if (claimed.has(`${p.id}:${s.slot}`)) continue
-      const key = s.place ? `${s.place.repo}|${s.place.branch ?? ''}` : '|'
-      const g = groups.get(key) ?? { place: s.place, tiles: [] }
-      g.tiles.push(s)
-      groups.set(key, g)
+      const g = groupOf(p.id, s)
+      const home = g.ticket ? homeOf(p.id, g.ticket) : undefined
+      if (home) {
+        if (!home.detached.some((x) => x.projectId === p.id && x.slot === s.slot)) joined.set(home.id, [...joined.get(home.id) ?? [], s.id])
+        continue
+      }
+      const had = groups.get(g.key)
+      if (had) had.tiles.push(s)
+      else groups.set(g.key, g)
     }
-    for (const [key, g] of groups) {
-      const derivedKey = `${p.id}|${key}`
-      const stored = input.stored.find((w) => w.source === 'derived' && w.derivedKey === derivedKey)
-      const name = derivedName(p.name, g.place)
-      const repos = g.place ? [repoOf(g.place)] : []
+    // Its own key first; then a workspace found by the branch-only rule
+    // before, whose branch carries the same ticket key.
+    const found = new Map<Group, Workspace | undefined>()
+    for (const g of groups.values()) found.set(g, storedWhere((w) => w.derivedKey === g.key))
+    for (const g of groups.values()) {
+      if (found.get(g) || !g.ticket) continue
+      found.set(g, storedWhere((w) => ticketKey(oldBranch(w.derivedKey, p.id), true) === g.ticket))
+    }
+    // A tile's own workspace, from before its key was known (its first prompt
+    // is read later) or before it moved into a worktree, goes with it.
+    for (const g of groups.values()) {
+      if (found.get(g) || g.key.startsWith(`${p.id}|@`)) continue
+      for (const s of g.tiles) {
+        const own = storedWhere((w) => w.derivedKey === `${p.id}|@${s.slot}`)
+        if (own) { found.set(g, own); break }
+      }
+    }
+    for (const g of groups.values()) {
+      const stored = found.get(g)
+      const name = groupName(g)
+      const repos = uniqueRepos(g.tiles.map(placeOf).filter((x): x is TilePlace => !!x).map((x) => repoOf(x, g.ticket)))
       const w: Workspace = stored
-        ? { ...stored, name: stored.renamed ? stored.name : name, repos: repos.length ? repos : stored.repos }
+        ? {
+            ...stored, derivedKey: g.key, ticketKey: g.ticket ?? stored.ticketKey,
+            name: stored.renamed ? stored.name : name, repos: repos.length ? repos : stored.repos,
+          }
         : {
-            id: hashId('d', derivedKey), name, projectId: p.id, source: 'derived', derivedKey, ticketId: null, ticketKey: null,
+            id: hashId('d', g.key), name, projectId: p.id, source: 'derived', derivedKey: g.key, ticketId: null, ticketKey: g.ticket,
             brief: '', repos, tiles: [], detached: [], phase: 'active', maxAgents: input.maxAgents, roles: {},
             createdBy: SYSTEM, createdAt: input.now, updatedAt: input.now,
           }
@@ -156,23 +205,103 @@ export function discover(input: DiscoverInput): Found[] {
   }
 
   // Everything else stored: manual and team workspaces, and derived or
-  // ticket ones whose tiles or ticket are gone, kept for their tasks.
+  // ticket ones whose tiles or ticket are gone, kept for their tasks. A
+  // derived one with nothing on it and no tile is not shown: its group is
+  // gone, or was found by a rule no longer used.
   for (const w of input.stored) {
     if (emitted.has(w.id)) continue
-    emit(w, attached(w), true)
+    const tiles = [...attached(w), ...joined.get(w.id) ?? []]
+    if (w.source === 'derived' && !w.renamed && !tiles.length && !input.inUse.has(w.id)) continue
+    emit(w, tiles, true)
   }
   return out
 }
 
-/** `<branch>`, or the repo on its default branch, or the tab's name with no git. */
-function derivedName(tab: string, place: TilePlace | null): string {
-  if (!place) return tab
-  if (place.branch && place.branch !== place.defaultBranch) return place.branch
-  return place.repo
+/** Tiles that share one derived workspace, and why. */
+interface Group {
+  /** `<projectId>|#<ticket>`, `<projectId>|<repo>|<branch>` (a linked worktree's) or `<projectId>|@<slot>`. */
+  key: string
+  ticket: string | null
+  /** The linked worktree they share, when that is what groups them. */
+  linked: TilePlace | null
+  tiles: DiscoverTile[]
 }
 
-function repoOf(p: TilePlace): WorkspaceRepo {
-  return { repo: p.repo, root: p.root, branch: p.branch, worktree: p.worktree, baseBranch: p.defaultBranch }
+/**
+ * Which derived workspace a tile is in. Its ticket key (from its name, its
+ * conversation's title, a linked worktree's branch, its first prompt) first;
+ * else the linked worktree it works in; else a workspace of its own. Never
+ * the branch of a main checkout: a tile started there is not that branch's
+ * work just because the checkout happens to be on it.
+ */
+function groupOf(projectId: string, s: DiscoverTile): Group {
+  const own = placeOf(s)
+  const linked = own?.worktree ? own : null
+  const ticket = ticketKey(s.name) ?? ticketKey(s.opening?.title) ?? ticketKey(linked?.branch, true) ?? ticketKey(s.opening?.prompt)
+  if (ticket) return { key: `${projectId}|#${ticket}`, ticket, linked: null, tiles: [s] }
+  if (linked) {
+    return { key: `${projectId}|${linked.repo}|${linked.branch ?? `@${linked.worktree}`}`, ticket: null, linked, tiles: [s] }
+  }
+  return { key: `${projectId}|@${s.slot}`, ticket: null, linked: null, tiles: [s] }
+}
+
+/** Where a tile works: the linked worktree it is in, else the one it has edited most, else where it is. */
+function placeOf(s: DiscoverTile): TilePlace | null {
+  return s.place?.worktree ? s.place : s.workedIn?.worktree ? s.workedIn : s.place
+}
+
+/** A ticket's: the tile name that carries its key, or a branch that does, or the key. A worktree's branch. A tile's name. */
+function groupName(g: Group): string {
+  if (g.ticket) {
+    return g.tiles.map((s) => s.name).find((n) => ticketKey(n) === g.ticket) ??
+      g.tiles.map((s) => s.place?.branch).find((b) => ticketKey(b, true) === g.ticket) ?? g.ticket
+  }
+  if (g.linked) return g.linked.branch ?? path.basename(g.linked.worktree!)
+  const s = g.tiles[0]!
+  return s.name ?? s.opening?.title ?? `slot ${s.slot}`
+}
+
+/** Shapes of a ticket key that are not one: UTF-8, SHA-256, ISO-8601. */
+const NOT_KEYS = new Set([
+  'AES', 'COVID', 'CSS', 'CVE', 'ECMA', 'ES', 'GMT', 'GPT', 'HTML', 'HTTP', 'IEEE', 'IPV', 'ISO', 'MD', 'PEP', 'RFC', 'RSA', 'SHA',
+  'SSL', 'TLS', 'UTC', 'UTF', 'WCAG',
+])
+
+/**
+ * The first ticket key (`CHV-1234`) in some text, upper-cased. Upper case
+ * only in free text; `anyCase` for a branch (`feature/chv-1234-x`).
+ */
+export function ticketKey(text: string | null | undefined, anyCase = false): string | null {
+  if (!text) return null
+  for (const m of text.matchAll(new RegExp(/\b([A-Z][A-Z0-9]{1,9})-(\d{1,7})\b/.source, anyCase ? 'gi' : 'g'))) {
+    const prefix = m[1]!.toUpperCase()
+    if (!NOT_KEYS.has(prefix)) return `${prefix}-${m[2]}`
+  }
+  return null
+}
+
+/** The branch in a `<projectId>|<repo>|<branch>` key of this tab, as discovery once made for every tile. */
+function oldBranch(key: string | null, projectId: string): string | null {
+  if (!key?.startsWith(`${projectId}|`)) return null
+  const rest = key.slice(projectId.length + 1)
+  if (rest.startsWith('#') || rest.startsWith('@')) return null
+  const bar = rest.indexOf('|')
+  return bar < 0 ? null : rest.slice(bar + 1) || null
+}
+
+/**
+ * A main checkout's branch is shown only when it is this workspace's: the
+ * default branch, or one carrying its ticket key. A linked worktree's always.
+ */
+function repoOf(p: TilePlace, ticket: string | null = null): WorkspaceRepo {
+  const own = !!p.worktree || p.branch === p.defaultBranch || (!!ticket && ticketKey(p.branch, true) === ticket)
+  return { repo: p.repo, root: p.root, branch: own ? p.branch : null, worktree: p.worktree, baseBranch: p.defaultBranch }
+}
+
+function uniqueRepos(repos: WorkspaceRepo[]): WorkspaceRepo[] {
+  const seen = new Map<string, WorkspaceRepo>()
+  for (const r of repos) if (!seen.has(r.worktree ?? r.root)) seen.set(r.worktree ?? r.root, r)
+  return [...seen.values()]
 }
 
 /** The figures on a workspace card: tasks per column, agents, approvals, errors, status. */

@@ -80,10 +80,20 @@ change) so an agent can read it as a file: brief, requirements, plan, decisions,
 
 Input: projects with sessions, each session's git place (`repo`, `branch`, `worktree`) or null, tickets, stored
 workspaces. Output: `WorkspaceView[]`.
-- Each tab is a project. For each tab, tiles are grouped by `repo|branch`; each group not already covered by a
-  stored workspace's `tiles` becomes a `derived` workspace with id `d-<hash(derivedKey)>` and name
-  `<branch>` (or `<repo>` when on the default branch / no git, or the tab name when the tile has no repo).
-  Tiles with no git and no repo group into one "<tab name>" workspace.
+- Each tab is a project. For each tab, each tile not already covered by a stored workspace's `tiles` is grouped
+  into a `derived` workspace with id `d-<hash(derivedKey)>`, by the first that applies:
+  1. Its ticket key (`CHV-1234`): from its name, its conversation's title, its linked worktree's branch, its first
+     prompt (key `<tab>|#<KEY>`; named by the tile name carrying the key, else such a branch, else the key). A
+     `team` or `manual` workspace with that `ticketKey` (not done or archived) takes the tile instead.
+  2. The linked worktree it works in: the one its agent is in, else the one whose files it has edited most (its
+     transcript), so an agent started in a main checkout that edits a worktree by its paths is that worktree's (key
+     `<tab>|<repo>|<branch>`, named after the branch; a detached one by folder).
+  3. Otherwise a workspace of its own (key `<tab>|@<slot>`, named after the tile).
+  A main checkout's branch never groups tiles: tiles merely started in the same checkout are not that branch's work.
+  A tile's own stored workspace (`<tab>|@<slot>`) goes with it when its key or worktree becomes known later (its first
+  prompt is read after it starts), so its tasks are not left behind on a duplicate.
+  A workspace stored under the old `<tab>|<repo>|<branch>` key is taken over by the tiles of the ticket its branch
+  names; a stored derived workspace with no tiles and nothing on the board (and not renamed) is not shown.
 - A stored workspace's `tiles` and `detached` adjust membership. A stored `derived` workspace keeps its tasks
   even when its tiles close (shown with 0 terminals).
 - Each multi-PR ticket is a `ticket` workspace (projectId = ticket tab), its tiles = the ticket tab's tiles.

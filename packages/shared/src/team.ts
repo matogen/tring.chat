@@ -147,7 +147,7 @@ export interface ActivityEvent {
 
 /**
  * Where a workspace came from:
- * - `derived`: tiles of one tab on one repo + branch, found by discovery.
+ * - `derived`: tiles of one tab on one ticket key or one linked worktree, or a single tile, found by discovery.
  * - `ticket`: a multi-PR workflow ticket (read-only mirror of its tab).
  * - `team`: started by the orchestrator agent from a ticket (`start_workspace`).
  * - `manual`: created by the user.
@@ -174,7 +174,10 @@ export interface Workspace {
   /** The tab it belongs to; null when that tab was closed. */
   projectId: string | null
   source: WorkspaceSource
-  /** derived: `<projectId>|<repo>|<branch>`, how discovery finds it again. */
+  /**
+   * derived: `<projectId>|#<ticket key>`, `<projectId>|<repo>|<branch>` (a linked worktree's) or
+   * `<projectId>|@<slot>`, how discovery finds it again.
+   */
   derivedKey: string | null
   ticketId: string | null
   /** The real ticket's key and text it was started from, when it has one. */

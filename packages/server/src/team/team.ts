@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import path from 'node:path'
 import type { InboxAction, InboxItem, ProjectInfo, SessionInfo } from '@tring/shared/protocol'
 import type { Actor, AgentView, TeamState, TileRef, Workspace, WorkspaceGit } from '@tring/shared/team'
 import { asksUser, handBackDelay } from '../hand-back.ts'
@@ -7,6 +8,7 @@ import { agentViews, transcriptModel, type AgentInput } from './agents.ts'
 import { apply as applyOp, MENTION, onUnfinishedWork, type ApplyResult, type BoardOp, type BoardState } from './board.ts'
 import { discover, summarize, type Found, type TicketInput, type TilePlace } from './discover.ts'
 import { teamPlace, workspaceGit, type GitTarget } from './git.ts'
+import { readTranscript, transcriptOpening } from '../transcript.ts'
 import type { TeamStore } from './store.ts'
 
 /**
@@ -72,6 +74,10 @@ export interface TeamDeps {
   orchestratorUp?(): boolean
   place?(dir: string): Promise<TilePlace | null>
   model?(transcript: string): Promise<string | null>
+  /** A conversation's first prompt and title, for its ticket key. */
+  opening?(transcript: string): Promise<{ title: string | null; prompt: string | null } | null>
+  /** The files a conversation has edited, for the worktree its agent really works in. */
+  edits?(transcript: string): Promise<string[]>
   now?(): number
   newId?(): string
   timers?: Timers
@@ -111,6 +117,9 @@ export class Team {
   private readonly looking = new Set<string>()
   private readonly branches = new Map<string, string | null>()
   private readonly models = new Map<string, string | null>()
+  private readonly openings = new Map<string, { title: string | null; prompt: string | null } | null>()
+  /** Per conversation: a directory in the linked worktree it has edited most; null for none. */
+  private readonly worked = new Map<string, string | null>()
   private readonly now: () => number
   private readonly newId: () => string
   private readonly timers: Timers
@@ -364,12 +373,23 @@ export class Team {
         if (s) live.push(s)
         const dir = s?.agentCwd ?? i.cwd
         if (!this.places.has(dir)) void this.lookup(dir, false)
-        return { id: i.id, slot: i.slot, name: i.name, claude: s?.claude?.id ?? null, place: this.places.get(dir) ?? null }
+        if (s?.transcript && !this.openings.has(s.transcript)) void this.readOpening(s.transcript)
+        if (s?.transcript && !this.worked.has(s.transcript)) void this.readWorked(s.transcript)
+        const worked = s?.transcript ? this.worked.get(s.transcript) : null
+        return {
+          id: i.id, slot: i.slot, name: i.name, claude: s?.claude?.id ?? null, place: this.places.get(dir) ?? null,
+          opening: s?.transcript ? this.openings.get(s.transcript) ?? null : null,
+          workedIn: worked ? this.places.get(worked) ?? null : null,
+        }
       }),
     }))
     const settings = this.d.settings()
+    const inUse = new Set([
+      ...board.tasks.map((t) => t.workspaceId), ...board.comments.map((c) => c.workspaceId), ...board.decisions.map((x) => x.workspaceId),
+      ...Object.keys(board.notes).filter((k) => board.notes[k]!.length),
+    ])
     this.found = discover({
-      projects: discoverProjects, tickets: this.d.tickets(), stored: board.workspaces, now: this.now(), maxAgents: settings.maxAgents,
+      projects: discoverProjects, tickets: this.d.tickets(), stored: board.workspaces, inUse, now: this.now(), maxAgents: settings.maxAgents,
     })
     const workspaceOf = new Map<string, Workspace>()
     for (const f of this.found) for (const id of f.sessionIds) if (!workspaceOf.has(id)) workspaceOf.set(id, f.workspace)
@@ -547,6 +567,39 @@ export class Team {
     if (before !== m) this.changed()
   }
 
+  /** A conversation's opening, read until it has a prompt: it never changes after that. */
+  private async readOpening(file: string): Promise<void> {
+    const o = await (this.d.opening ?? transcriptOpening)(file).catch(() => null)
+    const before = this.openings.get(file)
+    this.openings.set(file, o)
+    if (JSON.stringify(before) !== JSON.stringify(o)) this.changed()
+  }
+
+  /**
+   * The linked worktree a conversation has edited most, by the folders of the
+   * files it edited (the busiest few looked up). Only a linked worktree
+   * counts: a main checkout's branch never groups tiles (discover.ts).
+   */
+  private async readWorked(file: string): Promise<void> {
+    const files = await (this.d.edits ?? editedFiles)(file).catch(() => [])
+    const perDir = new Map<string, number>()
+    for (const f of files) if (path.isAbsolute(f)) perDir.set(path.dirname(f), (perDir.get(path.dirname(f)) ?? 0) + 1)
+    const dirs = [...perDir].sort((a, b) => b[1] - a[1]).slice(0, 5)
+    await Promise.all(dirs.map(([dir]) => this.lookup(dir, false)))
+    const perTree = new Map<string, { dir: string; n: number }>()
+    for (const [dir, n] of dirs) {
+      const tree = this.places.get(dir)?.worktree
+      if (!tree) continue
+      const t = perTree.get(tree) ?? { dir, n: 0 }
+      t.n += n
+      perTree.set(tree, t)
+    }
+    const best = [...perTree.values()].sort((a, b) => b.n - a.n)[0]?.dir ?? null
+    const before = this.worked.get(file)
+    this.worked.set(file, best)
+    if (before !== best) this.changed()
+  }
+
   /** Every tile's place read again; a tile whose branch moved since the last read says so in its workspace. */
   async refreshGit(): Promise<void> {
     if (!this.enabled) return
@@ -557,6 +610,8 @@ export class Team {
     await Promise.all(dirs.map((dir) => this.lookup(dir, true)))
     for (const s of sessions) {
       if (s.transcript) void this.readModel(s.transcript)
+      if (s.transcript && !this.openings.get(s.transcript)?.prompt) void this.readOpening(s.transcript)
+      if (s.transcript && !this.places.get(s.agentCwd ?? s.cwd)?.worktree) void this.readWorked(s.transcript)
       const p = this.places.get(s.agentCwd ?? s.cwd)
       const branch = p ? `${p.repo}|${p.branch ?? ''}` : null
       const before = this.branches.get(s.id)
@@ -573,6 +628,11 @@ export class Team {
     // Tiles that are gone.
     for (const id of [...this.branches.keys()]) if (!sessions.some((s) => s.id === id)) this.branches.delete(id)
   }
+}
+
+/** The files a conversation has edited (Edit, Write and the like), from its transcript. */
+async function editedFiles(file: string): Promise<string[]> {
+  return (await readTranscript(file))?.turns.flatMap((t) => t.files ?? []) ?? []
 }
 
 /** The one state sent when the setting is switched off. */

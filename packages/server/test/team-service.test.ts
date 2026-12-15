@@ -43,10 +43,13 @@ async function rig(on = true) {
   const settings = { superOrchestrator: on, maxAgents: 4 }
   const sessions = new Map<string, TeamSession>([['s1', sessionOf('s1', 0)], ['s2', sessionOf('s2', 1)]])
   const places = new Map<string, TilePlace | null>([
-    ['/src/s1', { repo: 'shop', root: '/src/shop', branch: 'fix/1', worktree: null, defaultBranch: 'trunk' }],
-    ['/src/s2', { repo: 'shop', root: '/src/shop', branch: 'fix/1', worktree: null, defaultBranch: 'trunk' }],
+    // Both in the one linked worktree of fix/1: one derived workspace.
+    ['/src/s1', { repo: 'shop', root: '/src/shop', branch: 'fix/1', worktree: '/src/shop.worktrees/fix-1', defaultBranch: 'trunk' }],
+    ['/src/s2', { repo: 'shop', root: '/src/shop', branch: 'fix/1', worktree: '/src/shop.worktrees/fix-1', defaultBranch: 'trunk' }],
   ])
   const projects = (): ProjectInfo[] => [{ id: 'p1', name: 'Alpha', root: '/src', sessions: [...sessions.values()].map((s) => s.info()) }]
+  /** The files each transcript has edited. */
+  const edited = new Map<string, string[]>()
   const inbox = new Inbox(() => 1, () => 'card')
   const sent: TeamState[] = []
   const delivered: Delivery[] = []
@@ -55,7 +58,8 @@ async function rig(on = true) {
   const team = new Team({
     store, settings: () => settings, projects, session: (x) => sessions.get(x), inbox, tickets: () => [],
     broadcast: (s) => sent.push(s), deliver: { enqueue: (d) => delivered.push(d) },
-    place: async (d) => places.get(d) ?? null, model: async () => null,
+    place: async (d) => places.get(d) ?? null, model: async () => null, opening: async () => null,
+    edits: async (t) => edited.get(t) ?? [],
     now: () => 1000 + id, newId: () => `id${++id}`, timers,
   })
   /** Lets the background git and model reads land, then runs the debounce. */
@@ -64,7 +68,7 @@ async function rig(on = true) {
   }
   // As start() does, without the git interval.
   team.changed()
-  return { team, store, settings, sessions, places, inbox, sent, delivered, settle }
+  return { team, store, settings, sessions, places, edited, inbox, sent, delivered, settle }
 }
 
 describe('Team service: off means off', () => {
@@ -122,6 +126,24 @@ describe('Team service: live state', () => {
     r.team.changed()
     await r.settle()
     expect(r.sent.length).toBe(n)
+  })
+
+  it('groups a tile by the linked worktree its agent edits, not the main checkout it started in', async () => {
+    const r = await rig()
+    const main: TilePlace = { repo: 'shop', root: '/src/shop', branch: 'hotfix/CHV-2844-logging', worktree: null, defaultBranch: 'trunk' }
+    r.places.set('/src/s1', main)
+    r.places.set('/src/s2', main)
+    r.places.set('/src/shop-review/src', { repo: 'shop', root: '/src/shop', branch: 'review/reporting', worktree: '/src/shop-review', defaultBranch: 'trunk' })
+    r.sessions.get('s1')!.transcript = '/t/s1.jsonl'
+    r.sessions.get('s2')!.transcript = '/t/s2.jsonl'
+    r.edited.set('/t/s1.jsonl', ['/src/shop-review/src/a.ts', '/src/shop-review/src/b.ts', 'relative.ts'])
+    r.team.changed()
+    await r.settle()
+    await r.team.refreshGit()
+    await r.settle()
+    const ws = r.sent.at(-1)!.workspaces
+    expect(ws.map((w) => [w.name, w.sessionIds])).toEqual([['review/reporting', ['s1']], ['tile1', ['s2']]])
+    expect(ws.some((w) => w.name.includes('CHV-2844'))).toBe(false)
   })
 
   it('an op on a derived workspace stores it and rebroadcasts the board', async () => {
@@ -239,7 +261,7 @@ describe('Team service: live state', () => {
     r.team.onHook('s1', 'PostToolUse', { tool_name: 'Bash', tool_input: { command: 'git status' } })
     expect(r.store.get().activity[0]!.kind).toBe('commit')
     await r.team.refreshGit()
-    r.places.set('/src/s1', { repo: 'shop', root: '/src/shop', branch: 'fix/2', worktree: null, defaultBranch: 'trunk' })
+    r.places.set('/src/s1', { repo: 'shop', root: '/src/shop', branch: 'fix/2', worktree: '/src/shop.worktrees/fix-1', defaultBranch: 'trunk' })
     await r.team.refreshGit()
     expect(r.store.get().activity[0]).toMatchObject({ kind: 'branch-changed', workspaceId: ws, text: 'tile0 moved from fix/1 to fix/2' })
   })

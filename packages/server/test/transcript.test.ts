@@ -2,7 +2,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { findTranscript, parseTranscript, readTranscript } from '../src/transcript.ts'
+import { findTranscript, parseTranscript, readTranscript, transcriptOpening } from '../src/transcript.ts'
 
 /** Lines shaped like Claude Code's own transcript, trimmed to what is read. */
 const line = (o: object): string => JSON.stringify(o)
@@ -89,5 +89,14 @@ describe('reading transcripts from disk', () => {
 
   it('is null for a missing file', async () => {
     expect(await readTranscript(path.join(dir, 'nope.jsonl'))).toBeNull()
+    expect(await transcriptOpening(path.join(dir, 'nope.jsonl'))).toBeNull()
+  })
+
+  it('reads what a conversation opened with: its first prompt and title', async () => {
+    const file = path.join(dir, 'opening.jsonl')
+    writeFileSync(file, LINES.join('\n') + '\n')
+    expect(await transcriptOpening(file)).toEqual({ title: 'Reporting box colour', prompt: 'Make the reporting box green' })
+    writeFileSync(file, LINES[0] + '\n')
+    expect(await transcriptOpening(file)).toBeNull()
   })
 })
