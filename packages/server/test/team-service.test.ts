@@ -50,6 +50,8 @@ async function rig(on = true) {
   const projects = (): ProjectInfo[] => [{ id: 'p1', name: 'Alpha', root: '/src', sessions: [...sessions.values()].map((s) => s.info()) }]
   /** The files each transcript has edited. */
   const edited = new Map<string, string[]>()
+  /** How often a transcript's edits were read. */
+  const reads = { edits: 0 }
   const inbox = new Inbox(() => 1, () => 'card')
   const sent: TeamState[] = []
   const delivered: Delivery[] = []
@@ -59,7 +61,7 @@ async function rig(on = true) {
     store, settings: () => settings, projects, session: (x) => sessions.get(x), inbox, tickets: () => [],
     broadcast: (s) => sent.push(s), deliver: { enqueue: (d) => delivered.push(d) },
     place: async (d) => places.get(d) ?? null, model: async () => null, opening: async () => null,
-    edits: async (t) => edited.get(t) ?? [],
+    edits: async (t) => { reads.edits++; return edited.get(t) ?? [] },
     now: () => 1000 + id, newId: () => `id${++id}`, timers,
   })
   /** Lets the background git and model reads land, then runs the debounce. */
@@ -68,7 +70,7 @@ async function rig(on = true) {
   }
   // As start() does, without the git interval.
   team.changed()
-  return { team, store, settings, sessions, places, edited, inbox, sent, delivered, settle }
+  return { team, store, settings, sessions, places, edited, reads, inbox, sent, delivered, settle }
 }
 
 describe('Team service: off means off', () => {
@@ -144,6 +146,32 @@ describe('Team service: live state', () => {
     const ws = r.sent.at(-1)!.workspaces
     expect(ws.map((w) => [w.name, w.sessionIds])).toEqual([['review/reporting', ['s1']], ['tile1', ['s2']]])
     expect(ws.some((w) => w.name.includes('CHV-2844'))).toBe(false)
+  })
+
+  it('takes edits from the Edit/Write hooks and reads a transcript once, however often git is refreshed', async () => {
+    const r = await rig()
+    const main: TilePlace = { repo: 'shop', root: '/src/shop', branch: 'trunk', worktree: null, defaultBranch: 'trunk' }
+    r.places.set('/src/s1', main)
+    r.places.set('/src/s2', main)
+    r.places.set('/src/shop/app', main)
+    r.places.set('/src/shop-review/src', { repo: 'shop', root: '/src/shop', branch: 'review/reporting', worktree: '/src/shop-review', defaultBranch: 'trunk' })
+    r.sessions.get('s1')!.transcript = '/t/s1.jsonl'
+    // Forty edits in its main checkout, one in someone's worktree: not that worktree's.
+    r.edited.set('/t/s1.jsonl', [...Array.from({ length: 40 }, (_, i) => `/src/shop/app/f${i}.ts`), '/src/shop-review/src/a.ts'])
+    const names = (): string[][] => r.sent.at(-1)!.workspaces.map((w) => w.sessionIds)
+    r.team.changed()
+    await r.settle()
+    for (let i = 0; i < 3; i++) { await r.team.refreshGit(); await r.settle() }
+    expect(names()).toEqual([['s1'], ['s2']])
+    expect(r.sent.at(-1)!.workspaces.some((w) => w.name === 'review/reporting')).toBe(false)
+    expect(r.reads.edits).toBe(1)
+    // Then it works in the worktree, by its hooks: past half of its edits, it is that worktree's.
+    for (let i = 0; i < 45; i++) {
+      r.team.onHook('s1', 'PostToolUse', { tool_name: i % 2 ? 'Write' : 'Edit', tool_input: { file_path: `/src/shop-review/src/g${i}.ts` } })
+    }
+    await r.settle()
+    expect(r.sent.at(-1)!.workspaces.find((w) => w.sessionIds.includes('s1'))!.name).toBe('review/reporting')
+    expect(r.reads.edits).toBe(1)
   })
 
   it('an op on a derived workspace stores it and rebroadcasts the board', async () => {

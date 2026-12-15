@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import type { AgentView, TeamDecision, TeamTask, Workspace } from '@tring/shared/team'
 import {
-  discover, hashId, summarize, type DiscoverInput, type DiscoverProject, type TicketInput, type TilePlace,
+  discover, hashId, subjectKey, summarize, type DiscoverInput, type DiscoverProject, type TicketInput, type TilePlace,
 } from '../src/team/discover.ts'
 
 const SYS = { kind: 'system' as const, label: 'tring' }
@@ -84,6 +84,32 @@ describe('discover', () => {
     expect(out[0]!.workspace).toMatchObject({ name: 'CHV-1234 API', ticketKey: 'CHV-1234' })
     // The default branch and the worktree's branch are shown; another main checkout branch is not.
     expect(out[0]!.workspace.repos.map((r) => r.branch)).toEqual(['trunk', 'feature/chv-1234-ui'])
+  })
+
+  it('a key a prompt or title only mentions in passing does not group: the Geofence question stays its own', () => {
+    const main = place('cypherview.reporting-1', 'hotfix/CHV-2844-add-logging-for-no-data')
+    const brief = 'You are the developer on T3 in the tring workspace "tring tile reliability".\n' +
+      'BUG 1: a derived workspace "hotfix/CHV-2844-add-logging-for-no-data" held "CHV-3516 Reporting review"…'
+    const out = discover(input([{ id: 'cv', name: 'CYPHERVIEW', sessions: [
+      tile('log', 0, main, 'CHV-2844 logging'),
+      { ...tile('geo', 1, main), opening: { title: null, prompt: 'What changed in the geofence history since CHV-2844 merged?' } },
+      { ...tile('t', 2, main), opening: { title: 'Geofence history after CHV-2844 landed', prompt: null } },
+      { ...tile('team', 3, main), opening: { title: null, prompt: brief } },
+    ] }]))
+    expect(out.map((f) => f.sessionIds)).toEqual([['log'], ['geo'], ['t'], ['team']])
+    expect(out.filter((f) => f.workspace.ticketKey === 'CHV-2844').map((f) => f.sessionIds)).toEqual([['log']])
+  })
+
+  it('subjectKey: the key a first line is about, not an aside', () => {
+    expect(subjectKey('CHV-3516: review the reporting PR')).toBe('CHV-3516')
+    expect(subjectKey('Fix CHV-41: the export times out')).toBe('CHV-41')
+    expect(subjectKey('Please look at CHV-1234 and fix UTF-8 handling')).toBe('CHV-1234')
+    expect(subjectKey('Port CHV-77 like CHV-12 did')).toBe('CHV-77')
+    expect(subjectKey('Regression since CHV-12; fix it under CHV-90')).toBe('CHV-90')
+    expect(subjectKey('Is the bug back now CHV-5 merged?')).toBeNull()
+    expect(subjectKey('Read RFC-7231 and SHA-256 notes')).toBeNull()
+    expect(subjectKey('Plan the sprint\nCHV-1, CHV-2 and CHV-3 are in it')).toBeNull()
+    expect(subjectKey(null)).toBeNull()
   })
 
   it('a tile\'s own name beats its worktree branch; a key-less worktree groups by branch, or by folder when detached', () => {

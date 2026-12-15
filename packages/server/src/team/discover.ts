@@ -237,7 +237,7 @@ interface Group {
 function groupOf(projectId: string, s: DiscoverTile): Group {
   const own = placeOf(s)
   const linked = own?.worktree ? own : null
-  const ticket = ticketKey(s.name) ?? ticketKey(s.opening?.title) ?? ticketKey(linked?.branch, true) ?? ticketKey(s.opening?.prompt)
+  const ticket = ticketKey(s.name) ?? subjectKey(s.opening?.title) ?? ticketKey(linked?.branch, true) ?? subjectKey(s.opening?.prompt)
   if (ticket) return { key: `${projectId}|#${ticket}`, ticket, linked: null, tiles: [s] }
   if (linked) {
     return { key: `${projectId}|${linked.repo}|${linked.branch ?? `@${linked.worktree}`}`, ticket: null, linked, tiles: [s] }
@@ -276,6 +276,29 @@ export function ticketKey(text: string | null | undefined, anyCase = false): str
   for (const m of text.matchAll(new RegExp(/\b([A-Z][A-Z0-9]{1,9})-(\d{1,7})\b/.source, anyCase ? 'gi' : 'g'))) {
     const prefix = m[1]!.toUpperCase()
     if (!NOT_KEYS.has(prefix)) return `${prefix}-${m[2]}`
+  }
+  return null
+}
+
+/** Said of a key that is a point in time or a comparison, not the work: "since CHV-2844", "like CHV-12". */
+const ASIDE_BEFORE = /\b(?:since|after|before|until|till|than|like|unlike|vs|versus|from|besides|except)\W*$/i
+/** ...or that is over already: "CHV-2844 merged", "when CHV-9 shipped". */
+const ASIDE_AFTER = /^\W*(?:merged|landed|shipped|went|was|were|got|is merged|has merged|has landed)\b/i
+
+/**
+ * The ticket key a prompt or a conversation title is about, not one it
+ * mentions in passing: the first on its first line that is not an aside.
+ * "What changed in the geofence history since CHV-2844 merged?" is about the
+ * geofence history; an orchestrator's brief quotes its keys further down.
+ */
+export function subjectKey(text: string | null | undefined): string | null {
+  const line = text?.trimStart().split(/\r?\n/)[0]?.slice(0, 200)
+  if (!line) return null
+  for (const m of line.matchAll(/\b[A-Z][A-Z0-9]{1,9}-\d{1,7}\b/g)) {
+    const key = ticketKey(m[0])
+    if (!key) continue
+    if (ASIDE_BEFORE.test(line.slice(0, m.index)) || ASIDE_AFTER.test(line.slice(m.index + m[0].length))) continue
+    return key
   }
   return null
 }

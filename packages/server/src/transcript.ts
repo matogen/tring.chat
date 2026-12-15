@@ -40,7 +40,7 @@ export interface Transcript {
  */
 const SYSTEM_TAG = /^<(command-|local-command-|task-notification|system-reminder|user-prompt-submit-hook)/
 
-const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit'])
+export const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit'])
 const READ_TOOLS = new Set(['Read', 'Grep', 'Glob', 'LS', 'NotebookRead'])
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell'])
 /** Per turn, so one long turn cannot swamp the rest. */
