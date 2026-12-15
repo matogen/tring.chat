@@ -368,6 +368,15 @@ describe('a Stop tells parking whether the agent is paused on its own work (Bug 
     expect(seen.paused).toEqual([true, true, true, true, true, false, false])
   })
 
+  it('a new or ended Claude Code in the tile clears it: the old process work is not the new one', async () => {
+    const { seen, go } = tracked()
+    await go('Stop', stop('Building.', { background_tasks: [shell('npm run build')] }))
+    await go('SessionEnd', { reason: 'other' })
+    await go('Stop', stop('Building.', { background_tasks: [shell('npm run build')] }))
+    await go('SessionStart', { session_id: 'b2c3d4e5-0000-4000-8000-000000000000', source: 'resume' })
+    expect(seen.paused).toEqual([true, false, true, false])
+  })
+
   it('every hook counts as hearing from the agent', async () => {
     const { seen, go } = tracked()
     await go('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'npm run build' } })

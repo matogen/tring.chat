@@ -8,6 +8,7 @@ import { inputKind } from '@tring/shared/input'
 import { ActivityTracker, DEFAULT_IDLE_MS } from '@tring/shared/status'
 import { DEFAULT_SCROLLBACK, type ScreenSnapshot, type SessionInfo } from '@tring/shared/protocol'
 import { snapshot } from './snapshot.ts'
+import { Pulse } from './parking.ts'
 import { useModernWidths } from './widths.ts'
 import { commandArgs, defaultShell, interactiveArgs, isShellPrompt, shQuote, usesPosixCd } from './shell.ts'
 
@@ -179,12 +180,14 @@ export class Session {
   /** When it was last brought back, typed into or looked at: parking counts idle from here too. */
   wokeAt = 0
   /**
-   * When its PTY last printed or its agent last sent a hook. The tracker's
-   * `done` does not go back to busy on output, so an agent a Stop hook sent
-   * back to work (a ralph loop) is `done` for as long as it works: parking
-   * counts idle from here too.
+   * When its PTY last printed sustained output (parking.ts Pulse: not a
+   * status-line repaint) or its agent last sent a hook. The tracker's `done`
+   * does not go back to busy on output, so an agent a Stop hook sent back to
+   * work (a ralph loop) is `done` for as long as it works: parking counts idle
+   * from here too.
    */
   heardAt = 0
+  private readonly pulse = new Pulse()
   /** Its agent's last Stop left work in flight that wakes it again (hand-back.ts pendingWork): never parked. */
   pausedOnWork = false
   /** Brought back, and its Claude Code has not reported in yet: what waits to be typed until it has. */
@@ -291,7 +294,7 @@ export class Session {
     })
 
     this.pty.onData((chunk) => {
-      this.heardAt = Date.now()
+      if (this.pulse.feed(Buffer.byteLength(chunk), Date.now())) this.heardAt = Date.now()
       this.signal((t, now) => t.output(Buffer.byteLength(chunk), now))
       this.term.write(chunk)
       this.onData?.(chunk)

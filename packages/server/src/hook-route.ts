@@ -146,10 +146,13 @@ export function routeHook(req: HookRequest): Promise<Record<string, unknown> | n
     // New, resumed, after /clear or a compaction: whichever, it is now the
     // conversation this tile would reopen.
     case 'SessionStart':
+      // A new Claude Code here: work the last one left in flight is not its.
+      session.paused?.(false)
       if (payload.session_id) session.setClaude({ id: payload.session_id, cwd: payload.cwd ?? '' })
       return Promise.resolve(null)
 
     case 'SessionEnd':
+      session.paused?.(false)
       if (payload.reason && USER_ENDED.has(payload.reason)) session.setClaude(null)
       return Promise.resolve(null)
 

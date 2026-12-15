@@ -42,7 +42,8 @@ export function workflowControls(s: WorkflowSettings): WorkflowControl[] {
   out.push(now({
     key: 'parkIdleMinutes', kind: 'slider', value: s.parkIdleMinutes, min: 0, max: MAX_PARK_MINUTES, label: 'Park idle Claude tiles after (minutes)',
     hint: 'An idle Claude Code tile nobody is looking at is ended after this long to free memory (about half a gigabyte each). ' +
-      'Looking at it, typing into it, or the orchestrator sending it a prompt brings it back in the same conversation. 0 never parks.',
+      'Looking at it, typing into it, or the orchestrator sending it a prompt brings it back in the same conversation. ' +
+      'A tile still at work, or waiting on its own background work (a build, a wakeup, a dev server it left running), is never parked. 0 never parks.',
   }))
   out.push(now({
     key: 'parkAwayMinutes', kind: 'slider', value: s.parkAwayMinutes, min: 0, max: MAX_PARK_MINUTES, label: 'Park idle Claude tiles on other tabs after (minutes)',

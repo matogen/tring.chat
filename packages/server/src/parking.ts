@@ -14,7 +14,30 @@
  * stay, and so does the conversation on disk (Session.unpark: --resume).
  */
 
+import { BURST_GAP_MS, SUSTAINED_BYTES, SUSTAINED_MS } from '@tring/shared/status'
 import { claudeUnder, type Proc } from './workflow/reaper.ts'
+
+/**
+ * Whether a tile's output is the agent at work (ParkableSession.heardAt), by
+ * the tracker's own rule for busy: output kept up for SUSTAINED_MS, or
+ * SUSTAINED_BYTES inside one burst. A status line, title or clock an idle
+ * Claude Code repaints now and then is a few bytes with gaps between, so it
+ * does not keep an idle tile from being parked; a working agent's spinner does.
+ */
+export class Pulse {
+  private start: number | null = null
+  private last: number | null = null
+  private bytes = 0
+
+  /** True when this chunk makes the output sustained. */
+  feed(bytes: number, now: number): boolean {
+    if (this.last !== null && now - this.last > BURST_GAP_MS) { this.start = null; this.bytes = 0 }
+    this.last = now
+    if (this.start === null) this.start = now
+    this.bytes += bytes
+    return now - this.start >= SUSTAINED_MS || this.bytes >= SUSTAINED_BYTES
+  }
+}
 
 export interface ParkableSession {
   id: string
@@ -32,15 +55,17 @@ export interface ParkableSession {
    */
   wokeAt: number
   /**
-   * When its PTY last printed or its agent last sent a hook. `done` stays
-   * `done` while an agent a Stop hook sent back to work (a ralph loop) carries
-   * on, so idle counts from here too.
+   * When its PTY last printed sustained output (Pulse) or its agent last sent
+   * a hook. `done` stays `done` while an agent a Stop hook sent back to work
+   * (a ralph loop) carries on, so idle counts from here too.
    */
   heardAt: number
   /**
    * Its agent's last Stop left a background shell, Monitor, subagent or wakeup
    * in flight, which wakes it again: paused, not idle, however long the work
-   * takes. Parking it would kill that work.
+   * takes. Parking it would kill that work. A shell that never exits (a dev
+   * server, a watcher) so keeps its tile from being parked for as long as it
+   * runs, by design: ending the agent would end the server too.
    */
   pausedOnWork: boolean
   agentUp(): boolean

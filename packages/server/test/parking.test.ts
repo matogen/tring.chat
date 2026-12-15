@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { Parker, type ParkableSession } from '../src/parking.ts'
+import { Parker, Pulse, type ParkableSession } from '../src/parking.ts'
 import { claudeUnder } from '../src/workflow/reaper.ts'
 
 const MIN = 60_000
@@ -191,5 +191,23 @@ describe('finding Claude Code under a tile\'s shell', () => {
     const npm = [{ pid: 10, ppid: 1, started: 'a', name: 'bash' }, { pid: 11, ppid: 10, started: 'b', name: 'conhost.exe' }, { pid: 14, ppid: 10, started: 'c', name: 'node.exe' }]
     expect(claudeUnder(npm, 10)).toBe(14)
     expect(claudeUnder([{ pid: 10, ppid: 1, started: 'a', name: 'cmd.exe' }], 10)).toBeNull()
+  })
+})
+
+describe('what counts as hearing from a tile (Pulse): sustained output, not a repaint now and then', () => {
+  it('a status line, title or clock an idle Claude Code repaints on a timer never counts', () => {
+    const p = new Pulse()
+    // 120 bytes every 5 s for an hour: each a burst of its own, far under the threshold.
+    for (let t = 0; t < 60 * MIN; t += 5_000) expect(p.feed(120, t)).toBe(false)
+  })
+
+  it('the spinner of a working agent (small chunks kept up) counts once it has gone on for the sustained time', () => {
+    const p = new Pulse()
+    const heard = [0, 100, 400, 800, 1200, 1500, 1600].map((t) => p.feed(40, t))
+    expect(heard).toEqual([false, false, false, false, false, true, true])
+  })
+
+  it('a big burst counts at once', () => {
+    expect(new Pulse().feed(4096, 0)).toBe(true)
   })
 })
