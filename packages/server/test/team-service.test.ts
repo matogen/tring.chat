@@ -148,6 +148,28 @@ describe('Team service: live state', () => {
     expect(ws.some((w) => w.name.includes('CHV-2844'))).toBe(false)
   })
 
+  it('a worktree whose edits spread over many folders still holds the majority, and a seed does not count a hook edit twice', async () => {
+    const r = await rig()
+    const main: TilePlace = { repo: 'shop', root: '/src/shop', branch: 'trunk', worktree: null, defaultBranch: 'trunk' }
+    const wt: TilePlace = { repo: 'shop', root: '/src/shop', branch: 'feature/pay', worktree: '/src/shop-pay', defaultBranch: 'trunk' }
+    for (const id of ['s1', 's2']) r.places.set(`/src/${id}`, main)
+    r.places.set('/src/shop/app', main)
+    // Twenty edits over ten folders of the worktree, two each.
+    for (let i = 0; i < 10; i++) r.places.set(`/src/shop-pay/m${i}`, wt)
+    r.sessions.get('s1')!.transcript = '/t/s1.jsonl'
+    r.edited.set('/t/s1.jsonl', Array.from({ length: 20 }, (_, i) => `/src/shop-pay/m${i % 10}/f${i}.ts`))
+    // s2: one hook edit in the worktree, then a seed that has the same edit and one in its main checkout.
+    r.sessions.get('s2')!.transcript = '/t/s2.jsonl'
+    r.edited.set('/t/s2.jsonl', ['/src/shop-pay/m0/same.ts', '/src/shop/app/x.ts'])
+    r.team.onHook('s2', 'PostToolUse', { tool_name: 'Edit', tool_input: { file_path: '/src/shop-pay/m0/same.ts' } })
+    for (let i = 0; i < 3; i++) { await r.settle(); await r.team.refreshGit() }
+    await r.settle()
+    const ws = r.sent.at(-1)!.workspaces
+    expect(ws.find((w) => w.sessionIds.includes('s1'))!.name).toBe('feature/pay')
+    // One edit each side: no majority, so not the worktree's.
+    expect(ws.find((w) => w.sessionIds.includes('s2'))!.name).toBe('tile1')
+  })
+
   it('takes edits from the Edit/Write hooks and reads a transcript once, however often git is refreshed', async () => {
     const r = await rig()
     const main: TilePlace = { repo: 'shop', root: '/src/shop', branch: 'trunk', worktree: null, defaultBranch: 'trunk' }

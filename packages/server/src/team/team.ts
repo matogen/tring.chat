@@ -401,7 +401,7 @@ export class Team {
         const dir = s?.agentCwd ?? i.cwd
         if (!this.places.has(dir)) void this.lookup(dir, false)
         if (s?.transcript && !this.openings.has(s.transcript)) void this.readOpening(s.transcript)
-        if (s?.transcript && !this.seeded.has(s.transcript)) void this.seedEdits(s.id, s.transcript)
+        if (s?.transcript && !this.seeded.has(`${s.id}|${s.transcript}`)) void this.seedEdits(s.id, s.transcript)
         return {
           id: i.id, slot: i.slot, name: i.name, claude: s?.claude?.id ?? null, place: this.places.get(dir) ?? null,
           opening: s?.transcript ? this.openings.get(s.transcript) ?? null : null,
@@ -646,12 +646,21 @@ export class Team {
     this.edited.set(sessionId, per)
   }
 
-  /** What a conversation edited before tring saw its hooks (a restart, a resume): read once. */
+  /**
+   * What a conversation edited before tring saw its hooks (a restart, a
+   * resume, a tile that took it over): read once per tile and conversation.
+   * Merged by the larger count per folder: an edit its hooks counted before
+   * the read is in the transcript too, and is not counted twice.
+   */
   private async seedEdits(sessionId: string, file: string): Promise<void> {
-    this.seeded.add(file)
+    this.seeded.add(`${sessionId}|${file}`)
     const files = await (this.d.edits ?? editedFiles)(file).catch(() => [])
     if (!files.length) return
-    this.countEdits(sessionId, files)
+    const seed = new Map<string, number>()
+    for (const f of files) if (path.isAbsolute(f)) seed.set(path.dirname(f), (seed.get(path.dirname(f)) ?? 0) + 1)
+    const per = this.edited.get(sessionId) ?? new Map<string, number>()
+    for (const [dir, n] of seed) if (per.has(dir) || per.size < MAX_EDIT_DIRS) per.set(dir, Math.max(per.get(dir) ?? 0, n))
+    this.edited.set(sessionId, per)
     this.changed()
   }
 
@@ -659,17 +668,22 @@ export class Team {
    * The linked worktree its agent works in by its edits: the one holding more
    * than half of them, so a stray edit in someone's worktree does not move a
    * tile that works in its main checkout. Only a linked worktree counts: a
-   * main checkout's branch never groups tiles (discover.ts). Folders not
-   * placed yet are looked up, and the next state has them.
+   * main checkout's branch never groups tiles (discover.ts). Every folder
+   * counts, by its place; those not placed yet are looked up (a few at a
+   * time, busiest first) and counted once they are.
    */
   private workedIn(sessionId: string): TilePlace | null {
     const per = this.edited.get(sessionId)
     if (!per?.size) return null
     let total = 0
-    for (const n of per.values()) total += n
+    let asked = 0
     const perTree = new Map<string, { place: TilePlace; n: number }>()
-    for (const [dir, n] of [...per].sort((a, b) => b[1] - a[1]).slice(0, 5)) {
-      if (!this.places.has(dir)) { void this.lookup(dir, false); continue }
+    for (const [dir, n] of [...per].sort((a, b) => b[1] - a[1])) {
+      if (!this.places.has(dir)) {
+        if (asked++ < LOOKUPS_AT_ONCE) void this.lookup(dir, false)
+        continue
+      }
+      total += n
       const place = this.places.get(dir)
       if (!place?.worktree) continue
       const t = perTree.get(place.worktree) ?? { place, n: 0 }
@@ -712,6 +726,8 @@ export class Team {
 
 /** Folders counted per tile; more than an agent really works in. */
 const MAX_EDIT_DIRS = 200
+/** Folders a tile's workedIn looks up at once, of those not placed yet. */
+const LOOKUPS_AT_ONCE = 10
 
 /** The files a conversation has edited (Edit, Write and the like), from its transcript. */
 async function editedFiles(file: string): Promise<string[]> {
