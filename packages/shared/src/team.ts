@@ -244,8 +244,13 @@ export interface WorkspaceView extends Workspace {
   /** Open permission / question / decision cards of its agents. */
   approvals: number
   errors: number
-  /** Most urgent reported state of its agents. */
-  status: 'working' | 'waiting' | 'idle' | 'error' | 'empty'
+  /**
+   * Most urgent reported state of its agents. `waiting` (on you) only for an
+   * open permission prompt, question, decision or plan approval; `review`: none
+   * at work and tasks wait in review; `ready`: none at work, the backlog has
+   * unassigned tasks.
+   */
+  status: 'working' | 'waiting' | 'review' | 'ready' | 'idle' | 'error' | 'empty'
 }
 
 /** The whole board, broadcast as `team` on every change while the setting is on. */

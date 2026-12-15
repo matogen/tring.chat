@@ -138,4 +138,16 @@ describe('summarize', () => {
     expect(summarize([found([])], [], [], [])[0]!.status).toBe('empty')
     expect(summarize([found([], { phase: 'awaiting-approval' })], [], [], [])[0]!.approvals).toBe(1)
   })
+
+  it('is not "waiting on you" when its agents only sit idle with tasks in review, or left a "finished" card', () => {
+    const t = (column: TeamTask['column'], assigned = false) => ({ workspaceId: 'w1', column, assignee: assigned ? {} : null }) as TeamTask
+    const idle = [agent('a', { waiting: 'reply', taskIds: ['T1'] }), agent('b', { waiting: 'reply', taskIds: ['T3'] })]
+    const board = [t('review', true), t('review', true), ...Array.from({ length: 5 }, () => t('backlog'))]
+    expect(summarize([found(['a', 'b'])], board, [], idle)[0]).toMatchObject({ status: 'review', approvals: 0 })
+    expect(summarize([found(['a'])], [t('backlog'), t('done', true)], [], [agent('a')])[0]!.status).toBe('ready')
+    expect(summarize([found(['a'])], [t('backlog', true)], [], [agent('a')])[0]!.status).toBe('idle')
+    // What really needs you still wins.
+    expect(summarize([found(['a', 'b'])], board, [], [idle[0]!, agent('b', { waiting: 'permission' })])[0]!.status).toBe('waiting')
+    expect(summarize([found(['a'])], board, [{ workspaceId: 'w1', status: 'open' } as TeamDecision], [agent('a')])[0]!.status).toBe('waiting')
+  })
 })

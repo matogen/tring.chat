@@ -188,10 +188,17 @@ export function summarize(
     const approvals = asking.size + decisions.filter((x) => x.workspaceId === w.id && x.status === 'open').length +
       (w.phase === 'awaiting-approval' ? 1 : 0)
     const errors = mine.filter((a) => a.error).length
+    // Waiting on you only for what really needs you: a permission prompt, a
+    // question, a decision, a plan to approve. Not an agent's "finished" card,
+    // nor agents idle while their task waits in review.
+    const unassigned = tasks.some((t) => t.workspaceId === w.id && t.column === 'backlog' && !t.assignee)
     const status: WorkspaceView['status'] = errors ? 'error'
-      : approvals || mine.some((a) => a.waiting) ? 'waiting'
+      : approvals ? 'waiting'
       : mine.some((a) => a.status === 'busy') ? 'working'
-      : sessionIds.length ? 'idle' : 'empty'
+      : !sessionIds.length ? 'empty'
+      : counts.review ? 'review'
+      : unassigned ? 'ready'
+      : 'idle'
     return {
       ...w, projectName, sessionIds, counts,
       activeAgents: mine.filter((a) => a.claude && a.status !== 'exited').length,

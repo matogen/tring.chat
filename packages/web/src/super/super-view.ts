@@ -19,7 +19,7 @@ const RIGHT = { min: 260, max: 720, def: 380 }
 
 const SOURCE_LABEL: Record<WorkspaceSource, string> = { derived: 'derived', ticket: 'ticket', team: 'team', manual: 'manual' }
 const STATUS_WORDS: Record<WorkspaceView['status'], string> = {
-  working: 'working', waiting: 'waiting on you', idle: 'idle', error: 'error', empty: 'no terminals',
+  working: 'working', waiting: 'waiting on you', review: 'in review', ready: 'ready for next task', idle: 'idle', error: 'error', empty: 'no terminals',
 }
 
 /**
@@ -205,7 +205,7 @@ export class SuperView {
       s.onchange = () => on(s.value)
       return s
     }
-    const status = select('Status', [['all', 'Any status'], ['working', 'Working'], ['waiting', 'Waiting on you'], ['idle', 'Idle'], ['error', 'Error'], ['empty', 'No terminals']],
+    const status = select('Status', [['all', 'Any status'], ['working', 'Working'], ['waiting', 'Waiting on you'], ['review', 'In review'], ['ready', 'Ready for next task'], ['idle', 'Idle'], ['error', 'Error'], ['empty', 'No terminals']],
       (v) => { this.filter = { ...this.filter, status: v as OverviewFilter['status'] }; this.render() })
     const source = select('Source', [['all', 'Any source'], ['derived', 'Derived'], ['ticket', 'Ticket'], ['team', 'Team'], ['manual', 'Manual']],
       (v) => { this.filter = { ...this.filter, source: v as OverviewFilter['source'] }; this.render() })

@@ -19,7 +19,7 @@ export function button(label: string, cls: string, onClick: (e: MouseEvent) => v
 
 /** The shared status colours (theme.css .st-*), plus waiting-on-you. */
 export function workspaceDot(status: WorkspaceView['status']): string {
-  return { working: 'st-busy', waiting: 'st-wait', idle: 'st-idle', error: 'st-exited', empty: 'st-idle so-empty' }[status]
+  return { working: 'st-busy', waiting: 'st-wait', review: 'st-done', ready: 'st-idle', idle: 'st-idle', error: 'st-exited', empty: 'st-idle so-empty' }[status]
 }
 
 export function agentDot(a: Pick<AgentView, 'status' | 'waiting' | 'error'>): string {

@@ -176,9 +176,26 @@ describe('plan and assignment', () => {
     await r.team.act(`${PLAN_CARD}${ws.id}`, 'approve')
     r.team.run({ op: 'updateWorkspace', workspaceId: ws.id, maxAgents: 1 }, r.orch)
     await r.call('assign_task', { workspace: ws.id, task: 'T1', role: 'Tester' })
-    await expect(r.call('assign_task', { workspace: ws.id, task: 'T2' })).rejects.toThrow(/already runs 1 agent, its limit/)
+    await expect(r.call('assign_task', { workspace: ws.id, task: 'T2' })).rejects.toThrow(/already runs 1 agent on unfinished tasks, its limit/)
     expect(r.created).toHaveLength(1)
     expect(r.team.board().tasks[0]!.role).toBe('tester')
+  })
+
+  it('an agent whose task is done frees its place under the limit, though its tile stays open', async () => {
+    const r = await rig()
+    const ws = await started(r)
+    await r.call('propose_plan', { workspace: ws.id, tasks: [{ title: 'A' }, { title: 'B' }, { title: 'C' }] })
+    await r.team.act(`${PLAN_CARD}${ws.id}`, 'approve')
+    r.team.run({ op: 'updateWorkspace', workspaceId: ws.id, maxAgents: 1 }, r.orch)
+    await r.call('assign_task', { workspace: ws.id, task: 'T1' })
+    const t1 = r.team.board().tasks.find((t) => t.key === 'T1')!
+    r.team.run({ op: 'moveTask', taskId: t1.id, column: 'review', index: 0 }, r.orch)
+    // In review it may still need fixes: it still counts.
+    await expect(r.call('assign_task', { workspace: ws.id, task: 'T2' })).rejects.toThrow(/its limit/)
+    r.team.run({ op: 'moveTask', taskId: t1.id, column: 'done', index: 0 }, r.orch)
+    await r.call('assign_task', { workspace: ws.id, task: 'T2' })
+    expect(r.created).toHaveLength(2)
+    await expect(r.call('assign_task', { workspace: ws.id, task: 'T3' })).rejects.toThrow(/already runs 1 agent on unfinished tasks/)
   })
 
   it('refuses a done task, a task a running agent holds, and another workspace\'s task', async () => {

@@ -233,7 +233,7 @@ export class TeamFlow {
     if (!ws.projectId) throw new ToolError(`${ws.name}'s tab is closed`)
     const live = this.liveAgents(ws)
     if (live >= ws.maxAgents) {
-      throw new ToolError(`${ws.name} already runs ${live} agent${live === 1 ? '' : 's'}, its limit; wait for one to finish, or ask the user to raise the limit`)
+      throw new ToolError(`${ws.name} already runs ${live} agent${live === 1 ? '' : 's'} on unfinished tasks, its limit; wait for one to finish its task (done frees its place), or ask the user to raise the limit`)
     }
     const repoName = str(args['repo'])
     const repo = repoName ? ws.repos.find((r) => r.repo === repoName) : ws.repos[0]
@@ -266,13 +266,22 @@ export class TeamFlow {
   }
 
   /** Agents running in the workspace now, counting tiles assigned a moment ago that discovery has not seen yet. */
+  /**
+   * The agents that count against the limit: live Claude Code tiles still on
+   * unfinished work. One whose every task is done is finished, though its tile
+   * is still open (the user may want to read it), so it frees its place.
+   */
   private liveAgents(ws: WorkspaceView): number {
-    const stored = this.d.team.board().workspaces.find((w) => w.id === ws.id)
+    const board = this.d.team.board()
+    const stored = board.workspaces.find((w) => w.id === ws.id)
     const ids = new Set(ws.sessionIds)
     for (const t of stored?.tiles ?? []) if (t.sessionId) ids.add(t.sessionId)
     return [...ids].filter((id) => {
       const s = this.d.pm.findSession(id)
-      return s && s.tracker.status !== 'exited' && (s.claude || /^claude\b/.test(s.command ?? ''))
+      if (!s || s.tracker.status === 'exited' || !(s.claude || /^claude\b/.test(s.command ?? ''))) return false
+      const held = board.tasks.filter((t) => t.assignee && t.assignee.projectId === s.projectId && t.assignee.slot === s.slot &&
+        (t.assignee.sessionId === s.id || (!!t.assignee.claude && t.assignee.claude === s.claude?.id)))
+      return !held.length || held.some((t) => t.column !== 'done')
     }).length
   }
 }

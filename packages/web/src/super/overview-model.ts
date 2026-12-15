@@ -39,7 +39,7 @@ export interface ProjectGroup {
 }
 
 /** Most urgent first, so what needs you is at the top of each tab. */
-const URGENCY: Record<WorkspaceStatus, number> = { error: 0, waiting: 1, working: 2, idle: 3, empty: 4 }
+const URGENCY: Record<WorkspaceStatus, number> = { error: 0, waiting: 1, working: 2, review: 3, ready: 4, idle: 5, empty: 6 }
 
 export function places(w: Pick<WorkspaceView, 'repos'>): string[] {
   return w.repos.map((r) => (r.branch ? `${r.repo} · ${r.branch}` : r.repo))
