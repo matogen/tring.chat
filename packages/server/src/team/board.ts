@@ -1,5 +1,5 @@
 import {
-  NOTE_KINDS, TASK_COLUMNS, TASK_PRIORITIES,
+  NOTE_KINDS, TASK_COLUMNS, TASK_PRIORITIES, TEAM_ROLES,
   type ActivityEvent, type ActivityKind, type Actor, type NoteKind, type TaskColumn, type TaskPriority,
   type RosterMember, type TeamComment, type TeamDecision, type TeamOp, type TeamTask, type TileRef, type Workspace,
   type WorkspaceNote, type WorkspacePhase, type WorkspaceRepo,
@@ -61,6 +61,8 @@ export type AgentOp =
   | { op: 'logActivity'; workspaceId: string | null; kind: ActivityKind; text: string; taskId?: string; sessionId?: string }
   /** A decision's answer was typed into the asking tile (deliver.ts). */
   | { op: 'markDelivered'; decisionId: string }
+  /** A tile's Claude conversation is known now (SessionStart): its seat and tasks know it by it from here on. */
+  | { op: 'noteClaude'; sessionId: string; claude: string }
 
 export type BoardOp = TeamOp | AgentOp
 
@@ -82,6 +84,8 @@ export interface BoardContext {
   rosterRoles?: readonly string[]
   /** This tile's agent has exited, or its tile is gone: its tasks can be taken over. */
   gone?(tile: TileRef): boolean
+  /** The live tile is one of the workspace's own (Team.memberOf, T10). */
+  member?(workspaceId: string, sessionId: string): boolean
 }
 
 export interface ApplyResult {
@@ -183,8 +187,11 @@ function run(d: BoardState, op: BoardOp, actor: Actor, now: number, newId: () =>
     return w.roster?.find((m) => m.id === id) ?? fail(`${w.name} has no member ${id}`)
   }
   const nameFor = (w: Workspace, raw: unknown, except: RosterMember | null): string => {
-    const n = memberName(String(raw ?? '')) ?? fail('a member name is letters, spaces, apostrophes or hyphens, at most 24')
-    if (w.roster?.some((m) => m !== except && m.name.toLowerCase() === n.toLowerCase())) return fail(`${w.name} already has a member called ${n}`)
+    const n = memberName(String(raw ?? '')) ?? fail('a member name is a letter, then letters, digits, _ or -, at most 24, so an @mention can reach it')
+    // "@tester" is the testers; a member called Tester would take their mentions.
+    const lower = n.toLowerCase()
+    if (TEAM_ROLES.includes(lower) || w.roster?.some((m) => m.role === lower)) return fail(`${n} is a role; give the member a personal name`)
+    if (w.roster?.some((m) => m !== except && m.name.toLowerCase() === lower)) return fail(`${w.name} already has a member called ${n}`)
     return n
   }
 
@@ -305,6 +312,7 @@ function run(d: BoardState, op: BoardOp, actor: Actor, now: number, newId: () =>
       const t = task(op.taskId)
       if (op.sessionId === null) {
         t.assignee = null
+        t.member = null
         t.updatedAt = now
         log(t.workspaceId, 'task-assigned', `unassigned ${t.key}`, { taskId: t.id })
         return t.id
@@ -317,7 +325,11 @@ function run(d: BoardState, op: BoardOp, actor: Actor, now: number, newId: () =>
       moveTile(d, w, tile)
       // A seat runs in the tile the orchestrator opened for it; any other tile holds the task as itself.
       const m = op.memberId !== undefined ? memberIn(w, op.memberId) : memberOfTile(w.roster, tile)
-      if (m && op.memberId !== undefined) m.tile = tile
+      if (m && op.memberId !== undefined) {
+        // One agent, one member: whoever this tile ran for before, it runs for m now.
+        for (const other of w.roster ?? []) if (other !== m && memberOfTile([other], tile)) other.tile = null
+        m.tile = tile
+      }
       t.member = m?.id ?? null
       log(t.workspaceId, 'task-assigned', `assigned ${t.key} to ${m ? memberLabel(m) : tileLabel(tile)}`, { taskId: t.id, sessionId: op.sessionId })
       return t.id
@@ -335,7 +347,7 @@ function run(d: BoardState, op: BoardOp, actor: Actor, now: number, newId: () =>
       const m = memberIn(w, op.memberId)
       t.member = m.id
       // Its running tile takes it at once; a seat without one waits for the orchestrator to start it.
-      const live = m.tile && !ctx.gone?.(m.tile) ? m.tile : null
+      const live = m.tile?.sessionId && !ctx.gone?.(m.tile) && ctx.member?.(w.id, m.tile.sessionId) !== false ? m.tile : null
       t.assignee = live
       if (live) moveTile(d, w, live)
       log(w.id, 'task-assigned', `assigned ${t.key} to ${memberLabel(m)}`, { taskId: t.id, ...(live?.sessionId ? { sessionId: live.sessionId } : {}) })
@@ -443,6 +455,12 @@ function run(d: BoardState, op: BoardOp, actor: Actor, now: number, newId: () =>
       log(w.id, 'plan-proposed', `proposed ${op.tasks.length} task${op.tasks.length === 1 ? '' : 's'} for ${w.name}${replaced.size ? `, replacing ${replaced.size}` : ''}`)
       return w.id
     }
+    case 'noteClaude': {
+      if (typeof op.sessionId !== 'string' || typeof op.claude !== 'string') return fail('sessionId and claude are required')
+      for (const w of d.workspaces) for (const m of w.roster ?? []) if (m.tile?.sessionId === op.sessionId && !m.tile.claude) m.tile = { ...m.tile, claude: op.claude }
+      for (const t of d.tasks) if (t.assignee?.sessionId === op.sessionId && !t.assignee.claude) t.assignee = { ...t.assignee, claude: op.claude }
+      return undefined
+    }
     case 'claimTask': {
       const t = task(op.taskId)
       if (actor.kind !== 'agent' || !actor.sessionId) return fail('only a tile agent can claim a task')
@@ -450,8 +468,12 @@ function run(d: BoardState, op: BoardOp, actor: Actor, now: number, newId: () =>
       const from = t.assignee && !sameTile(t.assignee, tile) ? t.assignee : null
       // Taken over only from an agent that has exited or gone: a live one still has it.
       if (from && !ctx.gone?.(from)) return fail(`${t.key} is assigned to ${tileLabel(from)}, which is still running`)
+      const roster = ws(t.workspaceId).roster
+      const mine = memberOfTile(roster, tile)
+      const waiting = !t.assignee && t.member ? roster?.find((m) => m.id === t.member) : undefined
+      if (waiting && waiting.id !== mine?.id) return fail(`${t.key} waits for ${memberLabel(waiting)}; ask for it to be reassigned first`)
       t.assignee = tile
-      t.member = memberOfTile(ws(t.workspaceId).roster, tile)?.id ?? null
+      t.member = mine?.id ?? null
       if (from) log(t.workspaceId, 'task-assigned', `${actor.label} took over ${t.key} from ${tileLabel(from)}, which has exited`, { taskId: t.id, sessionId: actor.sessionId })
       if (t.column === 'backlog') {
         place(d, t, 'in-progress', Number.MAX_SAFE_INTEGER)

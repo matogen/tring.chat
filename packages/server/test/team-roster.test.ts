@@ -31,7 +31,7 @@ describe('roster: names and seats', () => {
     expect(pickName('w', taken)).toBe(NAMES.at(-1))
     const all = pickName('w', NAMES)
     expect(NAMES).not.toContain(all)
-    expect(all).toMatch(/ 2$/)
+    expect(all).toMatch(/^[A-Za-z]+2$/)
   })
 
   it('reads the roster setting as roles, one per member', () => {
@@ -44,6 +44,8 @@ describe('roster: names and seats', () => {
 const tiles: Record<string, { projectId: string; slot: number; sessionId: string; claude: null; name: string }> = {
   s1: { projectId: 'p1', slot: 1, sessionId: 's1', claude: null, name: 'tile1' },
   s2: { projectId: 'p1', slot: 2, sessionId: 's2', claude: null, name: 'tile2' },
+  // A new tile in slot 1, after s1 was closed.
+  s9: { projectId: 'p1', slot: 1, sessionId: 's9', claude: null, name: 'tile9' },
 }
 function board(gone = new Set<string>()) {
   let state: BoardState = emptyBoard()
@@ -198,8 +200,8 @@ async function service() {
   const store = new TeamStore(path.join(dir, 'team.json'), path.join(dir, 'workspaces'))
   await store.load()
   const status = new Map<string, SessionStatus>([['s1', 'idle'], ['s2', 'idle']])
-  const sessionOf = (id: string, slot: number): TeamSession => ({
-    id, projectId: 'p1', slot, name: `tile${slot}`, claude: { id: `c-${id}` }, agentCwd: null, cwd: `/src/${id}`,
+  const sessionOf = (id: string, slot: number, claude = `c-${id}`): TeamSession => ({
+    id, projectId: 'p1', slot, name: `tile${slot}`, claude: { id: claude }, agentCwd: null, cwd: `/src/${id}`,
     promptedAt: 0, stoppedAt: 0, lastError: null, transcript: null,
     info: (): SessionInfo => ({ id, projectId: 'p1', slot, name: `tile${slot}`, title: null, cwd: `/src/${id}`, command: null, color: null, status: status.get(id)!, since: 0, exitCode: null }),
   })
@@ -223,7 +225,15 @@ async function service() {
   for (const sessionId of ['s1', 's2']) team.run({ op: 'attachTile', workspaceId: ws, sessionId }, orch)
   await settle()
   const roster = () => team.board().workspaces.find((w) => w.id === ws)!.roster!
-  return { team, ws, roster, delivered, status, settle }
+  /** A tile resumed in place: the same slot and conversation, a new session id. */
+  const resume = (old: string, now: string): void => {
+    const was = sessions.get(old)!
+    sessions.delete(old)
+    status.set(now, 'idle')
+    sessions.set(now, sessionOf(now, was.slot, was.claude!.id))
+    team.changed()
+  }
+  return { team, ws, roster, delivered, status, settle, resume }
 }
 
 describe('Team: a named team', () => {
@@ -270,5 +280,107 @@ describe('Team: a named team', () => {
     await r.settle()
     expect(r.team.run({ op: 'claimTask', taskId: t }, s2).error).toBeUndefined()
     expect(r.team.board().tasks.find((x) => x.id === t)!.assignee).toMatchObject({ sessionId: 's2' })
+  })
+})
+
+describe('T5\'s review of T9: a seat is its agent, not its slot', () => {
+  it('a new tile in a slot a member once ran in is not that member', () => {
+    const gone = new Set<string>()
+    const b = board(gone)
+    const [maya, sipho] = b.roster()
+    const t1 = b.run({ op: 'createTask', workspaceId: b.ws, title: 'A' }).id!
+    b.run({ op: 'assignTask', taskId: t1, sessionId: 's1', memberId: maya!.id })
+    b.run({ op: 'moveTask', taskId: t1, column: 'done', index: 0 })
+    // Maya's tile in slot 1 is closed; Sipho is opened in the now-free slot 1.
+    gone.add('s1')
+    const t2 = b.run({ op: 'createTask', workspaceId: b.ws, title: 'B' }).id!
+    b.run({ op: 'assignTask', taskId: t2, sessionId: 's9', memberId: sipho!.id })
+    expect(b.task(t2).member).toBe(sipho!.id)
+    // A plain assignment or claim by that tile is Sipho's, never Maya's.
+    const t3 = b.run({ op: 'createTask', workspaceId: b.ws, title: 'C' }).id!
+    b.run({ op: 'assignTask', taskId: t3, sessionId: 's9' })
+    expect(b.task(t3).member).toBe(sipho!.id)
+    const t4 = b.run({ op: 'createTask', workspaceId: b.ws, title: 'D' }).id!
+    expect(b.run({ op: 'claimTask', taskId: t4 }, { kind: 'agent', sessionId: 's9', label: 'tile9' }).error).toBeUndefined()
+    expect(b.task(t4).member).toBe(sipho!.id)
+  })
+
+  it('binding a tile to a member unbinds it from any other', () => {
+    const b = board()
+    const [maya, sipho] = b.roster()
+    const t1 = b.run({ op: 'createTask', workspaceId: b.ws, title: 'A' }).id!
+    b.run({ op: 'assignTask', taskId: t1, sessionId: 's1', memberId: maya!.id })
+    const t2 = b.run({ op: 'createTask', workspaceId: b.ws, title: 'B' }).id!
+    b.run({ op: 'assignTask', taskId: t2, sessionId: 's1', memberId: sipho!.id })
+    expect(b.roster().map((m) => m.tile?.sessionId ?? null).slice(0, 2)).toEqual([null, 's1'])
+  })
+
+  it('unassigning by tile, or "nobody", clears the member too', () => {
+    const b = board()
+    const [maya] = b.roster()
+    const t = b.run({ op: 'createTask', workspaceId: b.ws, title: 'A' }).id!
+    b.run({ op: 'assignMember', taskId: t, memberId: maya!.id }, user)
+    b.run({ op: 'assignTask', taskId: t, sessionId: null }, orch)
+    expect(b.task(t)).toMatchObject({ member: null, assignee: null })
+    expect(b.run({ op: 'removeMember', workspaceId: b.ws, memberId: maya!.id }).error).toBeUndefined()
+  })
+
+  it('a task waiting for its member is that member\'s: another tile cannot claim it', () => {
+    const b = board()
+    const [maya] = b.roster()
+    const t = b.run({ op: 'createTask', workspaceId: b.ws, title: 'A' }).id!
+    b.run({ op: 'assignMember', taskId: t, memberId: maya!.id }, user)
+    expect(b.run({ op: 'claimTask', taskId: t }, { kind: 'agent', sessionId: 's2', label: 'tile2' }).error)
+      .toBe(`T1 waits for ${maya!.name} (developer); ask for it to be reassigned first`)
+  })
+
+  it('a name must be one an @mention can carry, and not a role', () => {
+    const b = board()
+    expect(b.run({ op: 'addMember', workspaceId: b.ws, role: 'tester', name: 'Tester' }).error).toBe('Tester is a role; give the member a personal name')
+    expect(b.run({ op: 'addMember', workspaceId: b.ws, role: 'tester', name: 'Developer' }).error).toMatch(/is a role/)
+    for (const name of ['Mary Ann', 'Zoë', "O'Neil"]) expect(b.run({ op: 'addMember', workspaceId: b.ws, role: 'tester', name }).error).toMatch(/an @mention can reach it/)
+    expect(b.run({ op: 'addMember', workspaceId: b.ws, role: 'tester', name: 'Mary-Ann' }).error).toBeUndefined()
+  })
+})
+
+describe('T5\'s review of T9: the service', () => {
+  it('a tile resumed in place (new session, same conversation) is still the member at work', async () => {
+    const r = await service()
+    const [dev] = r.roster()
+    const t = r.team.run({ op: 'createTask', workspaceId: r.ws, title: 'Refunds API' }, orch).id!
+    r.team.run({ op: 'assignTask', taskId: t, sessionId: 's1', memberId: dev!.id }, orch)
+    // Its SessionStart says which conversation it runs.
+    r.team.onHook('s1', 'SessionStart', { session_id: 'c-s1' } as never)
+    expect(r.roster()[0]!.tile).toMatchObject({ sessionId: 's1', claude: 'c-s1' })
+    // Resumed in place: slot 1, a new session, the same conversation.
+    r.resume('s1', 's1b')
+    await r.settle()
+    expect(r.team.state()!.agents.find((a) => a.sessionId === 's1b')!.member).toBe(dev!.name)
+    // So its task is still its own: no other agent takes it over.
+    expect(r.team.run({ op: 'claimTask', taskId: t }, { kind: 'agent', sessionId: 's2', label: 'tile2' }).error).toMatch(/still running/)
+  })
+
+  it('a member whose tile was detached from the workspace takes a task as a seat with no agent; the tile is not pulled back', async () => {
+    const r = await service()
+    const [dev] = r.roster()
+    const t1 = r.team.run({ op: 'createTask', workspaceId: r.ws, title: 'A' }, orch).id!
+    r.team.run({ op: 'assignTask', taskId: t1, sessionId: 's1', memberId: dev!.id }, orch)
+    r.team.run({ op: 'moveTask', taskId: t1, column: 'done', index: 0 }, orch)
+    r.team.run({ op: 'detachTile', workspaceId: r.ws, sessionId: 's1' }, user)
+    await r.settle()
+    const t2 = r.team.run({ op: 'createTask', workspaceId: r.ws, title: 'B' }, orch).id!
+    expect(r.team.apply({ op: 'assignMember', taskId: t2, memberId: dev!.id }, user).error).toBeUndefined()
+    expect(r.team.board().tasks.find((x) => x.id === t2)).toMatchObject({ member: dev!.id, assignee: null })
+    expect(r.team.memberOf(r.ws, 's1')).toBe(false)
+  })
+
+  it('giving a seat a task before the plan is approved wakes nobody', async () => {
+    const r = await service()
+    r.team.run({ op: 'updateWorkspace', workspaceId: r.ws, phase: 'planning' }, orch)
+    const [, rev] = r.roster()
+    const t = r.team.run({ op: 'createTask', workspaceId: r.ws, title: 'Review' }, orch).id!
+    r.delivered.length = 0
+    r.team.apply({ op: 'assignMember', taskId: t, memberId: rev!.id }, user)
+    expect(r.delivered.filter((d) => d.why === 'wake')).toEqual([])
   })
 })

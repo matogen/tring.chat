@@ -75,7 +75,7 @@ export function agentViews(sessions: AgentInput[], cards: InboxItem[], board: Bo
       openCards: waits.length,
       error,
       note: info.status === 'exited' ? null : s.lastError,
-      member: (w ? memberOfTile(w.roster, info) : undefined)?.name ?? null,
+      member: (w ? memberOfTile(w.roster, { projectId: info.projectId, slot: info.slot, sessionId: info.id, claude: s.claudeId }) : undefined)?.name ?? null,
     }
   })
 }

@@ -216,6 +216,7 @@ export class Team {
       maxAgents: this.d.settings().maxAgents,
       rosterRoles: rosterRoles(this.d.settings().teamRoster ?? ''),
       gone: (tile) => this.gone(tile),
+      member: (workspaceId, sessionId) => this.memberOf(workspaceId, sessionId),
     })
     if (r.error) return r
     this.d.store.set(r.state)
@@ -287,6 +288,11 @@ export class Team {
       }
     }
     if (event === 'SessionStart' || (event === 'PostToolUse' && /\bgit\b/.test(command))) void this.lookup(s.agentCwd ?? s.cwd, true)
+    // Its conversation, now known, is how its seat and tasks know it after a resume in place (roster.ts memberOfTile).
+    const conv = event === 'SessionStart' ? payload?.session_id : undefined
+    if (conv && this.d.store.get().workspaces.some((w) => w.roster?.some((m) => m.tile?.sessionId === sessionId && !m.tile.claude))) {
+      this.run({ op: 'noteClaude', sessionId, claude: conv }, SYSTEM)
+    }
     if (event === 'Stop') this.finished(s, payload ?? {})
     if (event === 'PostToolUse' && EDIT_TOOLS.has(payload?.tool_name ?? '')) {
       const f = payload?.tool_input?.['file_path'] ?? payload?.tool_input?.['notebook_path']
@@ -620,7 +626,8 @@ export class Team {
           to: { kind: 'tile', sessionId: t.assignee.sessionId, tile: t.assignee }, why: 'assignment', workspaceId: t.workspaceId, taskId: t.id,
           text: `[tring team] ${actor.label} assigned you ${t.key}: ${t.title}. Call team_context, then get_task ${t.key}.`,
         })
-      } else if (t && m && !t.assignee && actor.kind !== 'orchestrator') {
+      } else if (t && m && !t.assignee && actor.kind !== 'orchestrator' &&
+        board.workspaces.find((x) => x.id === t.workspaceId)?.phase === 'active') {
         this.wake(t.workspaceId, t.id, `task:${t.id}`, `${actor.label} gave ${t.key} ${t.title} to ${memberLabel(m)}, who has no agent running: ` +
           `start ${m.name} with assign_task (member "${m.name}").`)
       }
@@ -656,7 +663,7 @@ export class Team {
       if (named && !(slug(named.name!) === m && mine.some((a) => a.role === m))) { reach(named); continue }
       // A roster member by name ("@Maya"): the tile running that seat.
       const seat = findMember(this.d.store.get().workspaces.find((x) => x.id === workspaceId)?.roster, m)
-      const seated = seat?.tile ? mine.find((a) => a.projectId === seat.tile!.projectId && a.slot === seat.tile!.slot) : undefined
+      const seated = seat ? mine.find((a) => a.member === seat.name) : undefined
       if (seated) { reach(seated); continue }
       const key = /^\s+(T\d+)\b/i.exec(text.slice(match.index! + match[0].length))
       const task = key ? tasks.find((t) => t.key === key[1]!.toUpperCase()) : undefined
@@ -708,7 +715,11 @@ export class Team {
   private gone(tile: TileRef): boolean {
     if (!this.current || this.stale) this.compute()
     const a = this.agents.find((x) => x.projectId === tile.projectId && x.slot === tile.slot)
-    return !a || a.status === 'exited' || (tile.sessionId !== null && a.sessionId !== tile.sessionId)
+    if (!a || a.status === 'exited') return true
+    // Resumed in place: a new session, the same Claude conversation. Still the same agent at work.
+    const same = tile.sessionId === null || a.sessionId === tile.sessionId ||
+      (!!tile.claude && this.d.session(a.sessionId)?.claude?.id === tile.claude)
+    return !same
   }
 
   /** The workspace a live tile is in, or null. */

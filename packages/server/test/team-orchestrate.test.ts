@@ -354,3 +354,31 @@ describe('a named team (T9)', () => {
     expect(await r.call('update_task', { workspace: ws.id, task: 'T1', assignee: 'nobody' })).toBe('T1 is in backlog, assigned to nobody.')
   })
 })
+
+describe('a named team: T5\'s review', () => {
+  it('a member whose tile was detached from the workspace gets a new tile from assign_task, not a refusal', async () => {
+    const r = await rig()
+    const ws = await started(r)
+    await r.call('propose_plan', { workspace: ws.id, tasks: [{ title: 'A' }, { title: 'B' }] })
+    await r.team.act(`${PLAN_CARD}${ws.id}`, 'approve')
+    const maya = r.team.board().workspaces.find((w) => w.id === ws.id)!.roster![0]!
+    await r.call('assign_task', { workspace: ws.id, task: 'T1', member: maya.name })
+    const first = [...r.tiles.values()][0]!
+    r.team.run({ op: 'moveTask', taskId: r.team.board().tasks[0]!.id, column: 'done', index: 0 }, r.orch)
+    r.team.run({ op: 'detachTile', workspaceId: ws.id, sessionId: first.id }, { kind: 'user', label: 'you' })
+    await r.call('assign_task', { workspace: ws.id, task: 'T2', member: maya.name })
+    expect(r.created).toHaveLength(2)
+    expect(r.team.board().tasks[1]).toMatchObject({ member: maya.id, assignee: { sessionId: [...r.tiles.values()][1]!.id } })
+  })
+
+  it('update_task to nobody clears the member as well', async () => {
+    const r = await rig()
+    const ws = await started(r)
+    await r.call('propose_plan', { workspace: ws.id, tasks: [{ title: 'A' }] })
+    await r.team.act(`${PLAN_CARD}${ws.id}`, 'approve')
+    const maya = r.team.board().workspaces.find((w) => w.id === ws.id)!.roster![0]!
+    await r.call('update_task', { workspace: ws.id, task: 'T1', assignee: maya.name })
+    await r.call('update_task', { workspace: ws.id, task: 'T1', assignee: 'nobody' })
+    expect(r.team.board().tasks[0]).toMatchObject({ member: null, assignee: null })
+  })
+})

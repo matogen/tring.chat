@@ -248,7 +248,9 @@ export class TeamFlow {
     const member = memberRef ? findMember(roster, memberRef) : undefined
     if (memberRef && !member) throw new ToolError(`${ws.name} has no member ${memberRef}; its team: ${roster.map(memberLabel).join(', ') || 'none'}`)
     // A member whose agent still runs takes the task in its own tile, once it has finished what it held.
-    const seat = member?.tile?.sessionId ? this.d.pm.findSession(member.tile.sessionId) : undefined
+    // Its agent as the board knows it (agents.ts): by session or conversation, and only while it is this workspace's.
+    const running = member ? team.state()?.agents.find((a) => a.member === member.name && a.workspaceId === ws.id && a.status !== 'exited') : undefined
+    const seat = running ? this.d.pm.findSession(running.sessionId) : undefined
     if (member && seat && seat.tracker.status !== 'exited') {
       const open = team.board().tasks.filter((t) => t.member === member.id && t.id !== task.id && t.column !== 'done')
       if (open.length) {

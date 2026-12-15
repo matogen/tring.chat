@@ -13,8 +13,11 @@ export const NAMES: readonly string[] = [
   'Mei', 'Bruno', 'Hana', 'Felix', 'Nia', 'Arjun', 'Sofia', 'Kwame', 'Elif', 'Luca', 'Asha', 'Ivan',
 ]
 
-/** A member name a person would type in a mention: letters, then letters, spaces, apostrophes or hyphens. */
-const NAME = /^\p{L}[\p{L}' -]{0,23}$/u
+/**
+ * A member name: what an @mention can carry whole (board.ts MENTION), so
+ * "@Maya" always reaches her: a letter, then letters, digits, _ or -.
+ */
+const NAME = /^[A-Za-z][A-Za-z0-9_-]{0,23}$/
 
 function hash(s: string): number {
   let h = 5381
@@ -36,7 +39,7 @@ export function pickName(workspaceId: string, taken: Iterable<string>): string {
     if (!used.has(n.toLowerCase())) return n
   }
   for (let k = 2; ; k++) {
-    const n = `${NAMES[start]} ${k}`
+    const n = `${NAMES[start]}${k}`
     if (!used.has(n.toLowerCase())) return n
   }
 }
@@ -65,9 +68,20 @@ export function findMember(roster: readonly RosterMember[] | undefined, ref: str
   return (roster ?? []).find((m) => m.id === ref || m.name.toLowerCase() === r)
 }
 
-/** The member a tile runs, by its tab and slot. */
-export function memberOfTile(roster: readonly RosterMember[] | undefined, tile: Pick<TileRef, 'projectId' | 'slot'>): RosterMember | undefined {
-  return (roster ?? []).find((m) => m.tile && m.tile.projectId === tile.projectId && m.tile.slot === tile.slot)
+/**
+ * The member a tile runs. By the agent, not the slot: slots are reused, so a
+ * new tile in a slot a member once ran in is not that member. The session
+ * matches, or the Claude conversation (a tile resumed in place has a new
+ * session and the same conversation). Only a seat that never knew either
+ * (one migrated from a role, roster.ts deriveRoster) goes by tab and slot.
+ */
+export function memberOfTile(
+  roster: readonly RosterMember[] | undefined, tile: Pick<TileRef, 'projectId' | 'slot'> & { sessionId?: string | null; claude?: string | null },
+): RosterMember | undefined {
+  return (roster ?? []).find((m) => m.tile && m.tile.projectId === tile.projectId && m.tile.slot === tile.slot && (
+    (!!tile.sessionId && m.tile.sessionId === tile.sessionId) ||
+    (!!tile.claude && m.tile.claude === tile.claude) ||
+    (!m.tile.sessionId && !m.tile.claude)))
 }
 
 /** "Maya (developer)": how a member reads in activity, tiles and tool answers. */
@@ -85,7 +99,8 @@ export function deriveRoster(w: Workspace, tasks: TeamTask[]): { roster: RosterM
   const roster: RosterMember[] = []
   const members = new Map<string, string>()
   const seat = (tile: TileRef, role: string | null): RosterMember => {
-    let m = memberOfTile(roster, tile)
+    // An old board knows a role only by its tab and slot, so here a seat is its slot.
+    let m = roster.find((x) => x.tile && x.tile.projectId === tile.projectId && x.tile.slot === tile.slot)
     if (!m) {
       m = { id: nextMemberId(roster), name: pickName(w.id, roster.map((x) => x.name)), role: role ?? 'agent', tile }
       roster.push(m)

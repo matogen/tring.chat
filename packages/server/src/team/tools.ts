@@ -239,7 +239,7 @@ function context(state: TeamState, ws: WorkspaceView, actor: Actor): string {
   const tasks = tasksOf(state, ws.id)
   out.push('## Board', '', ...(tasks.length ? tasks.map((t) => taskLine(t, ws.roster)) : ['_No tasks yet._']), '')
   if (ws.roster?.length) {
-    const agentOf = (m: RosterMember): AgentView | undefined => m.tile ? state.agents.find((a) => a.projectId === m.tile!.projectId && a.slot === m.tile!.slot) : undefined
+    const agentOf = (m: RosterMember): AgentView | undefined => state.agents.find((a) => a.member === m.name && ws.sessionIds.includes(a.sessionId))
     out.push('## Team', '', ...ws.roster.map((m) => {
       const held = tasks.filter((t) => t.member === m.id && t.column !== 'done').map((t) => `${t.key} ${t.column}`)
       const a = agentOf(m)

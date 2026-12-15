@@ -12,14 +12,14 @@ export interface Seat {
   tasks: string[]
 }
 
-/** The agent running a seat: the tile in its tab and slot. */
-export function seatAgent(state: Pick<TeamState, 'agents'>, m: RosterMember): AgentView | null {
-  return m.tile ? state.agents.find((a) => a.projectId === m.tile!.projectId && a.slot === m.tile!.slot) ?? null : null
+/** The agent running a seat, as the server matched it (AgentView.member): by its agent, never just its slot. */
+export function seatAgent(state: Pick<TeamState, 'agents'>, m: RosterMember, workspaceId: string): AgentView | null {
+  return state.agents.find((a) => a.member === m.name && a.workspaceId === workspaceId) ?? null
 }
 
 export function seats(state: Pick<TeamState, 'agents' | 'tasks'>, w: Pick<WorkspaceView, 'id' | 'roster'>): Seat[] {
   return (w.roster ?? []).map((member) => {
-    const agent = seatAgent(state, member)
+    const agent = seatAgent(state, member, w.id)
     const state_ = !agent ? 'no agent' : agent.status === 'exited' ? 'exited' : agent.waiting ? 'waiting'
       : agent.status === 'busy' ? 'working' : 'idle'
     const tasks = state.tasks.filter((t) => t.workspaceId === w.id && t.member === member.id && t.column !== 'done')
