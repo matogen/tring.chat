@@ -11,7 +11,7 @@ import { snapshot } from './snapshot.ts'
 import { Pulse } from './parking.ts'
 import { useModernWidths } from './widths.ts'
 import { commandArgs, defaultShell, interactiveArgs, isShellPrompt, promptInput, shQuote, usesPosixCd } from './shell.ts'
-import { resumeNotFound } from './type-prompt.ts'
+import { NO_CONVERSATION, resumeNotFound } from './type-prompt.ts'
 
 // Both xterm packages are CJS bundles that assign their exports in a way
 // Node's ESM lexer cannot detect, so `import { Terminal }` resolves to
@@ -726,8 +726,8 @@ export class Session {
    */
   private resumeFailed(id: string): void {
     this.resumeWatch = null
-    this.lastError = `claude --resume found no conversation ${id}`
-    console.warn(`tring: ${this.name ?? this.id}: claude --resume found no conversation ${id}` +
+    this.lastError = `${NO_CONVERSATION} ${id}`
+    console.warn(`tring: ${this.name ?? this.id}: ${NO_CONVERSATION} ${id}` +
       (this.wakeQueue?.length ? `; ${this.wakeQueue.length} prompt(s) not typed` : ''))
     this.wakeQueue = null
     if (this.wakeTimer) clearTimeout(this.wakeTimer)

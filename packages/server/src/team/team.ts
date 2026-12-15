@@ -9,6 +9,7 @@ import { apply as applyOp, MENTION, onUnfinishedWork, sameTile, type ApplyResult
 import { discover, summarize, type Found, type TicketInput, type TilePlace } from './discover.ts'
 import { teamPlace, workspaceGit, type GitTarget } from './git.ts'
 import { EDIT_TOOLS, readTranscript, transcriptOpening } from '../transcript.ts'
+import { ErrorWatch, type ErrorLine, type ErrorTick } from './errors.ts'
 import { STALL_CARD, STALL_CHECK_MS, stallOf, StallWatch, type Stall } from './stall.ts'
 import type { TeamStore } from './store.ts'
 
@@ -87,6 +88,8 @@ export interface TeamDeps {
   gitMs?: number
   /** The stall watchdog's timing (stall.ts); its defaults otherwise. */
   stall?: { debounceMs?: number; escalateMs?: number; rewakeMs?: readonly number[]; graceMs?: number; checkMs?: number }
+  /** How long the orchestrator has with an exited agent before the user is shown it (errors.ts). */
+  errors?: { graceMs?: number }
 }
 
 const realTimers: Timers = {
@@ -110,6 +113,9 @@ export class Team {
   private gitTimer: ReturnType<typeof setInterval> | null = null
   private stallTimer: ReturnType<typeof setInterval> | null = null
   private readonly stallWatch: StallWatch
+  private readonly errorWatch: ErrorWatch
+  /** What the last look at agents' errors left to log, once the state is out. */
+  private errorLines: ErrorLine[] = []
   /** Stalled workspaces whose stall is the user's card now, with what it says. */
   private stallCards = new Map<string, { name: string; stall: Stall }>()
   private current: TeamState | null = null
@@ -143,6 +149,7 @@ export class Team {
     this.timers = d.timers ?? realTimers
     this.deliver = d.deliver ?? noDelivery
     this.stallWatch = new StallWatch(d.stall ?? {})
+    this.errorWatch = new ErrorWatch(d.errors ?? {})
   }
 
   get enabled(): boolean {
@@ -196,6 +203,7 @@ export class Team {
   run(op: BoardOp, actor: Actor, opts: { deliver?: boolean } = {}): ApplyResult {
     const board = this.d.store.get()
     if (!this.enabled) return { state: board, events: [], error: TEAM_OFF }
+    if (op.op === 'dismissError') return this.dismissError(op.sessionId, actor)
     const outsider = this.outsider(op, actor)
     if (outsider) return { state: board, events: [], error: outsider }
     const found = new Map(this.found.map((f) => [f.workspace.id, f.workspace]))
@@ -433,7 +441,7 @@ export class Team {
       }
     })
     const items = this.d.inbox.list()
-    this.agents = agentViews(inputs, items, { workspaceOf, tasks: board.tasks, decisions: board.decisions })
+    this.agents = this.watchErrors(agentViews(inputs, items, { workspaceOf, tasks: board.tasks, decisions: board.decisions }), board)
     const workspaces = this.watchStalls(summarize(this.found, board.tasks, board.decisions, this.agents), board)
     // Not announced the first time: those cards buzzed a phone before a restart.
     this.d.inbox.syncTeam(this.cards(board), this.synced)
@@ -455,7 +463,37 @@ export class Team {
       agents: this.agents,
       activity: board.activity.slice(0, SENT_ACTIVITY),
     }
+    // Logged after: a board change mid-compute would be lost to `stale = false` above.
+    const lines = this.errorLines
+    this.errorLines = []
+    for (const l of lines) this.run({ op: 'logActivity', workspaceId: l.workspaceId, kind: l.kind, sessionId: l.sessionId, text: l.text }, SYSTEM)
     return this.current
+  }
+
+  /**
+   * Each agent's error through its lifecycle (errors.ts): only one that needs
+   * the user keeps `error`. A newly exited team agent is the orchestrator's
+   * first; resolved, shown and dismissed errors are lines in Activity.
+   */
+  private watchErrors(agents: AgentView[], board: BoardState): AgentView[] {
+    const tick: ErrorTick = this.errorWatch.update(this.now(), agents, board.tasks, this.orchestratorUp())
+    this.errorLines.push(...tick.log)
+    for (const r of tick.raised) {
+      const task = board.tasks.find((t) => t.assignee?.sessionId === r.sessionId && t.column === 'in-progress')
+      this.wake(r.workspaceId, task?.id ?? null, `agent:${r.sessionId}`,
+        `${r.label} ${r.reason}${task ? ` on ${task.key}` : ''}. Restart it, or resume its conversation with create_session (resume). ` +
+        `Left for ${Math.round(r.graceMs / 60_000)} min, it is shown to the user.`)
+    }
+    return tick.agents
+  }
+
+  /** The user's Dismiss on an agent's error: no longer a badge, and said in Activity. */
+  private dismissError(sessionId: string, actor: Actor): ApplyResult {
+    const board = this.d.store.get()
+    const line = this.errorWatch.dismiss(sessionId)
+    this.changed()
+    if (!line) return { state: board, events: [] }
+    return this.run({ op: 'logActivity', workspaceId: line.workspaceId, kind: line.kind, sessionId, text: line.text }, actor)
   }
 
   /**

@@ -129,7 +129,7 @@ export type ActivityKind =
   | 'task-created' | 'task-updated' | 'task-moved' | 'task-assigned' | 'task-deleted'
   | 'comment' | 'note'
   | 'decision-requested' | 'decision-answered' | 'decision-withdrawn'
-  | 'agent-started' | 'agent-stopped' | 'agent-exited' | 'agent-error'
+  | 'agent-started' | 'agent-stopped' | 'agent-exited' | 'agent-error' | 'agent-recovered'
   | 'approval-requested'
   | 'commit' | 'branch-changed'
 
@@ -228,7 +228,12 @@ export interface AgentView {
   /** What it waits on you for, from its open cards. */
   waiting: 'permission' | 'question' | 'reply' | 'decision' | null
   openCards: number
-  /** Its process exited with a non-zero code, in words; null while it runs. */
+  /**
+   * What is wrong with it that needs you, in words: its process exited with a
+   * non-zero code, or its resume found no conversation. Null while it runs,
+   * once it is resolved (it runs again, its tasks moved on) or dismissed, and
+   * while the orchestrator still has the chance to restart it (team/errors.ts).
+   */
   error: string | null
   /**
    * Its agent's last tool failure ("Bash failed: Exit code 1"), until its next
@@ -246,6 +251,7 @@ export interface WorkspaceView extends Workspace {
   activeAgents: number
   /** Open permission / question / decision cards of its agents. */
   approvals: number
+  /** Its agents' errors that need you now (AgentView.error); resolved and dismissed ones are only Activity. */
   errors: number
   /**
    * Most urgent reported state of its agents. `waiting` (on you) only for an
@@ -330,3 +336,5 @@ export type TeamOp =
   | { op: 'answerDecision'; decisionId: string; answer: string }
   | { op: 'addNote'; workspaceId: string; kind: NoteKind; text: string; taskId?: string | null }
   | { op: 'approvePlan'; workspaceId: string }
+  /** Puts an agent's error away (team/errors.ts): kept in Activity, no longer a badge. */
+  | { op: 'dismissError'; sessionId: string }

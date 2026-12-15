@@ -308,6 +308,7 @@ textarea.so-input { resize: vertical; font-family: var(--sans); width: 100%; }
 .so-agent-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .so-agent-status.wait { color: var(--mint); }
 .so-agent-error { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; }
+.so-agent-actions { display: flex; gap: 4px; justify-content: flex-end; margin: -1px 0 3px; }
 /* The Orchestrator's own card panel (InboxPanel), moved in while mounted. */
 .so-approvals { position: relative; flex: 1 1 auto; min-height: 160px; }
 .so-approvals > .inbox { position: absolute; inset: 0; background: var(--bg-2); }

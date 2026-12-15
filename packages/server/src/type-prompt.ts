@@ -137,6 +137,9 @@ export function unconfirmed(r: Submitted): string {
     '(sending it again would paste it twice); if the input is empty, send it again.'
 }
 
+/** How a tile's lastError starts once `claude --resume` found no conversation (session.ts); team/errors.ts reads it. */
+export const NO_CONVERSATION = 'claude --resume found no conversation'
+
 /**
  * Whether `text` (a tile's screen, or its output with escapes stripped) shows
  * `claude --resume <id>` finding no conversation: Claude Code's own message,

@@ -76,7 +76,7 @@ const GROUP: Record<ActivityKind, Exclude<ActivityFilter, 'all'>> = {
   'task-created': 'tasks', 'task-updated': 'tasks', 'task-moved': 'tasks', 'task-assigned': 'tasks', 'task-deleted': 'tasks',
   comment: 'comments', note: 'comments',
   'decision-requested': 'decisions', 'decision-answered': 'decisions', 'decision-withdrawn': 'decisions', 'approval-requested': 'decisions',
-  'agent-started': 'agents', 'agent-stopped': 'agents', 'agent-exited': 'agents', 'agent-error': 'agents',
+  'agent-started': 'agents', 'agent-stopped': 'agents', 'agent-exited': 'agents', 'agent-error': 'agents', 'agent-recovered': 'agents',
   commit: 'git', 'branch-changed': 'git',
 }
 
@@ -85,7 +85,7 @@ export const ACTIVITY_ICON: Record<ActivityKind, string> = {
   'task-created': '+', 'task-updated': '✎', 'task-moved': '→', 'task-assigned': '@', 'task-deleted': '×',
   comment: '❝', note: '⚑',
   'decision-requested': '?', 'decision-answered': '✔', 'decision-withdrawn': '↶', 'approval-requested': '!',
-  'agent-started': '▶', 'agent-stopped': '■', 'agent-exited': '⏻', 'agent-error': '⚠',
+  'agent-started': '▶', 'agent-stopped': '■', 'agent-exited': '⏻', 'agent-error': '⚠', 'agent-recovered': '✓',
   commit: '●', 'branch-changed': '⎇',
 }
 

@@ -63,7 +63,7 @@ export type BoardOp = TeamOp | AgentOp
 /** The ops a screen may send (`team` messages); the rest are the tools' and tring's own. */
 export const TEAM_OPS: ReadonlySet<string> = new Set<TeamOp['op']>([
   'createWorkspace', 'updateWorkspace', 'deleteWorkspace', 'attachTile', 'detachTile', 'setRole', 'createTask',
-  'updateTask', 'moveTask', 'assignTask', 'deleteTask', 'comment', 'answerDecision', 'addNote', 'approvePlan',
+  'updateTask', 'moveTask', 'assignTask', 'deleteTask', 'comment', 'answerDecision', 'addNote', 'approvePlan', 'dismissError',
 ])
 
 export interface BoardContext {

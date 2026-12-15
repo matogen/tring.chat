@@ -1,7 +1,7 @@
 import type { ScreenSnapshot } from '@tring/shared/protocol'
 import type { TeamState, WorkspaceSource, WorkspaceView } from '@tring/shared/team'
 import * as ui from '../overlay.ts'
-import { agentRows, statusWords } from './agents-model.ts'
+import { agentRows, exitActions, statusWords } from './agents-model.ts'
 import { BoardView } from './board-view.ts'
 import { agentDot, agentFor, button, chip, dot, el, saveNumber, savedNumber, sig, workspaceDot } from './dom.ts'
 import {
@@ -292,6 +292,17 @@ export class SuperView {
         else this.host.openTile(r.sessionId)
       }
       list.append(row)
+      // An error that needs you says what to do about it; once it is resolved or dismissed, it is only Activity.
+      if (r.error) {
+        const acts = el('div', 'so-agent-actions')
+        for (const act of exitActions(r.status, a.claude)) {
+          acts.append(act === 'resume'
+            ? button('Resume', 'so-small', () => ctx.host.respawn(r.sessionId, true), 'Start Claude Code again in this conversation (claude --resume)')
+            : button('Restart', 'so-small', () => ctx.host.respawn(r.sessionId, false), 'Start it again in place'))
+        }
+        acts.append(button('Dismiss', 'so-small', () => ctx.host.send({ op: 'dismissError', sessionId: r.sessionId }), 'Put this error away; it stays in Activity'))
+        list.append(acts)
+      }
     }
     if (rows.length === 0) list.append(el('p', 'so-empty-note', 'No agents running. Open a tile in any tab, or ask the orchestrator agent to start a workspace.'))
     this.agentsBox.replaceChildren(head, list)
