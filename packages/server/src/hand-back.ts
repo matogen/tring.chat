@@ -70,6 +70,16 @@ function pending(payload: HookPayload): { tasks: BackgroundTask[]; crons: Sessio
   }
 }
 
+/**
+ * The Stop left work in flight that wakes the agent again: a background
+ * shell, Monitor, subagent, workflow or wakeup. A paused agent, not an idle
+ * one, however quiet its tile is (parking.ts).
+ */
+export function pendingWork(payload: HookPayload): boolean {
+  const { tasks, crons } = pending(payload)
+  return tasks.length > 0 || crons.length > 0
+}
+
 /** Markdown out, for reading the last lines. */
 const plain = (s: string): string => s.replace(/\*\*|__|`/g, '').trim()
 

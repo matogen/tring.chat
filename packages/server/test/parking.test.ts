@@ -9,7 +9,7 @@ type Tile = ParkableSession & { parkedCalls: number; why?: string }
 /** A tile on tab 'p', which is open unless a test says otherwise. */
 function tile(id: string, over: Partial<ParkableSession> = {}): Tile {
   const t: Tile = {
-    id, projectId: 'p', claude: { id: `conv-${id}`, cwd: '/repo' }, tracker: { status: 'done', since: 0 }, pid: 100, parked: null as unknown, wokeAt: 0,
+    id, projectId: 'p', claude: { id: `conv-${id}`, cwd: '/repo' }, tracker: { status: 'done', since: 0 }, pid: 100, parked: null as unknown, wokeAt: 0, heardAt: 0, pausedOnWork: false,
     parkedCalls: 0,
     agentUp: () => true,
     park(why) { if (this.parked) return false; this.parked = { ...this.claude }; this.why = why; this.parkedCalls++; return true },
@@ -64,6 +64,35 @@ describe('parking idle Claude Code tiles to free memory', () => {
     const { p, killed } = parker(tiles, { viewed: new Set(['viewed']), driven: ['ticket'], waiting: ['asks'] })
     expect(await p.sweep()).toEqual([])
     expect(killed).toEqual([])
+  })
+
+  it('a busy agent past 30 minutes stays busy: never parked however long it works', async () => {
+    const a = tile('a', { tracker: { status: 'busy', since: 0 } })
+    for (const at of [31, 90, 6 * 60]) {
+      const { p, killed } = parker([a], { now: () => at * MIN })
+      expect(await p.sweep()).toEqual([])
+      expect(killed).toEqual([])
+    }
+    expect(a.parked).toBeNull()
+  })
+
+  it('leaves alone an agent paused on its own background work (a build, a Monitor, a wakeup), however long it takes', async () => {
+    // Its Stop went done an hour ago, silent since: waiting on a two-hour build.
+    const a = tile('a', { pausedOnWork: true })
+    const { p, killed } = parker([a], { now: () => 3 * 60 * MIN })
+    expect(await p.sweep()).toEqual([])
+    expect(killed).toEqual([])
+  })
+
+  it('leaves alone a tile marked done that is still at work (a ralph loop a Stop hook sent back): idle counts from its last output', async () => {
+    // Went done at 0, has printed or sent hooks right up to a minute ago.
+    const a = tile('a', { heardAt: 59 * MIN })
+    const { p, killed } = parker([a])
+    expect(await p.sweep()).toEqual([])
+    expect(killed).toEqual([])
+    // Silent for the full time once it really is idle: parked then.
+    const later = parker([a], { now: () => (59 + 30) * MIN })
+    expect(await later.p.sweep()).toEqual(['a'])
   })
 
   it('counts idle from when its Claude Code was brought back or typed into, not from when it went done', async () => {

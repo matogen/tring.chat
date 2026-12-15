@@ -178,6 +178,15 @@ export class Session {
   parked: { id: string; cwd: string; why: ParkReason } | null = null
   /** When it was last brought back, typed into or looked at: parking counts idle from here too. */
   wokeAt = 0
+  /**
+   * When its PTY last printed or its agent last sent a hook. The tracker's
+   * `done` does not go back to busy on output, so an agent a Stop hook sent
+   * back to work (a ralph loop) is `done` for as long as it works: parking
+   * counts idle from here too.
+   */
+  heardAt = 0
+  /** Its agent's last Stop left work in flight that wakes it again (hand-back.ts pendingWork): never parked. */
+  pausedOnWork = false
   /** Brought back, and its Claude Code has not reported in yet: what waits to be typed until it has. */
   private wakeQueue: (() => void)[] | null = null
   private wakeTimer: NodeJS.Timeout | null = null
@@ -282,6 +291,7 @@ export class Session {
     })
 
     this.pty.onData((chunk) => {
+      this.heardAt = Date.now()
       this.signal((t, now) => t.output(Buffer.byteLength(chunk), now))
       this.term.write(chunk)
       this.onData?.(chunk)
@@ -470,6 +480,16 @@ export class Session {
   said(text: string): void {
     this.lastMessage = text
     this.stoppedAt = Date.now()
+  }
+
+  /** Its agent sent a hook; see `heardAt`. */
+  heard(): void {
+    this.heardAt = Date.now()
+  }
+
+  /** Its agent stopped, with work in flight or not; see `pausedOnWork`. */
+  paused(onWork: boolean): void {
+    this.pausedOnWork = onWork
   }
 
   /** A prompt went in; see `promptedAt`. */

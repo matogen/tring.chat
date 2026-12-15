@@ -1,5 +1,5 @@
 import type { InboxItem } from '@tring/shared/protocol'
-import { handBackDelay } from './hand-back.ts'
+import { handBackDelay, pendingWork } from './hand-back.ts'
 import { hookOutput, questionsOf, sameInput, type HookPayload, type Inbox } from './inbox.ts'
 
 /** The slice of a Session this needs, so tests can pass a stub. */
@@ -19,6 +19,10 @@ export interface HookSession {
   transcriptAt?(file: string): void
   /** A tool failed with this error (PostToolUseFailure); null once a new prompt goes in. */
   failed?(error: string | null): void
+  /** Its agent sent a hook, any hook: it is alive and at it (parking.ts). */
+  heard?(): void
+  /** Its agent stopped, leaving work in flight that wakes it again, or not (hand-back.ts pendingWork). */
+  paused?(onWork: boolean): void
 }
 
 /**
@@ -77,6 +81,7 @@ export function routeHook(req: HookRequest): Promise<Record<string, unknown> | n
   const { inbox, session, event, payload } = req
   const tool = payload.tool_name
   const input = payload.tool_input
+  session.heard?.()
 
   // Every event says where the agent is, so a move into a worktree is seen on
   // its next tool call. Ending forgets it: the shell's directory is back in charge.
@@ -110,6 +115,7 @@ export function routeHook(req: HookRequest): Promise<Record<string, unknown> | n
     // agent again (hand-back.ts), and not until it has stayed quiet a moment.
     case 'Stop': {
       session.hook()
+      session.paused?.(pendingWork(payload))
       const said = payload.last_assistant_message?.trim() ?? ''
       session.said?.(said)
       if (!said) return Promise.resolve(null)
