@@ -2,7 +2,10 @@ import { describe, it, expect, afterEach } from 'vitest'
 import { mkdtemp, writeFile, chmod } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { Session, claudeConversation, exitWords, processRuns } from '../src/session.ts'
+import { Session, claudeConversation, exitNote } from '../src/session.ts'
+import { routeHook } from '../src/hook-route.ts'
+import { Inbox } from '../src/inbox.ts'
+import { typeBlock } from '../src/type-prompt.ts'
 
 const live: Session[] = []
 afterEach(() => { for (const s of live.splice(0)) s.dispose() })
@@ -130,29 +133,21 @@ describe('Session', () => {
     const s = make('exit 3')
     await waitFor(() => s.tracker.status === 'exited')
     await waitFor(() => s.serialize().includes('exited with code 3'))
-    expect(s.serialize()).toContain('resume its conversation')
+    // It never ran Claude, so there is no conversation to offer back.
+    expect(s.serialize()).toContain('restart it from its tile')
+    expect(s.serialize()).not.toContain('resume')
   })
 
-  it('stays exited on a hook once its process has really gone', async () => {
+  it('stays exited, with its code, when hooks arrive after its PTY has gone', async () => {
     const s = make('exit 3')
     await waitFor(() => s.tracker.status === 'exited')
-    s.alive()
+    const inbox = new Inbox()
+    for (const event of ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'Stop', 'Notification']) {
+      await routeHook({ inbox, session: s, event, payload: { session_id: '0f8e2a6c-1b2d-4c3e-9f4a-5b6c7d8e9f0a', cwd: process.cwd(), tool_name: 'Bash' }, signal: new AbortController().signal })
+    }
     expect(s.tracker.status).toBe('exited')
     expect(s.tracker.exitCode).toBe(3)
-  })
-
-  it('a hook brings back a tile that reads exited while its process runs, and it takes input again', async () => {
-    const s = make()
-    let changes = 0
-    s.onStatusChange = () => { changes++ }
-    // The stuck state: told it exited, its shell (and the agent in it) still running.
-    s.tracker.exit(1, Date.now())
-    s.alive()
-    expect(s.tracker.status).toBe('idle')
-    expect(s.tracker.exitCode).toBeNull()
-    expect(changes).toBe(1)
-    s.write(process.platform === 'win32' ? 'echo back-again\r' : 'echo back-again\n')
-    await waitFor(() => s.serialize().includes('back-again'))
+    expect(typeBlock(s, [])).toBe('exited')
   })
 
   it('ignores a resize once its shell has exited, keeping the screen it ended with', async () => {
@@ -307,17 +302,10 @@ describe('Session', () => {
   })
 })
 
-describe('processRuns / exitWords', () => {
-  it('tells a running process from one that has gone', async () => {
-    expect(processRuns(process.pid)).toBe(true)
-    const { spawn } = await import('node:child_process')
-    const child = spawn(process.execPath, ['-e', ''])
-    await new Promise((r) => child.on('exit', r))
-    expect(processRuns(child.pid!)).toBe(false)
-  })
-
-  it('words an exit with or without its code', () => {
-    expect(exitWords(1)).toBe('exited with code 1')
-    expect(exitWords(undefined)).toBe('exited')
+describe('exitNote', () => {
+  it('says how it ended, and offers its conversation back only when it ran one', () => {
+    expect(exitNote(1, true)).toBe('exited with code 1: restart it, or resume its conversation, from its tile')
+    expect(exitNote(0, false)).toBe('exited with code 0: restart it from its tile')
+    expect(exitNote(undefined, false)).toBe('exited: restart it from its tile')
   })
 })

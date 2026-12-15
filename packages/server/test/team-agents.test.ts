@@ -132,13 +132,4 @@ describe('hook route: tool failures', () => {
     expect(tracker.status).toBe('idle')
     expect(typeBlock(s, [])).toBeNull()
   })
-
-  it('every hook but SessionEnd says the agent is alive, so a stuck tile can come back', async () => {
-    let alive = 0
-    const s = { ...session(), alive() { alive++ } }
-    for (const event of ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUseFailure', 'Stop', 'Notification']) await req(s, event)
-    expect(alive).toBe(6)
-    await req(s, 'SessionEnd', { reason: 'prompt_input_exit' })
-    expect(alive).toBe(6)
-  })
 })

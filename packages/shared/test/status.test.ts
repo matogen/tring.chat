@@ -163,34 +163,17 @@ describe('ActivityTracker', () => {
     }
   })
 
-  it('stays exited while nothing shows the process is alive', () => {
+  it('exited is final: output flushed after the exit, a hook, input or a tick keep it and its code', () => {
     const a = t()
     a.exit(1, 0)
+    a.output(10, 5)
+    a.output(SUSTAINED_BYTES * 4, 10)
+    a.hook(20)
+    a.commandStart(30)
+    a.input(40)
+    a.ack(50)
     a.tick(60_000)
-    a.hook(60_001)
-    a.ack(60_002)
-    expect(a.status).toBe('exited')
-    expect(a.exitCode).toBe(1)
-  })
-
-  it('comes back from exited on output: only a live process prints', () => {
-    const a = t()
-    a.exit(1, 0)
-    a.output(10, 10)
-    expect(a.status).toBe('idle')
-    expect(a.exitCode).toBeNull()
-    a.output(SUSTAINED_BYTES, 20)
-    expect(a.status).toBe('busy')
-  })
-
-  it('revive() brings back an exited tracker and leaves a live one alone', () => {
-    const a = t()
-    a.output(SUSTAINED_BYTES, 0)
-    a.revive(5)
-    expect(a.status).toBe('busy')
-    a.exit(1, 10)
-    a.revive(20)
-    expect(a).toMatchObject({ status: 'idle', exitCode: null, since: 20 })
+    expect(a).toMatchObject({ status: 'exited', exitCode: 1, since: 0 })
   })
 })
 

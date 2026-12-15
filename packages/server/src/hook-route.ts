@@ -19,8 +19,6 @@ export interface HookSession {
   transcriptAt?(file: string): void
   /** A tool failed with this error (PostToolUseFailure); null once a tool works or a prompt goes in. */
   failed?(error: string | null): void
-  /** Its agent sent a hook, so its process may be alive although its tile reads exited. */
-  alive?(): void
   /** Its agent sent a hook, any hook: it is alive and at it (parking.ts). */
   heard?(): void
   /** Its agent stopped, leaving work in flight that wakes it again, or not (hand-back.ts pendingWork). */
@@ -90,9 +88,6 @@ export function routeHook(req: HookRequest): Promise<Record<string, unknown> | n
   if (event === 'SessionEnd') session.agentAt?.(null)
   else if (typeof payload.cwd === 'string' && payload.cwd) session.agentAt?.(payload.cwd)
   if (typeof payload.transcript_path === 'string' && payload.transcript_path) session.transcriptAt?.(payload.transcript_path)
-  // The agent is talking, so a tile that reads exited may be stuck (Session.alive). Not
-  // SessionEnd: a Claude Code on its way out says that just before its shell exits.
-  if (event !== 'SessionEnd') session.alive?.()
   if (ACTIVE.has(event)) inbox.cancelReply(session.id)
 
   switch (event) {

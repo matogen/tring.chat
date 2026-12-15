@@ -323,7 +323,7 @@ export class Session {
       this.signal((t, now) => t.exit(exitCode, now))
       // Said on its screen too: otherwise its last frame, an agent at its
       // prompt, looks alive while nothing typed into it can reach anything.
-      const said = `\r\n\x1b[0m\x1b[2m[${exitWords(exitCode)}: restart it, or resume its conversation, from its tile]\x1b[0m\r\n`
+      const said = `\r\n\x1b[0m\x1b[2m[${exitNote(exitCode, this.claude !== null)}]\x1b[0m\r\n`
       this.term.write(said)
       this.onData?.(said)
       this.onExit?.(exitCode)
@@ -529,16 +529,6 @@ export class Session {
     this.lastError = error
   }
 
-  /**
-   * Its agent sent a hook (hook-route.ts). A tile that reads exited while its
-   * process still runs is stuck, refusing every prompt: this brings it back.
-   * Only `exited` once the PTY's process has really gone.
-   */
-  alive(): void {
-    if (this.disposed || this.tracker.status !== 'exited' || !processRuns(this.pty.pid)) return
-    this.signal((t, now) => t.revive(now))
-  }
-
   /** Where the running conversation is recorded. Only an absolute .jsonl is kept. */
   transcriptAt(file: string): void {
     if (path.isAbsolute(file) && file.endsWith('.jsonl')) this.transcript = file
@@ -713,18 +703,11 @@ export class Session {
   }
 }
 
-/** How a PTY's end reads on its screen and in the agent view. */
-export function exitWords(code: number | undefined): string {
-  return typeof code === 'number' ? `exited with code ${code}` : 'exited'
-}
-
-/** Whether a process with this pid still runs (signal 0 only checks). */
-export function processRuns(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (err) {
-    // Running, but not ours to signal.
-    return (err as NodeJS.ErrnoException).code === 'EPERM'
-  }
+/**
+ * What an exited tile says on its screen: how it ended, and what its tile
+ * offers (web exitActions): a restart, and its conversation back only when it ran one.
+ */
+export function exitNote(code: number | undefined, claude: boolean): string {
+  const how = typeof code === 'number' ? `exited with code ${code}` : 'exited'
+  return `${how}: ${claude ? 'restart it, or resume its conversation, from its tile' : 'restart it from its tile'}`
 }
