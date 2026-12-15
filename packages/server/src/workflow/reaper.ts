@@ -12,7 +12,14 @@ import { promisify } from 'node:util'
  * under a live tile whose agent is up is left alone, however it got there.
  */
 
-export interface Proc { pid: number; ppid: number; started: string; name?: string }
+export interface Proc {
+  pid: number
+  ppid: number
+  started: string
+  name?: string
+  /** Its whole command line, where it is known (not on Windows). */
+  args?: string
+}
 
 const run = promisify(execFile)
 
@@ -24,9 +31,20 @@ export async function listProcesses(platform: NodeJS.Platform = process.platform
     { timeout: 30_000, windowsHide: true, maxBuffer: 8 * 2 ** 20 })
     return parse(stdout)
   }
-  const { stdout } = await run('ps', ['-A', '-o', 'pid=', '-o', 'ppid=', '-o', 'lstart='], { timeout: 15_000, maxBuffer: 8 * 2 ** 20 })
-  return stdout.split(/\r?\n/).map((l) => /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(l)).filter((m): m is RegExpExecArray => !!m)
-    .map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), started: m[3]! }))
+  // The C locale, so the start time has the one shape parsePs reads.
+  const { stdout } = await run('ps', ['-A', '-o', 'pid=', '-o', 'ppid=', '-o', 'lstart=', '-o', 'args='],
+    { timeout: 15_000, maxBuffer: 32 * 2 ** 20, env: { ...process.env, LC_ALL: 'C' } })
+  return parsePs(stdout)
+}
+
+/** `ps -o pid=,ppid=,lstart=,args=`: each process, named after the program its command line runs. */
+export function parsePs(out: string): Proc[] {
+  const line = /^\s*(\d+)\s+(\d+)\s+([A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \d{4})\s*(.*?)\s*$/
+  return out.split(/\r?\n/).map((l) => line.exec(l)).filter((m): m is RegExpExecArray => !!m).map((m) => {
+    const args = m[4]!
+    const name = (args.split(' ')[0] ?? '').split('/').pop()
+    return { pid: Number(m[1]), ppid: Number(m[2]), started: m[3]!, ...(name ? { name } : {}), ...(args ? { args } : {}) }
+  })
 }
 
 function parse(out: string): Proc[] {
