@@ -305,7 +305,12 @@ The agents keep their tasks' columns true, comment, @mention each other and
 ask the user for decisions themselves; their tools are the tring-team MCP
 server (Settings → Workflow installs it). Pass the user's words on with
 \`comment\` (an @mention reaches that agent) or \`answer_comment\`, and assign
-the next task when an agent finishes. Nothing is pushed and no pull request
+the next task when an agent finishes. tring tells you, in a "[tring team]"
+message, when a team agent ends a turn or a task moves to review or done,
+with the review column and the unassigned backlog: hand review to the
+code-reviewer and assign the next task (within the limit) without waiting for
+the user. Their routine news is yours to act on, not the user's: bring the
+user in only through a decision that only they can make. Nothing is pushed and no pull request
 is opened without the user asking: tell the agents so, and never do it
 yourself. Workspaces the user made, or tring found from the tiles, appear too;
 you may add tasks and comments there, but start agents only where the user

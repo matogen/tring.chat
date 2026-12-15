@@ -72,6 +72,8 @@ export interface HttpOptions {
   gate?: (sessionId: string, tool: string, input: Record<string, unknown>) => GateDecision | null
   /** Whether a tile is a multi-PR ticket's, driven by the runner: its turns make no reply cards (hook-route.ts). */
   driven?: (sessionId: string) => boolean
+  /** Whether a tile is a Super-Orchestrator team agent's, whose turns go to the orchestrator: no reply cards (hook-route.ts). */
+  teamAgent?: (sessionId: string) => boolean
   /** Every hook event from a tile, by session id (the workflow watches its agents with it). */
   onHook?: (sessionId: string, event: string, payload?: HookPayload) => void
   /** Each usage report as it is read; the workflow's quota guard uses its limits. */
@@ -393,6 +395,7 @@ export function createHandler(opts: HttpOptions) {
       const output = await routeHook({
         inbox: opts.inbox, session: s, event: body.event, payload,
         signal: gone.signal, onPermission: opts.onPermission, driven: opts.driven?.(s.id) ?? false,
+        teamAgent: opts.teamAgent?.(s.id) ?? false,
         ...(opts.gate ? { gate: (tool: string, input: Record<string, unknown>) => opts.gate!(s.id, tool, input) } : {}),
       })
       if (gone.signal.aborted) return

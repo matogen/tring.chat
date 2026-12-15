@@ -19,6 +19,7 @@ describe('workflow settings', () => {
     expect(s.get()).toEqual({
       autoMerge: true, maxActiveAgents: 8, maxChecks: 2, closeIdleAgents: true, reapOrphans: true, parkIdleMinutes: 30, parkAwayMinutes: 10, wakeAtOnce: 2,
       superOrchestrator: false,
+      notifyTeamFinished: false,
       multiPr: false,
       requireFreshReview: true,
       autoRestack: 'auto',
@@ -73,6 +74,8 @@ describe('workflow settings', () => {
     expect(await s.update({ superOrchestrator: 'yes' })).toMatchObject({ superOrchestrator: false })
     expect(await s.update({ superOrchestrator: true })).toMatchObject({ superOrchestrator: true })
     expect(await s.update({ superOrchestrator: 1 })).toMatchObject({ superOrchestrator: true })
+    expect(s.get().notifyTeamFinished).toBe(false)
+    expect(await s.update({ notifyTeamFinished: true })).toMatchObject({ notifyTeamFinished: true })
   })
 
   it('ignores values of the wrong kind and keys it does not know', async () => {

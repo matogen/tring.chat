@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { ProjectInfo, SessionInfo } from '@tring/shared/protocol'
 import type { Actor, TeamState } from '@tring/shared/team'
+import { routeHook } from '../src/hook-route.ts'
 import { Inbox, type Timers } from '../src/inbox.ts'
 import { TeamStore } from '../src/team/store.ts'
 import { DECISION_CARD, PLAN_CARD, Team, type Delivery, type TeamSession } from '../src/team/team.ts'
@@ -232,5 +233,77 @@ describe('Inbox.syncTeam', () => {
     expect(added).toEqual(['r1', `${PLAN_CARD}w`])
     inbox.syncTeam([])
     expect(inbox.list().map((i) => i.kind).sort()).toEqual(['reply', 'workflow'])
+  })
+})
+
+describe('Team service: a team agent reports to the orchestrator, not the user', () => {
+  const agent: Actor = { kind: 'agent', sessionId: 's1', label: 'tile0' }
+  /** s1 has T1; s2 is an ordinary tile in the same derived workspace. */
+  async function team() {
+    const r = await rig()
+    await r.settle()
+    const ws = r.sent.at(-1)!.workspaces[0]!.id
+    const t1 = r.team.apply({ op: 'createTask', workspaceId: ws, title: 'Bug 3' }, orch).id!
+    r.team.apply({ op: 'createTask', workspaceId: ws, title: 'Bug 4' }, orch)
+    r.team.apply({ op: 'assignTask', taskId: t1, sessionId: 's1' }, orch)
+    await r.settle()
+    r.delivered.length = 0
+    return { ...r, ws, t1 }
+  }
+  const wakes = (d: Delivery[]): Delivery[] => d.filter((x) => x.why === 'wake')
+
+  it('its Stop with no question raises no card, logs activity and wakes the orchestrator', async () => {
+    const r = await team()
+    expect(r.team.teamAgent('s1')).toBe(true)
+    const said = 'My plan does not clash with T1. Committed in 9cc68f5; T1 stays in review. Nothing is needed from you.'
+    r.team.onHook('s1', 'Stop', { last_assistant_message: said })
+    await routeHook({
+      inbox: r.inbox, session: { id: 's1', hook() {}, setClaude() {} }, event: 'Stop', payload: { last_assistant_message: said },
+      signal: new AbortController().signal, teamAgent: r.team.teamAgent('s1'),
+    })
+    await new Promise((res) => setTimeout(res, 1600))
+    expect(r.inbox.list().filter((i) => i.kind === 'reply')).toEqual([])
+    expect(wakes(r.delivered)).toEqual([expect.objectContaining({ to: { kind: 'orchestrator' }, workspaceId: r.ws, taskId: r.t1 })])
+    const text = wakes(r.delivered)[0]!.text
+    expect(text).toContain('tile0 finished a turn on T1 (backlog)')
+    expect(text).toContain('Unassigned backlog: T2')
+    expect(text).toContain('Agents: ')
+    expect(r.store.get().activity[0]).toMatchObject({ kind: 'agent-stopped', workspaceId: r.ws })
+  })
+
+  it('an ordinary tile is not a team agent: its Stop keeps the "done" card and wakes no one', async () => {
+    const r = await team()
+    expect(r.team.teamAgent('s2')).toBe(false)
+    r.team.onHook('s2', 'Stop', { last_assistant_message: 'Done.' })
+    expect(wakes(r.delivered)).toEqual([])
+  })
+
+  it('a Stop paused on its own background work wakes no one', async () => {
+    const r = await team()
+    r.team.onHook('s1', 'Stop', { last_assistant_message: 'Waiting for the build.', background_tasks: [{ id: 'b1', type: 'monitor', status: 'running' }] } as never)
+    expect(wakes(r.delivered)).toEqual([])
+  })
+
+  it('"Notify me when team agents finish" gives the card back', async () => {
+    const r = await team()
+    ;(r.settings as { notifyTeamFinished?: boolean }).notifyTeamFinished = true
+    expect(r.team.teamAgent('s1')).toBe(false)
+  })
+
+  it('request_decision still raises a card', async () => {
+    const r = await team()
+    r.team.apply({ op: 'requestDecision', workspaceId: r.ws, taskId: r.t1, question: 'Ship behind a flag?' }, agent)
+    await r.settle()
+    expect(r.inbox.list().map((i) => i.kind)).toEqual(['decision'])
+  })
+
+  it('moving a task to review or done wakes the orchestrator with the backlog; its own moves do not', async () => {
+    const r = await team()
+    r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'review', index: 0 }, agent)
+    expect(wakes(r.delivered)).toEqual([expect.objectContaining({ taskId: r.t1, replaces: 'agent:s1' })])
+    expect(wakes(r.delivered)[0]!.text).toMatch(/tile0 moved T1 Bug 3 to review\..*In review: T1\. Unassigned backlog: T2\./)
+    r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'in-progress', index: 0 }, agent)
+    r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'done', index: 0 }, orch)
+    expect(wakes(r.delivered)).toHaveLength(1)
   })
 })

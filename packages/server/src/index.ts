@@ -368,6 +368,7 @@ async function main(): Promise<void> {
     tickets: () => ticketInputs(tickets.list(), runner.ticketViews()),
     broadcast: (state) => hubRef?.broadcastTeam(state),
     deliver: deliverer,
+    orchestratorUp: () => agent.enabled,
   })
   const tileTools = new TileTools({ team, session: (id) => pm.findSession(id) })
   const teamFlow: TeamFlow = new TeamFlow({
@@ -474,6 +475,7 @@ async function main(): Promise<void> {
     gate: (id, tool, input) => runner.gate(id, tool, input),
     onHook: (id, event, payload) => { runner.onHook(id, event, payload?.source); team.onHook(id, event, payload) },
     driven: (id) => runner.drives(id),
+    teamAgent: (id) => team.teamAgent(id),
     onUsage: (report) => { limits = report.limits },
     cleanup: { plan: (id) => runner.cleanupPlan(id), run: (id, items) => runner.cleanup(id, items) },
     speech,

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { InboxAction, InboxItem, ProjectInfo, SessionInfo } from '@tring/shared/protocol'
 import type { Actor, AgentView, TeamState, TileRef, Workspace, WorkspaceGit } from '@tring/shared/team'
+import { asksUser, handBackDelay } from '../hand-back.ts'
 import type { HookPayload, Timers } from '../inbox.ts'
 import { agentViews, transcriptModel, type AgentInput } from './agents.ts'
 import { apply as applyOp, type ApplyResult, type BoardOp, type BoardState } from './board.ts'
@@ -23,11 +24,13 @@ import type { TeamStore } from './store.ts'
 export interface Delivery {
   to: { kind: 'tile'; sessionId: string | null; tile: TileRef | null } | { kind: 'orchestrator' }
   text: string
-  why: 'mention' | 'assignment' | 'decision' | 'plan'
+  why: 'mention' | 'assignment' | 'decision' | 'plan' | 'wake'
   workspaceId: string
   taskId: string | null
   /** A decision's answer: Team.delivered(decisionId) once it is typed. */
   decisionId?: string
+  /** A newer delivery with the same key takes the place of one still queued (an agent's latest news, not all of it). */
+  replaces?: string
 }
 
 /**
@@ -58,13 +61,15 @@ export interface TeamSession {
 
 export interface TeamDeps {
   store: TeamStore
-  settings(): { superOrchestrator: boolean; maxAgents: number }
+  settings(): { superOrchestrator: boolean; maxAgents: number; notifyTeamFinished?: boolean }
   projects(): ProjectInfo[]
   session(id: string): TeamSession | undefined
   inbox: { list(): InboxItem[]; syncTeam(items: InboxItem[], announce?: boolean): void }
   tickets(): TicketInput[]
   broadcast(state: TeamState): void
   deliver?: DeliveryQueue
+  /** The orchestrator agent is on, so a team agent's news has someone to go to; absent, it is. */
+  orchestratorUp?(): boolean
   place?(dir: string): Promise<TilePlace | null>
   model?(transcript: string): Promise<string | null>
   now?(): number
@@ -235,7 +240,69 @@ export class Team {
       }
     }
     if (event === 'SessionStart' || (event === 'PostToolUse' && /\bgit\b/.test(command))) void this.lookup(s.agentCwd ?? s.cwd, true)
+    if (event === 'Stop') this.finished(s, payload ?? {})
     this.changed()
+  }
+
+  /**
+   * A team agent's turn ends with routine news, not a question for you: the
+   * end of its turn goes to the orchestrator and the workspace's activity, and
+   * no "finished" card is left in your inbox (hook-route.ts). Unless you asked
+   * for those cards, or there is no orchestrator to take it.
+   */
+  teamAgent(sessionId: string): boolean {
+    if (!this.enabled || this.d.settings().notifyTeamFinished === true || !this.orchestratorUp()) return false
+    return this.member(sessionId) !== null
+  }
+
+  /** A tile with a role or a task in a workspace: one of a team's agents, with its workspace. */
+  private member(sessionId: string): { agent: AgentView; workspaceId: string } | null {
+    if (!this.current || this.stale) this.compute()
+    const a = this.agents.find((x) => x.sessionId === sessionId)
+    return a?.workspaceId && (a.role || a.taskIds.length) ? { agent: a, workspaceId: a.workspaceId } : null
+  }
+
+  private orchestratorUp(): boolean {
+    return this.d.orchestratorUp?.() ?? true
+  }
+
+  /** A team agent's Stop that hands back (not one paused on its own background work): activity, and the orchestrator woken. */
+  private finished(s: TeamSession, payload: HookPayload): void {
+    const said = payload.last_assistant_message?.trim() ?? ''
+    if (!said || handBackDelay(payload, said) === null) return
+    const m = this.member(s.id)
+    if (!m) return
+    const actor = this.agentActor(s)
+    const tasks = this.d.store.get().tasks.filter((t) => m.agent.taskIds.includes(t.id))
+    const on = tasks.length ? ` on ${tasks.map((t) => `${t.key} (${t.column})`).join(', ')}` : ''
+    const first = said.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? ''
+    this.run({ op: 'logActivity', workspaceId: m.workspaceId, kind: 'agent-stopped', sessionId: s.id, text: `${actor.label} finished a turn${on}: ${cut(first, 200)}` }, actor)
+    const asks = asksUser(said) ? ' It ends with a question: answer it with a comment, or request_decision if only the user can.' : ''
+    this.wake(m.workspaceId, tasks[0]?.id ?? null, `agent:${s.id}`,
+      `${actor.label} finished a turn${on}.${asks} It said: "${cut(said.replace(/\s+/g, ' '), 600)}"`)
+  }
+
+  /**
+   * The orchestrator, told what happened in a workspace and what is left, so it
+   * assigns the next task and hands review to the code-reviewer without the
+   * user prodding it. Queued per agent or task: only the latest of each waits.
+   */
+  private wake(workspaceId: string, taskId: string | null, key: string, event: string): void {
+    if (!this.orchestratorUp()) return
+    const board = this.d.store.get()
+    const w = this.found.find((f) => f.workspace.id === workspaceId)?.workspace ?? board.workspaces.find((x) => x.id === workspaceId)
+    if (!w) return
+    const tasks = board.tasks.filter((t) => t.workspaceId === workspaceId).sort((a, b) => a.order - b.order)
+    const keys = (xs: typeof tasks): string => xs.length ? xs.map((t) => t.key).join(', ') : 'none'
+    const backlog = tasks.filter((t) => t.column === 'backlog' && !t.assignee)
+    const review = tasks.filter((t) => t.column === 'review')
+    const live = this.agents.filter((a) => a.workspaceId === workspaceId && a.claude && a.status !== 'exited').length
+    const text = [
+      `[tring team] ${w.name}: ${event}`,
+      `In review: ${keys(review)}. Unassigned backlog: ${keys(backlog)}. Agents: ${live} of ${w.maxAgents}.`,
+      'Hand review tasks to the code-reviewer, assign the next backlog task while under the limit, and request_decision only for what only the user can decide. If nothing needs doing, do nothing.',
+    ].join(' ')
+    this.deliver.enqueue({ to: { kind: 'orchestrator' }, why: 'wake', workspaceId, taskId, text, replaces: key })
   }
 
   /** GET /api/team/workspaces/:id/git; null for no such workspace or while off. */
@@ -402,6 +469,11 @@ export class Team {
         })
       }
     }
+    // Ready for review, or done: the orchestrator moves the work on (its own moves it knows of).
+    if (op.op === 'moveTask' && (op.column === 'review' || op.column === 'done') && actor.kind !== 'orchestrator') {
+      const t = board.tasks.find((x) => x.id === op.taskId)
+      if (t) this.wake(t.workspaceId, t.id, actor.sessionId ? `agent:${actor.sessionId}` : `task:${t.id}`, `${actor.label} moved ${t.key} ${t.title} to ${t.column}.`)
+    }
     if (op.op === 'approvePlan') {
       const w = board.workspaces.find((x) => x.id === op.workspaceId)
       if (w) this.deliver.enqueue({ to: { kind: 'orchestrator' }, why: 'plan', workspaceId: w.id, taskId: null, text: `[tring team] The plan for ${w.name} is approved: assign its tasks.` })
@@ -493,6 +565,11 @@ export class Team {
 /** The one state sent when the setting is switched off. */
 export function disabled(): TeamState {
   return { enabled: false, workspaces: [], tasks: [], comments: [], decisions: [], notes: {}, agents: [], activity: [] }
+}
+
+/** At most `n` characters, with an ellipsis when cut. */
+function cut(text: string, n: number): string {
+  return text.length > n ? `${text.slice(0, n - 1)}…` : text
 }
 
 /** A tile name as a mention: "Payments API" → "payments-api". */

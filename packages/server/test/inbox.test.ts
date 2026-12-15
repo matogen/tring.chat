@@ -221,6 +221,35 @@ describe('routeHook', () => {
     expect(s.hooks).toBe(2)
   })
 
+  it('leaves no reply card when a team agent stops: its news goes to the orchestrator (team.ts)', async () => {
+    vi.useFakeTimers()
+    const inbox = mkInbox()
+    const s = session()
+    const said = 'My plan does not clash with T1; committed in 9cc68f5, T3 stays in review. Nothing needed from you.'
+    await routeHook({ inbox, session: s, event: 'Stop', payload: { last_assistant_message: said }, signal: new AbortController().signal, teamAgent: true })
+    expect(s.hooks).toBe(1)
+    vi.runAllTimers()
+    vi.useRealTimers()
+    expect(inbox.list()).toEqual([])
+  })
+
+  it('still cards a team agent\'s permission prompt and question', async () => {
+    const inbox = mkInbox()
+    const s = session()
+    void routeHook({ inbox, session: s, event: 'PermissionRequest', payload: { tool_name: 'Bash', tool_input: { command: 'rm x' } }, signal: new AbortController().signal, teamAgent: true })
+    void routeHook({ inbox, session: s, event: 'PreToolUse', payload: { tool_name: 'AskUserQuestion', tool_input: ask }, signal: new AbortController().signal, teamAgent: true })
+    expect(inbox.list().map((i) => i.kind)).toEqual(['permission', 'question'])
+  })
+
+  it('still leaves a reply card when an ordinary (non-team) tile stops', async () => {
+    vi.useFakeTimers()
+    const inbox = mkInbox()
+    await routeHook({ inbox, session: session(), event: 'Stop', payload: { last_assistant_message: 'Done.' }, signal: new AbortController().signal, teamAgent: false })
+    vi.runAllTimers()
+    vi.useRealTimers()
+    expect(inbox.list()).toMatchObject([{ kind: 'reply', message: 'Done.' }])
+  })
+
   it('clears a permission card when that same tool has run', async () => {
     const inbox = mkInbox()
     const s = session()

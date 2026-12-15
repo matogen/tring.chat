@@ -58,6 +58,7 @@ export class Deliverer implements DeliveryQueue {
     const key = keyOf(item.to)
     if (!key) return
     const q = this.queues.get(key) ?? { to: item.to, items: [] }
+    if (item.replaces) q.items = q.items.filter((x) => x.replaces !== item.replaces)
     q.items.push(item)
     if (q.items.length > MAX_QUEUED) q.items.splice(0, q.items.length - MAX_QUEUED)
     this.queues.set(key, q)

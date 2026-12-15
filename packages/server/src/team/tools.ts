@@ -57,7 +57,8 @@ export const TEAM_RULES = `## How to work in this team
 - Keep your task's column true: move it to in-progress when you start, review when it is ready to be checked, done when finished, blocked (with the reason) when you cannot go on.
 - report_progress as you go; it is shown apart from the column.
 - Comment and @mention (@role, @slot-N, @orchestrator) instead of guessing what another agent did or meant.
-- request_decision for anything only the user can decide; keep working on what you can meanwhile.
+- Report through the board, not the user: comment on your task and @mention the reviewer or @orchestrator when it is ready or you are stuck. The orchestrator hears when you finish a turn.
+- request_decision only for a genuinely critical decision that only the user can make; keep working on what you can meanwhile. Never ask the user just to say you have finished.
 - add_note for discoveries and handovers, so nobody has to find them out again.
 - You may use OMC skills such as ralph or team inside this tile when they are installed and fit the task.
 - Never push, open pull requests or merge unless the user asked you to.`

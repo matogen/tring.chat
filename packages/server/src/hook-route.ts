@@ -61,6 +61,13 @@ export interface HookRequest {
    * of a turn is no "finished, waiting for you" card.
    */
   driven?: boolean
+  /**
+   * The tile is a Super-Orchestrator team agent's (a role or a task in a
+   * workspace): the end of its turn goes to the orchestrator and the
+   * workspace's activity (team.ts onHook), not to your inbox. What needs you
+   * still reaches you: permission prompts, questions, request_decision.
+   */
+  teamAgent?: boolean
 }
 
 export interface GateDecision {
@@ -121,7 +128,8 @@ export function routeHook(req: HookRequest): Promise<Record<string, unknown> | n
       if (!said) return Promise.resolve(null)
       // A ticket's agent hands back to the runner, not to you: it acts on the
       // agent's report, and reminds an agent that stopped without one.
-      if (req.driven) { inbox.cancelReply(session.id); inbox.working(session.id); return Promise.resolve(null) }
+      // A team agent's the same, to the orchestrator: a routine "done" is not yours to answer.
+      if (req.driven || req.teamAgent) { inbox.cancelReply(session.id); inbox.working(session.id); return Promise.resolve(null) }
       const delay = handBackDelay(payload, said)
       // Paused, not finished: a card from an earlier hand-back is over too.
       if (delay === null) { inbox.cancelReply(session.id); inbox.working(session.id) }

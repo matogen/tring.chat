@@ -22,6 +22,12 @@ describe('Settings → Workflow', () => {
     for (const c of controls) expect(c.disabled).toBe(c.later)
   })
 
+  it('offers "Notify me when team agents finish", off by default, only with the Super-Orchestrator on', () => {
+    expect(workflowControls({ ...DEFAULT_WORKFLOW, superOrchestrator: false }).some((c) => c.key === 'notifyTeamFinished')).toBe(false)
+    const c = workflowControls({ ...DEFAULT_WORKFLOW, superOrchestrator: true }).find((x) => x.key === 'notifyTeamFinished')!
+    expect(c).toMatchObject({ kind: 'toggle', value: false, label: 'Notify me when team agents finish' })
+  })
+
   it('offers the agents slider from 4 to 16 at its current value', () => {
     const slider = workflowControls({ ...on, maxAgents: 9 }).find((c) => c.key === 'maxAgents')!
     expect(slider).toMatchObject({ kind: 'slider', min: 4, max: 16, value: 9 })

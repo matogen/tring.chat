@@ -74,6 +74,11 @@ export interface WorkflowSettings {
   wakeAtOnce: number
   /** Super-Orchestrator: the Orchestrator becomes a command centre of projects, feature workspaces, task boards and the agent team (team.ts). */
   superOrchestrator: boolean
+  /**
+   * A Super-Orchestrator team agent finishing a turn leaves you a card too. Off (the default), the end
+   * of its turn goes to the orchestrator and the workspace's activity only (team.ts).
+   */
+  notifyTeamFinished: boolean
 }
 
 export const MIN_ACTIVE = 1
@@ -110,6 +115,7 @@ export const DEFAULT_WORKFLOW: Readonly<WorkflowSettings> = Object.freeze({
   parkAwayMinutes: 10,
   wakeAtOnce: 2,
   superOrchestrator: false,
+  notifyTeamFinished: false,
 })
 
 /** Whole agents, within the slider's range. */
@@ -124,7 +130,7 @@ export function clampAgents(n: number): number {
  */
 export function mergeWorkflow(base: WorkflowSettings, patch: unknown): WorkflowSettings {
   const p = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch as Record<string, unknown> : {}
-  const bool = (k: 'multiPr' | 'requireFreshReview' | 'testFirst' | 'integrationCheck' | 'combinedPr' | 'autoMerge' | 'closeIdleAgents' | 'reapOrphans' | 'superOrchestrator'): boolean =>
+  const bool = (k: 'multiPr' | 'requireFreshReview' | 'testFirst' | 'integrationCheck' | 'combinedPr' | 'autoMerge' | 'closeIdleAgents' | 'reapOrphans' | 'superOrchestrator' | 'notifyTeamFinished'): boolean =>
     typeof p[k] === 'boolean' ? p[k] as boolean : base[k]
   const lines = p['maxPrLines']
   return {
@@ -153,6 +159,7 @@ export function mergeWorkflow(base: WorkflowSettings, patch: unknown): WorkflowS
     parkAwayMinutes: whole(p['parkAwayMinutes'], 0, MAX_PARK_MINUTES, base.parkAwayMinutes ?? DEFAULT_WORKFLOW.parkAwayMinutes),
     wakeAtOnce: whole(p['wakeAtOnce'], MIN_WAKE, MAX_WAKE, base.wakeAtOnce ?? DEFAULT_WORKFLOW.wakeAtOnce),
     superOrchestrator: typeof p['superOrchestrator'] === 'boolean' ? p['superOrchestrator'] : base.superOrchestrator ?? false,
+    notifyTeamFinished: typeof p['notifyTeamFinished'] === 'boolean' ? p['notifyTeamFinished'] : base.notifyTeamFinished ?? false,
   }
 }
 

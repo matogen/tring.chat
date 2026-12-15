@@ -38,6 +38,13 @@ export function workflowControls(s: WorkflowSettings): WorkflowControl[] {
     hint: 'The Orchestrator becomes a command centre: every project and feature workspace, each with a Kanban board, ' +
       'its terminals, activity and context, and a team of agents that works the tasks and asks you for decisions. Off, nothing changes.',
   }))
+  if (s.superOrchestrator) {
+    out.push(now({
+      key: 'notifyTeamFinished', kind: 'toggle', value: s.notifyTeamFinished, label: 'Notify me when team agents finish',
+      hint: 'Off, a workspace agent finishing a turn tells the orchestrator, which assigns the next task or hands it to review; ' +
+        'you get a card only for permissions, decisions and failures. On, you also get its "finished" card.',
+    }))
+  }
   // Any tile, workflow or not.
   out.push(now({
     key: 'parkIdleMinutes', kind: 'slider', value: s.parkIdleMinutes, min: 0, max: MAX_PARK_MINUTES, label: 'Park idle Claude tiles after (minutes)',

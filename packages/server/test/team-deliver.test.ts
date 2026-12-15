@@ -42,6 +42,20 @@ const toTile = (s: { id: string; slot: number; claude?: { id: string } | null },
 })
 
 describe('Deliverer', () => {
+  it('keeps only the latest queued wake per key for a busy orchestrator', () => {
+    const r = rig()
+    const o = tile('orch', -1, { tracker: { status: 'busy', since: 10_000 } })
+    r.setOrch(o)
+    const wake = (text: string, replaces: string): Delivery => ({ to: { kind: 'orchestrator' }, text, why: 'wake', workspaceId: 'w', taskId: null, replaces })
+    r.d.enqueue(wake('s1 moved T1 to review', 'agent:s1'))
+    r.d.enqueue(wake('s2 finished', 'agent:s2'))
+    r.d.enqueue(wake('s1 finished a turn on T1 (review)', 'agent:s1'))
+    o.tracker = { status: 'idle', since: 10_000 }
+    r.later(1500)
+    r.d.tick(); r.d.tick(); r.d.tick()
+    expect(o.typed).toEqual(['s2 finished', 's1 finished a turn on T1 (review)'])
+  })
+
   it('types into a free Claude tile at once, first in first out, one prompt per tick', () => {
     const r = rig()
     const s = r.add(tile('s1', 0))
