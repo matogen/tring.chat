@@ -50,6 +50,9 @@ async function rig(on = true) {
   const projects = (): ProjectInfo[] => [{ id: 'p1', name: 'Alpha', root: '/src', sessions: [...sessions.values()].map((s) => s.info()) }]
   /** The files each transcript has edited. */
   const edited = new Map<string, string[]>()
+  /** Folders whose git lookup waits until the test lets it go. */
+  const held = new Map<string, () => void>()
+  const hold = new Set<string>()
   /** How often a transcript's edits were read. */
   const reads = { edits: 0 }
   const inbox = new Inbox(() => 1, () => 'card')
@@ -60,7 +63,10 @@ async function rig(on = true) {
   const team = new Team({
     store, settings: () => settings, projects, session: (x) => sessions.get(x), inbox, tickets: () => [],
     broadcast: (s) => sent.push(s), deliver: { enqueue: (d) => delivered.push(d) },
-    place: async (d) => places.get(d) ?? null, model: async () => null, opening: async () => null,
+    place: async (d) => {
+      if (hold.has(d)) await new Promise<void>((go) => held.set(d, go))
+      return places.get(d) ?? null
+    }, model: async () => null, opening: async () => null,
     edits: async (t) => { reads.edits++; return edited.get(t) ?? [] },
     now: () => 1000 + id, newId: () => `id${++id}`, timers,
   })
@@ -70,7 +76,7 @@ async function rig(on = true) {
   }
   // As start() does, without the git interval.
   team.changed()
-  return { team, store, settings, sessions, places, edited, reads, inbox, sent, delivered, settle }
+  return { team, store, settings, sessions, places, edited, reads, hold, held, inbox, sent, delivered, settle }
 }
 
 describe('Team service: off means off', () => {
@@ -168,6 +174,25 @@ describe('Team service: live state', () => {
     expect(ws.find((w) => w.sessionIds.includes('s1'))!.name).toBe('feature/pay')
     // One edit each side: no majority, so not the worktree's.
     expect(ws.find((w) => w.sessionIds.includes('s2'))!.name).toBe('tile1')
+  })
+
+  it('does not join a worktree while the folders holding most of its edits are not placed yet', async () => {
+    const r = await rig()
+    const main: TilePlace = { repo: 'shop', root: '/src/shop', branch: 'trunk', worktree: null, defaultBranch: 'trunk' }
+    for (const id of ['s1', 's2']) r.places.set(`/src/${id}`, main)
+    r.places.set('/src/shop/app', main)
+    r.places.set('/src/shop-pay/m0', { repo: 'shop', root: '/src/shop', branch: 'feature/pay', worktree: '/src/shop-pay', defaultBranch: 'trunk' })
+    // Nine edits in its main checkout, whose lookup is slow; one in a worktree, placed at once.
+    r.hold.add('/src/shop/app')
+    r.sessions.get('s1')!.transcript = '/t/s1.jsonl'
+    r.edited.set('/t/s1.jsonl', [...Array.from({ length: 9 }, (_, i) => `/src/shop/app/f${i}.ts`), '/src/shop-pay/m0/a.ts'])
+    const of = (): string => r.sent.at(-1)!.workspaces.find((w) => w.sessionIds.includes('s1'))!.name
+    r.team.changed()
+    for (let i = 0; i < 3; i++) await r.settle()
+    expect(of()).toBe('tile0')
+    r.held.get('/src/shop/app')!()
+    for (let i = 0; i < 3; i++) await r.settle()
+    expect(of()).toBe('tile0')
   })
 
   it('takes edits from the Edit/Write hooks and reads a transcript once, however often git is refreshed', async () => {

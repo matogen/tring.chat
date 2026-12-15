@@ -670,7 +670,7 @@ export class Team {
    * tile that works in its main checkout. Only a linked worktree counts: a
    * main checkout's branch never groups tiles (discover.ts). Every folder
    * counts, by its place; those not placed yet are looked up (a few at a
-   * time, busiest first) and counted once they are.
+   * time, busiest first) and count against the worktree until they are.
    */
   private workedIn(sessionId: string): TilePlace | null {
     const per = this.edited.get(sessionId)
@@ -679,11 +679,13 @@ export class Team {
     let asked = 0
     const perTree = new Map<string, { place: TilePlace; n: number }>()
     for (const [dir, n] of [...per].sort((a, b) => b[1] - a[1])) {
+      // Counted before it is placed, as not the worktree's: the tile joins a
+      // worktree once it holds most of every edit, and never jumps in and back.
+      total += n
       if (!this.places.has(dir)) {
         if (asked++ < LOOKUPS_AT_ONCE) void this.lookup(dir, false)
         continue
       }
-      total += n
       const place = this.places.get(dir)
       if (!place?.worktree) continue
       const t = perTree.get(place.worktree) ?? { place, n: 0 }
