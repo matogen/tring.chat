@@ -5,7 +5,7 @@ import type { Actor, AgentView, TeamState, TileRef, Workspace, WorkspaceGit, Wor
 import { asksUser, handBackDelay } from '../hand-back.ts'
 import type { HookPayload, Timers } from '../inbox.ts'
 import { agentViews, transcriptModel, type AgentInput } from './agents.ts'
-import { apply as applyOp, MENTION, onUnfinishedWork, sameTile, type ApplyResult, type BoardOp, type BoardState } from './board.ts'
+import { apply as applyOp, MENTION, onUnfinishedWork, type ApplyResult, type BoardOp, type BoardState } from './board.ts'
 import { discover, summarize, type Found, type TicketInput, type TilePlace } from './discover.ts'
 import { teamPlace, workspaceGit, type GitTarget } from './git.ts'
 import { EDIT_TOOLS, readTranscript, transcriptOpening } from '../transcript.ts'
@@ -658,11 +658,10 @@ export class Team {
    * named roster (T9) adds its members here.
    */
   memberOf(workspaceId: string, sessionId: string): boolean {
+    // Discovery's answer, as the web's membersOf: it folds in attached and detached
+    // tiles and puts a tile in one workspace only, where stored attachments can name two.
     if (!this.current || this.stale) this.compute()
-    if (this.found.find((f) => f.workspace.id === workspaceId)?.sessionIds.includes(sessionId)) return true
-    const tile = this.tileOf(sessionId)
-    const w = this.d.store.get().workspaces.find((x) => x.id === workspaceId)
-    return !!tile && !!w && w.tiles.some((t) => sameTile(t, tile)) && !w.detached.some((t) => sameTile(t, tile))
+    return this.found.find((f) => f.workspace.id === workspaceId)?.sessionIds.includes(sessionId) ?? false
   }
 
   /** The workspace a live tile is in, or null. */

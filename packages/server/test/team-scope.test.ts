@@ -113,3 +113,17 @@ describe('Team: a workspace\'s tasks and mentions stay with its own agents (T10)
     expect(tiles).toEqual(['s1'])
   })
 })
+
+describe('Team: who is a member is one answer for server and screen (T10 review)', () => {
+  it('attaching a tile to a second workspace moves it: one workspace\'s member, the one its screen lists it under', async () => {
+    const r = await rig()
+    r.team.apply({ op: 'attachTile', workspaceId: r.payments, sessionId: 's3' }, { kind: 'user', label: 'you' })
+    await r.settle()
+    const listed = r.team.state()!.workspaces.filter((w) => w.sessionIds.includes('s3')).map((w) => w.id)
+    expect(listed).toEqual([r.payments])
+    expect([r.payments, r.search].filter((ws) => r.team.memberOf(ws, 's3'))).toEqual([r.payments])
+    // So Search can no longer give it a task.
+    const t = r.task(r.search, 'Ranking')
+    expect(r.team.apply({ op: 'assignTask', taskId: t, sessionId: 's3' }, { kind: 'user', label: 'you' }).error).toMatch(/is not in Search \(it is Payments's\)/)
+  })
+})

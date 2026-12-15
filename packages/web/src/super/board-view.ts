@@ -496,8 +496,9 @@ class TaskDrawer {
       ? 'Its assignee is told when it is next idle.'
       : `${w.name} has no agents yet: attach a tile to it (Terminals → Attach a tile…), then assign.`, agents.map((a) => ({
       label: `${tileName(a)}${a.role ? ` · ${a.role}` : ''}`,
-      tag: a.status === 'exited' ? 'exited' : a.role ?? '',
-      disabled: a.sessionId === t.assignee?.sessionId,
+      // An exited tile could not take the brief: restart it first.
+      tag: a.status === 'exited' ? 'exited: restart it first' : a.role ?? '',
+      disabled: a.sessionId === t.assignee?.sessionId || a.status === 'exited',
       onPick: () => ctx.host.send({ op: 'assignTask', taskId: t.id, sessionId: a.sessionId }),
     })))
   }

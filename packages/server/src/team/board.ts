@@ -208,8 +208,7 @@ function run(d: BoardState, op: BoardOp, actor: Actor, now: number, newId: () =>
     case 'attachTile': {
       const w = ws(op.workspaceId)
       const t = tileOf(op.sessionId)
-      w.detached = w.detached.filter((x) => !sameTile(x, t))
-      if (!w.tiles.some((x) => sameTile(x, t))) w.tiles.push(t)
+      moveTile(d, w, t)
       touch(w)
       log(w.id, 'workspace-updated', `attached ${tileLabel(t)} to ${w.name}`, { sessionId: op.sessionId })
       return w.id
@@ -293,8 +292,7 @@ function run(d: BoardState, op: BoardOp, actor: Actor, now: number, newId: () =>
       t.updatedAt = now
       const w = ws(t.workspaceId)
       // Working on a task puts the tile in its workspace.
-      w.detached = w.detached.filter((x) => !sameTile(x, tile))
-      if (!w.tiles.some((x) => sameTile(x, tile))) w.tiles.push(tile)
+      moveTile(d, w, tile)
       log(t.workspaceId, 'task-assigned', `assigned ${t.key} to ${tileLabel(tile)}`, { taskId: t.id, sessionId: op.sessionId })
       return t.id
     }
@@ -489,6 +487,19 @@ function renumber(d: BoardState, workspaceId: string, column: TaskColumn): void 
 }
 
 /** One tile: the same tab and slot, whatever session it is running now. */
+/**
+ * Puts a tile in workspace `w` and out of every other workspace it was
+ * attached to: one workspace's agent at a time, so its tasks, mentions and
+ * lists agree on whose it is (T10).
+ */
+function moveTile(d: BoardState, w: Workspace, t: TileRef): void {
+  for (const other of d.workspaces) {
+    if (other.id !== w.id && other.tiles.some((x) => sameTile(x, t))) other.tiles = other.tiles.filter((x) => !sameTile(x, t))
+  }
+  w.detached = w.detached.filter((x) => !sameTile(x, t))
+  if (!w.tiles.some((x) => sameTile(x, t))) w.tiles.push(t)
+}
+
 export function sameTile(a: TileRef, b: TileRef): boolean {
   return a.projectId === b.projectId && a.slot === b.slot
 }
