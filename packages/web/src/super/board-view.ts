@@ -7,6 +7,8 @@ import {
   boardColumns, cardSignal, columnChips, COLUMN_LABEL, dropIndex, moveFor, moveOptions, reportedPercent, type BoardColumn,
 } from './board-model.ts'
 import { membersOf } from './agents-model.ts'
+import { MentionBox } from './mention-box.ts'
+import { mentionOptions } from './mention-model.ts'
 import { assigneeLabel, seats } from './roster-model.ts'
 import { actorLabel, agentFor, button, chip, dot, el, sig, tileName, typingIn } from './dom.ts'
 import { relTime, stamp } from './time.ts'
@@ -376,6 +378,9 @@ class TaskDrawer {
   private formSig = ''
   private threadSig = ''
   private send: (() => void) | null = null
+  /** Whom the box's @ list offers: the open task's workspace's members. */
+  private mentionables: () => ReturnType<typeof mentionOptions> = () => []
+  private readonly mentions = new MentionBox(this.box, () => this.mentionables())
 
   constructor(
     private readonly move: (t: TeamTask, c: TaskColumn) => void,
@@ -386,10 +391,10 @@ class TaskDrawer {
     this.el.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !typingIn(this.el)) { e.preventDefault(); this.close() }
     })
-    this.box.placeholder = 'Comment… @role, @slot-3, @orchestrator or @user to notify (Ctrl+Enter sends)'
+    this.box.placeholder = 'Comment… type @ to notify a member, @slot-N or @orchestrator (Ctrl+Enter sends)'
     this.box.rows = 3
     this.box.onkeydown = (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); this.send?.() } }
-    this.composer.append(this.box, button('Comment', 'so-small primary', () => this.send?.()))
+    this.composer.append(this.mentions.list, this.box, button('Comment', 'so-small primary', () => this.send?.()))
     this.el.append(this.head, this.form, this.thread, this.composer)
   }
 
@@ -403,6 +408,7 @@ class TaskDrawer {
       this.threadSig = ''
       this.box.value = ''
     }
+    this.mentionables = () => mentionOptions(ctx.state, w)
     this.send = () => {
       const text = this.box.value.trim()
       if (!text) return

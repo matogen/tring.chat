@@ -241,6 +241,12 @@ textarea.so-input { resize: vertical; font-family: var(--sans); width: 100%; }
 .so-comment-body p { margin: 4px 0 0; }
 .so-composer { display: grid; gap: 6px; padding-top: 8px; position: sticky; bottom: -12px; background: var(--bg-2); padding-bottom: 4px; }
 .so-composer .so-btn { justify-self: end; }
+.so-mention-list {
+  position: absolute; left: 0; right: 0; bottom: calc(100% - 4px); z-index: 5; max-height: 220px; overflow-y: auto;
+  padding: 4px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--bg); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+}
+.so-mention-row { display: flex; gap: 8px; align-items: baseline; padding: 4px 8px; border-radius: 4px; cursor: pointer; }
+.so-mention-row.on, .so-mention-row:hover { background: var(--bg-2); }
 .so-decision { padding: 6px 8px; border: 1px solid var(--line); border-left: 3px solid var(--line-2); border-radius: 5px; background: var(--panel); display: grid; gap: 4px; }
 .so-decision.open { border-left-color: var(--mint); }
 .so-decision-head { display: flex; align-items: center; gap: 6px; }

@@ -11,6 +11,7 @@ import { deriveRoster, NAMES, pickName, seatRoster, withRosters } from '../src/t
 import { TeamStore } from '../src/team/store.ts'
 import { Team, type Delivery, type TeamSession } from '../src/team/team.ts'
 import type { TilePlace } from '../src/team/discover.ts'
+import { insertMention, mentionOptions } from '../../web/src/super/mention-model.ts'
 
 const orch: Actor = { kind: 'orchestrator', label: 'orchestrator' }
 const user: Actor = { kind: 'user', label: 'you' }
@@ -257,6 +258,31 @@ describe('Team: a named team', () => {
     r.delivered.length = 0
     r.team.run({ op: 'comment', workspaceId: r.ws, taskId: null, text: `@${dev!.name.toLowerCase()} please add the ZAR rounding` }, user)
     expect(r.delivered.filter((d) => d.why === 'mention').map((d) => (d.to.kind === 'tile' ? d.to.sessionId : d.to.kind))).toEqual(['s1'])
+  })
+
+  it('each mention the comment box offers reaches the agent it names', async () => {
+    const r = await service()
+    const [dev, rev] = r.roster()
+    for (const [sessionId, m] of [['s1', dev!], ['s2', rev!]] as const) {
+      const t = r.team.run({ op: 'createTask', workspaceId: r.ws, title: m.role }, orch).id!
+      r.team.run({ op: 'assignTask', taskId: t, sessionId, memberId: m.id }, orch)
+    }
+    await r.settle()
+    const state = r.team.state()!
+    const options = mentionOptions(state, state.workspaces.find((w) => w.id === r.ws)!)
+    expect(options.map((o) => o.handle)).toEqual([dev!.name, rev!.name, 'slot-1', 'slot-2', 'orchestrator'])
+    const reached = (handle: string): string[] => {
+      r.delivered.length = 0
+      const { text } = insertMention('Over to @', 9, handle)
+      r.team.run({ op: 'comment', workspaceId: r.ws, taskId: null, text: `${text}for the ZAR rounding.` }, user)
+      return r.delivered.filter((d) => d.why === 'mention').map((d) => (d.to.kind === 'tile' ? d.to.sessionId! : d.to.kind))
+    }
+    expect(reached(dev!.name)).toEqual(['s1'])
+    expect(reached(rev!.name)).toEqual(['s2'])
+    expect(reached('slot-1')).toEqual(['s1'])
+    expect(reached('slot-2')).toEqual(['s2'])
+    // A team its orchestrator manages hears @orchestrator through its lead.
+    expect(reached('orchestrator')).toEqual(['lead'])
   })
 
   it('a member given a task with no agent running wakes the orchestrator to start it', async () => {
