@@ -87,7 +87,7 @@ describe('a card dot is for its task, not its agent (Bug 9)', () => {
   })
 
   it('an agent busy on T12 does not make its done T1 look busy', () => {
-    expect(currentTask(tasks, 'dev')?.key).toBe('T12')
+    expect(currentTask(tasks, { sessionId: 'dev', taskIds: [] })?.key).toBe('T12')
     expect(cardSignal(t1, state())).toEqual({ cls: 'st-done', label: 'done' })
     expect(cardSignal(t12, state())).toEqual({ cls: 'st-busy', label: 'busy' })
   })
@@ -115,6 +115,24 @@ describe('a card dot is for its task, not its agent (Bug 9)', () => {
     expect(cardSignal(t4, state({}, [comment('t4', 1), comment('t2', 2)], 'busy'))!.label).toBe('waiting for review')
     // At rest.
     expect(cardSignal(t4, state({}, [comment('t4', 1)], 'idle'))!.label).toBe('waiting for review')
+  })
+
+  it('a busy agent on its only unfinished task, never moved to In Progress, shows on it', () => {
+    const solo = task({ id: 's', key: 'T9', column: 'backlog', assignee: rev })
+    const done = task({ id: 'd', key: 'T8', column: 'done', assignee: rev })
+    const st = { tasks: [solo, done], comments: [], agents: [agent({ sessionId: 'rev', status: 'busy', slot: 3 })] }
+    expect(cardSignal(solo, st)).toEqual({ cls: 'st-busy', label: 'busy; the task is not moved to In Progress' })
+    // Two unfinished, none in progress: which one it is on is not known.
+    const other = task({ id: 'o', key: 'T10', column: 'backlog', assignee: rev })
+    expect(cardSignal(solo, { ...st, tasks: [solo, done, other] })!.label).toBe('assigned, idle')
+    // At rest: assigned, idle.
+    expect(cardSignal(solo, { ...st, agents: [agent({ sessionId: 'rev', status: 'idle', slot: 3 })] })!.label).toBe('assigned, idle')
+  })
+
+  it('a respawned agent (new session id) is found by its taskIds, not taken for a closed tile', () => {
+    const st = { tasks, comments: [], agents: [agent({ sessionId: 'dev-2', name: 'developer T1', status: 'busy', taskIds: ['t1', 't2', 't12', 't4'] })] }
+    expect(cardSignal(t12, st)).toEqual({ cls: 'st-busy', label: 'busy' })
+    expect(cardSignal(t2, st)!.label).toBe('queued: its agent is on T12')
   })
 
   it('blocked, unassigned and closed tiles', () => {

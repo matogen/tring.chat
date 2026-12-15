@@ -278,14 +278,22 @@ export interface GitCommit { sha: string; subject: string; author: string; at: n
  * The task an agent is on now: of the in-progress tasks assigned to it, the
  * one moved or updated last. Null when it holds none in progress. One agent
  * works task after task, so its live state is this task's, not its others'.
+ * Its tasks are its `taskIds` (matched by slot and conversation, so they
+ * survive a respawn or restore that changed its session id), else those
+ * assigned to its session id.
  */
-export function currentTask(tasks: readonly TeamTask[], sessionId: string): TeamTask | null {
+export function currentTask(tasks: readonly TeamTask[], agent: Pick<AgentView, 'sessionId' | 'taskIds'>): TeamTask | null {
   let on: TeamTask | null = null
   for (const t of tasks) {
-    if (t.column !== 'in-progress' || t.assignee?.sessionId !== sessionId) continue
+    if (t.column !== 'in-progress' || !holds(agent, t)) continue
     if (!on || t.updatedAt > on.updatedAt) on = t
   }
   return on
+}
+
+/** The agent holds this task: in its `taskIds`, or assigned to its session id. */
+export function holds(agent: Pick<AgentView, 'sessionId' | 'taskIds'>, t: Pick<TeamTask, 'id' | 'assignee'>): boolean {
+  return agent.taskIds.includes(t.id) || t.assignee?.sessionId === agent.sessionId
 }
 
 /** GET /api/team/workspaces/:id/git — read on demand, never broadcast. */

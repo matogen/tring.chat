@@ -1,4 +1,4 @@
-import { currentTask, TASK_COLUMNS, type TaskColumn, type TeamState, type TeamTask } from '@tring/shared/team'
+import { currentTask, holds, TASK_COLUMNS, type TaskColumn, type TeamState, type TeamTask } from '@tring/shared/team'
 import { agentDot } from './dom.ts'
 
 /** The Board's columns, drag-and-drop index maths and the phone's column switcher. Pure. */
@@ -102,11 +102,19 @@ export function cardSignal(t: TeamTask, state: Pick<TeamState, 'tasks' | 'agents
       : { cls: 'st-idle', label: 'waiting for review' }
   }
   if (!t.assignee) return null
-  const a = state.agents.find((x) => x.sessionId === t.assignee!.sessionId)
+  // By its taskIds first: a respawned or restored agent has a new session id.
+  const a = state.agents.find((x) => x.taskIds.includes(t.id)) ?? state.agents.find((x) => x.sessionId === t.assignee!.sessionId)
   if (!a) return { cls: 'st-exited', label: 'its tile is closed' }
-  const on = currentTask(state.tasks, a.sessionId)
-  if (on?.id === t.id) return { cls: agentDot(a), label: a.waiting ? `waiting on you (${a.waiting})` : a.error ?? a.status }
-  return { cls: 'st-idle', label: on ? `queued: its agent is on ${on.key}` : 'assigned, idle' }
+  const live = { cls: agentDot(a), label: a.waiting ? `waiting on you (${a.waiting})` : a.error ?? a.status }
+  const on = currentTask(state.tasks, a)
+  if (on?.id === t.id) return live
+  if (on) return { cls: 'st-idle', label: `queued: its agent is on ${on.key}` }
+  // Nothing in progress: an agent that works on its only unfinished task, never moved there, is on it.
+  const open = state.tasks.filter((x) => x.column !== 'done' && holds(a, x))
+  if (open.length === 1 && open[0]!.id === t.id && a.status !== 'idle') {
+    return { ...live, label: `${live.label}; the task is not moved to In Progress` }
+  }
+  return { cls: 'st-idle', label: 'assigned, idle' }
 }
 
 /** The task an agent last wrote a comment on; null for none, or one on the workspace. */
