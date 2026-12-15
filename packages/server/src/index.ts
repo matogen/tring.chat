@@ -388,7 +388,15 @@ async function main(): Promise<void> {
     promptWhenReady: (s, text, signal) => tools.promptWhenReady(s, text, signal),
     deliver: deliverer,
   })
-  const tools: OrchestratorTools = new OrchestratorTools({ pm, inbox, workflow: runner, team: teamFlow })
+  const tools: OrchestratorTools = new OrchestratorTools({
+    pm, inbox, workflow: runner, team: teamFlow,
+    // What became of a prompt send_prompt only queued: to the orchestrator, and onto the tile's workspace when it has one.
+    notify: (text, sessionId) => {
+      const workspaceId = team.state() ? team.workspaceOf(sessionId) : null
+      if (workspaceId) team.run({ op: 'logActivity', workspaceId, kind: 'note', sessionId, text: text.replace(/^\[tring\] /, '') }, { kind: 'system', label: 'tring' })
+      deliverer.enqueue({ to: { kind: 'orchestrator' }, why: 'prompt', workspaceId: workspaceId ?? '', taskId: null, text })
+    },
+  })
   // The cards survive a restart (card-store.ts). Brought back before the hub
   // exists, so the first inbox any screen sees already has them, and before
   // anything is listening for new cards, so none of them buzzes a phone twice.

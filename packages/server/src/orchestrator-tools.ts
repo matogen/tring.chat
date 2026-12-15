@@ -59,6 +59,10 @@ export interface ToolSession {
   parked?: unknown
   unpark?(): boolean
   agentUp?(): boolean
+  /** Brought back and still starting (Session.waking): what is typed now waits in its queue. */
+  waking?: boolean
+  /** Session.whenUp: types once its Claude Code is up, or tells `dropped` why it never will be. */
+  whenUp?(type: () => void, dropped?: (why: string) => void): void
 }
 
 export interface ToolDeps {
@@ -92,7 +96,19 @@ export interface ToolDeps {
   workflow?: WorkflowTools | null
   /** The Super-Orchestrator's team flow (team/orchestrate.ts); listed only while it is switched on. */
   team?: TeamFlowTools | null
+  /**
+   * Tells the orchestrator agent what became of a prompt send_prompt only
+   * queued: delivered, or dropped and why. Typed in as a "[tring]" note when
+   * it is free (index.ts: the team's deliverer, and the tile's workspace
+   * activity when it has one).
+   */
+  notify?: (text: string, sessionId: string) => void
 }
+
+/** How long send_prompt watches for a busy tile's Claude Code to take a prompt it queued. */
+const QUEUED_WATCH_MS = 2 * 60 * 60_000
+/** How often it looks. */
+const QUEUED_POLL_MS = 1000
 
 /** What the orchestrator's workspace and board tools call. */
 export interface TeamFlowTools {
@@ -404,6 +420,9 @@ export class OrchestratorTools {
   private sleep(ms: number): Promise<void> {
     return (this.d.sleep ?? ((t) => new Promise((r) => setTimeout(r, t))))(ms)
   }
+
+  /** Prompts of one tile dropped in one go (Session.dropQueue), told as one note. */
+  private readonly drops = new Map<string, { what: string[]; why: string }>()
 
   /** The tools to offer: the ticket tools only while the workflow is on, so off means off. */
   list(): ToolDef[] {
@@ -835,7 +854,7 @@ export class OrchestratorTools {
   }
 
   /** Why this tile cannot take a prompt now, or null when it can. */
-  private refusal(s: ToolSession): string | null {
+  private refusal(s: ToolSession, comingBack = false): string | null {
     const waiting = this.waiting(s)
     const block = typeBlock(s, waiting)
     if (block === 'exited') {
@@ -847,7 +866,8 @@ export class OrchestratorTools {
       return `${this.label(s)} is managed by ticket ${ticket}. Use ticket_action with action "tell" to pass it a message; ` +
         'its work is sequenced by the ticket, not by prompts.'
     }
-    if (block === 'no-agent') {
+    // Coming back: not up yet, and what is sent waits for it (queueUntilUp).
+    if (block === 'no-agent' && !comingBack) {
       return `${this.label(s)} is not running Claude Code (or tring's hooks are not installed, so it cannot tell). ` +
         'send_prompt only talks to agents; use create_session to start one.'
     }
@@ -883,6 +903,15 @@ export class OrchestratorTools {
   private async sendPrompt(s: ToolSession, raw: string): Promise<string> {
     const text = cleanPrompt(raw)
     if (!text) throw new ToolError('text is empty')
+    // Parked or still coming back: queued until it is up, and the orchestrator told later what became of it.
+    const comingBack = !!s.whenUp && !!(s.parked || s.waking) && s.tracker.status !== 'exited'
+    if (comingBack) {
+      const why = this.refusal(s, true)
+      if (why) throw new ToolError(why)
+      this.queueUntilUp(s, text)
+      return `Queued for ${this.label(s)}: its Claude Code is being brought back (claude --resume), and the prompt is typed ` +
+        'once it is up. Not delivered yet: a "[tring]" note tells you when it is, or that it was dropped and why.'
+    }
     // A tile parked to free memory: its Claude Code comes back first, in its own conversation.
     if (s.parked && s.unpark?.()) {
       for (let waited = 0; waited < 60_000 && !(s.agentUp?.() ?? true); waited += 500) await this.sleep(500)
@@ -897,9 +926,77 @@ export class OrchestratorTools {
     // Confirmed: Enter again until Claude Code shows it took the prompt (a busy tile queues it, so not then).
     const taken = this.d.type || busy ? null : await this.submitVerified(s, text)
     if (!taken) this.deliver(s, text)
+    if (busy) {
+      // In Claude Code's own queue, not taken yet: its UserPromptSubmit says when it is.
+      void this.watchQueued(s, s.promptedAt, firstLine(text))
+      return `Queued in ${this.label(s)}: it is busy, and Claude Code takes the prompt after its current turn. ` +
+        `Not delivered yet: a "[tring]" note tells you when it is taken.${warning} Use wait_for with "${s.id}" for the answer.`
+    }
     const unsure = taken && !taken.submitted ? ` ${unconfirmed(taken)}` : ''
-    return `Sent to ${this.label(s)}${busy ? ' (it was busy, so Claude Code queues it)' : ''}.${warning}${unsure} ` +
-      `Use wait_for with "${s.id}" for the answer.`
+    return `Sent to ${this.label(s)}.${warning}${unsure} Use wait_for with "${s.id}" for the answer.`
+  }
+
+  /** Typed once the tile's Claude Code is up (Session.whenUp); the orchestrator is told it went in, or why it never did. */
+  private queueUntilUp(s: ToolSession, text: string): void {
+    const what = firstLine(text)
+    s.whenUp!(() => { void this.typeQueued(s, text, what) }, (why) => this.dropped(s, what, why))
+  }
+
+  private async typeQueued(s: ToolSession, text: string, what: string): Promise<void> {
+    if (this.d.type) {
+      this.deliver(s, text)
+      this.tell(s, `[tring] Delivered to ${this.label(s)}, now that it is back: "${what}". Use wait_for with "${s.id}" for the answer.`)
+      return
+    }
+    const r = await this.submitVerified(s, text)
+    this.tell(s, r.submitted
+      ? `[tring] Delivered to ${this.label(s)}, now that it is back: "${what}". Use wait_for with "${s.id}" for the answer.`
+      : `[tring] Typed into ${this.label(s)} once it was back: "${what}". ${unconfirmed(r)}`)
+  }
+
+  /**
+   * A queued prompt that will never be typed. The tile drops its whole queue
+   * at once (Session.dropQueue), so the prompts of one drop go out as one note.
+   */
+  private dropped(s: ToolSession, what: string, why: string): void {
+    const batch = this.drops.get(s.id)
+    if (batch) { batch.what.push(what); return }
+    this.drops.set(s.id, { what: [what], why })
+    queueMicrotask(() => {
+      const b = this.drops.get(s.id)!
+      this.drops.delete(s.id)
+      const n = b.what.length
+      this.tell(s, `[tring] Not delivered to ${this.label(s)}: ${n === 1 ? 'the prompt' : `${n} prompts`} queued for it ` +
+        `${n === 1 ? 'was' : 'were'} dropped, because ${b.why}. Nothing was typed: ${b.what.map((w) => `"${w}"`).join('; ')}. ` +
+        'Check it with read_session; send them again once it is up, or start a new agent with create_session.')
+    })
+  }
+
+  /**
+   * A prompt typed into a busy tile waits in Claude Code's own queue: told
+   * as delivered once its UserPromptSubmit moves `promptedAt` past `sent`, or
+   * as dropped if the tile exits first. Watched for QUEUED_WATCH_MS at most.
+   */
+  private async watchQueued(s: ToolSession, sent: number, what: string): Promise<void> {
+    const until = this.now + QUEUED_WATCH_MS
+    while (this.now < until) {
+      await this.sleep(QUEUED_POLL_MS)
+      if (s.promptedAt > sent) {
+        this.tell(s, `[tring] Delivered to ${this.label(s)}: Claude Code took the prompt it had queued: "${what}".`)
+        return
+      }
+      if (s.tracker.status === 'exited') {
+        this.tell(s, `[tring] Not delivered to ${this.label(s)}: it exited before Claude Code took the prompt it had queued: "${what}". ` +
+          'Restart or resume it, or start a new agent with create_session, and send it again.')
+        return
+      }
+    }
+    this.tell(s, `[tring] ${this.label(s)} has not taken the prompt queued ${QUEUED_WATCH_MS / 3_600_000} h ago: "${what}". ` +
+      'Check it with read_session.')
+  }
+
+  private tell(s: ToolSession, text: string): void {
+    this.d.notify?.(text, s.id)
   }
 
   /**
@@ -1157,6 +1254,12 @@ function gitSummary(p: GitPlace): Record<string, unknown> {
     worktree: p.root,
     linkedWorktree: p.linked,
   }
+}
+
+/** A prompt in one line, for a note about it. */
+function firstLine(text: string): string {
+  const line = text.split('\n').find((l) => l.trim())?.trim() ?? ''
+  return line.length > 100 ? `${line.slice(0, 99)}…` : line
 }
 
 function summary(i: InboxItem): string {

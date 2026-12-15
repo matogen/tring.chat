@@ -215,8 +215,11 @@ export class Session {
   private readonly pulse = new Pulse()
   /** Its agent's last Stop left work in flight that wakes it again (hand-back.ts pendingWork): never parked. */
   pausedOnWork = false
-  /** Brought back, and its Claude Code has not reported in yet: what waits to be typed until it has. */
-  private wakeQueue: (() => void)[] | null = null
+  /**
+   * Brought back, and its Claude Code has not reported in yet: what waits to
+   * be typed until it has, and whom to tell if it never is (dropQueue).
+   */
+  private wakeQueue: Array<{ type: () => void; dropped?: (why: string) => void }> | null = null
   private wakeTimer: NodeJS.Timeout | null = null
   /** A `claude --resume` typed here and not yet up: its output is read for "No conversation found". */
   private resumeWatch: { id: string; tail: string; until: number } | null = null
@@ -352,6 +355,7 @@ export class Session {
 
     this.pty.onExit(({ exitCode }) => {
       this.signal((t, now) => t.exit(exitCode, now))
+      this.dropQueue(`its process exited (code ${exitCode}) before Claude Code was back`)
       // Said on its screen too: otherwise its last frame, an agent at its
       // prompt, looks alive while nothing typed into it can reach anything.
       // With the reports a crashed Claude Code left on turned off: nothing here reads them now.
@@ -382,11 +386,24 @@ export class Session {
    * tile has been brought back and reported in. A prompt or reply typed into a
    * tile while it sleeps would otherwise be lost, or land in the bare shell.
    */
-  whenUp(type: () => void): void {
-    if (this.disposed) return
+  whenUp(type: () => void, dropped?: (why: string) => void): void {
+    if (this.disposed) { dropped?.('its tile was closed'); return }
     if (this.parked) this.unpark()
-    if (this.wakeQueue) this.wakeQueue.push(type)
+    if (this.wakeQueue) this.wakeQueue.push({ type, dropped })
     else type()
+  }
+
+  /**
+   * What waited to be typed will never be: each waiter is told why (a
+   * send_prompt that answered "Queued" tells the orchestrator), rather than
+   * the prompts going without a word.
+   */
+  private dropQueue(why: string): void {
+    const queue = this.wakeQueue ?? []
+    this.wakeQueue = null
+    if (this.wakeTimer) clearTimeout(this.wakeTimer)
+    this.wakeTimer = null
+    for (const q of queue) q.dropped?.(why)
   }
 
   /** The PTY's size now: whichever client owns it (see size-owner.ts). */
@@ -628,7 +645,7 @@ export class Session {
     this.wakeQueue = null
     this.wakeTimer = null
     if (this.disposed) return
-    for (const type of queue) type()
+    for (const q of queue) q.type()
   }
 
   /** A tool failed (hook-route.ts); null clears it. */
@@ -729,9 +746,7 @@ export class Session {
     this.lastError = `${NO_CONVERSATION} ${id}`
     console.warn(`tring: ${this.name ?? this.id}: ${NO_CONVERSATION} ${id}` +
       (this.wakeQueue?.length ? `; ${this.wakeQueue.length} prompt(s) not typed` : ''))
-    this.wakeQueue = null
-    if (this.wakeTimer) clearTimeout(this.wakeTimer)
-    this.wakeTimer = null
+    this.dropQueue(`claude --resume found no conversation ${id} ("${NO_CONVERSATION}"), so its Claude Code did not come back`)
     if (this.claude?.id === id) this.setClaude(null)
     this.onStatusChange?.()
   }
@@ -760,8 +775,7 @@ export class Session {
     this.wakeTimer = setTimeout(() => {
       // Never came up (a resume that failed): what waited is dropped rather than typed into the shell.
       if (this.wakeQueue?.length) console.warn(`tring: ${this.name ?? this.id}: Claude Code did not come back; ${this.wakeQueue.length} prompt(s) not typed`)
-      this.wakeQueue = null
-      this.wakeTimer = null
+      this.dropQueue(`its Claude Code did not come back within ${WAKE_GIVE_UP_MS / 1000} s`)
     }, WAKE_GIVE_UP_MS)
     this.wakeTimer.unref?.()
     const posix = process.platform !== 'win32'
@@ -810,9 +824,7 @@ export class Session {
     this.disposed = true
     if (this.enforceTimer) clearTimeout(this.enforceTimer)
     this.enforceTimer = null
-    if (this.wakeTimer) clearTimeout(this.wakeTimer)
-    this.wakeTimer = null
-    this.wakeQueue = null
+    this.dropQueue('its tile was closed')
     this.kill()
     this.term.dispose()
   }

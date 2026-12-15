@@ -156,6 +156,45 @@ describe('tring types its resume on a clean line (Bug 8)', () => {
   })
 })
 
+describe('prompts queued while a tile comes back (T15)', () => {
+  it('a resume that finds no conversation drops every queued prompt, and tells each waiter why', async () => {
+    // Restored asleep: parked, and brought back by the first prompt for it.
+    const s = new Session({
+      id: 's9', projectId: 'p1', projectName: 'demo', slot: 9, cwd: process.cwd(), command: null,
+      url: 'http://127.0.0.1:7331', token: null, scrollback: 100, shell: 'powershell.exe',
+      resume: { id: UUID, cwd: process.cwd() }, asleep: true,
+    })
+    live.push(s)
+    const pty = fake.last!
+    const typed: string[] = []
+    const dropped: string[] = []
+    s.whenUp(() => typed.push('one'), (why) => dropped.push(`one: ${why}`))
+    s.whenUp(() => typed.push('two'), (why) => dropped.push(`two: ${why}`))
+    expect(s.waking).toBe(true)
+    pty.print(`${PROMPT}claude --resume ${UUID}\r\nNo conversation found with session ID: ${UUID}\r\n${PROMPT}`)
+    expect(typed).toEqual([])
+    expect(dropped).toHaveLength(2)
+    expect(dropped[0]).toMatch(/^one: claude --resume found no conversation 5922bf80/)
+    expect(s.waking).toBe(false)
+    // Nothing left to drop on exit.
+    pty.exit(1)
+    expect(dropped).toHaveLength(2)
+  })
+
+  it('a tile that exits while its queue waits tells each waiter', () => {
+    const s = new Session({
+      id: 's8', projectId: 'p1', projectName: 'demo', slot: 8, cwd: process.cwd(), command: null,
+      url: 'http://127.0.0.1:7331', token: null, scrollback: 100, shell: 'powershell.exe',
+      resume: { id: UUID, cwd: process.cwd() }, asleep: true,
+    })
+    live.push(s)
+    const dropped: string[] = []
+    s.whenUp(() => {}, (why) => dropped.push(why))
+    fake.last!.exit(1)
+    expect(dropped).toEqual(['its process exited (code 1) before Claude Code was back'])
+  })
+})
+
 describe('promptInput', () => {
   it('is what follows a prompt, \'\' for a bare one, and null for no prompt', () => {
     expect(promptInput('PS C:\\Users\\ruann> ')).toBe('')

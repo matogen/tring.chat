@@ -28,7 +28,8 @@ import type { TeamStore } from './store.ts'
 export interface Delivery {
   to: { kind: 'tile'; sessionId: string | null; tile: TileRef | null } | { kind: 'orchestrator' }
   text: string
-  why: 'mention' | 'assignment' | 'decision' | 'plan' | 'wake'
+  /** `prompt`: what became of a prompt send_prompt only queued (orchestrator-tools.ts notify). */
+  why: 'mention' | 'assignment' | 'decision' | 'plan' | 'wake' | 'prompt'
   workspaceId: string
   taskId: string | null
   /** A decision's answer: Team.delivered(decisionId) once it is typed. */

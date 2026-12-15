@@ -219,6 +219,81 @@ describe('send_prompt', () => {
   })
 })
 
+describe('send_prompt to a tile that is not taking prompts yet (T15)', () => {
+  /** A tile coming back (a resume under way), with the queue Session.whenUp keeps. */
+  function resuming() {
+    const notes: Array<{ text: string; sessionId: string }> = []
+    const queue: Array<{ type: () => void; dropped?: (why: string) => void }> = []
+    const s0 = sessions[0]!
+    Object.assign(s0, {
+      waking: true,
+      agentUp: () => false,
+      whenUp: (type: () => void, dropped?: (why: string) => void) => { queue.push({ type, dropped }) },
+    })
+    const t = new OrchestratorTools(deps({ notify: (text, sessionId) => { notes.push({ text, sessionId }) } }))
+    return { t, s0, queue, notes }
+  }
+  const settle = () => new Promise<void>((r) => setTimeout(r, 0))
+
+  it('says "Queued", not "Sent", and types nothing yet', async () => {
+    const { t, s0, queue } = resuming()
+    const msg = await t.call('send_prompt', { session: 'a', text: 'run the tests' })
+    expect(msg).toMatch(/^Queued for tring.chat\/1 \(api\): its Claude Code is being brought back/)
+    expect(msg).not.toMatch(/Sent/)
+    expect(s0.typed).toEqual([])
+    expect(queue).toHaveLength(1)
+  })
+
+  it('a resume that fails with two prompts queued: one note to the orchestrator, listing both, and why', async () => {
+    const { t, queue, notes } = resuming()
+    await t.call('send_prompt', { session: 'a', text: 'run the tests\nand report' })
+    await t.call('send_prompt', { session: 'a', text: 'then open a PR' })
+    // Session.dropQueue: every waiter told at once.
+    for (const q of queue) q.dropped?.('claude --resume found no conversation 5922bf80')
+    await settle()
+    expect(notes).toHaveLength(1)
+    expect(notes[0]!.sessionId).toBe('a')
+    expect(notes[0]!.text).toMatch(/^\[tring\] Not delivered to tring.chat\/1 \(api\): 2 prompts queued for it were dropped, because claude --resume found no conversation 5922bf80/)
+    expect(notes[0]!.text).toContain('"run the tests"; "then open a PR"')
+  })
+
+  it('a queued prompt delivered once the tile is up: a delivered note, and no error', async () => {
+    const { t, s0, queue, notes } = resuming()
+    await t.call('send_prompt', { session: 'a', text: 'carry on' })
+    queue[0]!.type()
+    await settle()
+    expect(s0.typed).toEqual(['carry on'])
+    expect(notes.map((n) => n.text)).toEqual(['[tring] Delivered to tring.chat/1 (api), now that it is back: "carry on". Use wait_for with "a" for the answer.'])
+  })
+
+  it('a busy tile: "Queued" in Claude Code, then a delivered note once its UserPromptSubmit shows it took it', async () => {
+    const notes: string[] = []
+    const t = new OrchestratorTools(deps({ notify: (text) => { notes.push(text) } }))
+    const s0 = sessions[0]!
+    s0.tracker.status = 'busy'
+    const msg = await t.call('send_prompt', { session: 'a', text: 'also check the docs' })
+    expect(msg).toMatch(/^Queued in tring.chat\/1 \(api\): it is busy, and Claude Code takes the prompt after its current turn/)
+    expect(s0.typed).toEqual(['also check the docs'])
+    // Its turn ends and Claude Code submits it: the UserPromptSubmit hook.
+    clock.t += 5
+    s0.prompted()
+    await settle()
+    expect(notes).toEqual(['[tring] Delivered to tring.chat/1 (api): Claude Code took the prompt it had queued: "also check the docs".'])
+  })
+
+  it('a busy tile that exits before taking it: a not-delivered note', async () => {
+    const notes: string[] = []
+    const t = new OrchestratorTools(deps({ notify: (text) => { notes.push(text) } }))
+    const s0 = sessions[0]!
+    s0.tracker.status = 'busy'
+    await t.call('send_prompt', { session: 'a', text: 'one more thing' })
+    s0.tracker.status = 'exited'
+    await settle()
+    expect(notes).toHaveLength(1)
+    expect(notes[0]).toMatch(/^\[tring\] Not delivered to tring.chat\/1 \(api\): it exited before Claude Code took the prompt/)
+  })
+})
+
 describe('create_session', () => {
   it('starts claude in the project root without a prompt', async () => {
     const msg = await tools.call('create_session', { project: 'tring.chat', name: 'docs' })
