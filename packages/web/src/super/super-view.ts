@@ -528,7 +528,8 @@ export class SuperView {
     handle.addEventListener('pointerdown', (e) => {
       e.preventDefault()
       from = e.clientX
-      start = side === 'left' ? this.left_ : this.right_
+      // From the width on screen: the CSS caps a rail to its share of the window (super.css .so-body).
+      start = Math.round((side === 'left' ? this.left : this.right).getBoundingClientRect().width)
       handle.setPointerCapture(e.pointerId)
       handle.classList.add('dragging')
     })

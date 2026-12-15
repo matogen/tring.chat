@@ -40,16 +40,21 @@ button.so-crumb:hover { color: var(--text); background: var(--panel-2); }
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-columns: var(--so-left) 5px minmax(320px, 1fr) 5px var(--so-right);
+  /*
+   * The rails as dragged (--so-left, --so-right), capped to a share of the
+   * body's width so the detail keeps the rest on any window; a resize lays it
+   * out again with no measuring. A width saved on a wider screen shrinks here.
+   */
+  grid-template-columns: clamp(180px, var(--so-left), 24%) 5px minmax(0, 1fr) 5px clamp(260px, var(--so-right), 26%);
 }
 .so-left, .so-right, .so-main { min-width: 0; min-height: 0; }
-.so-left { display: flex; flex-direction: column; border-right: 1px solid var(--line); background: var(--bg-2); }
+.so-left { display: flex; overflow: hidden; flex-direction: column; border-right: 1px solid var(--line); background: var(--bg-2); }
 .so-right { display: flex; flex-direction: column; border-left: 1px solid var(--line); background: var(--bg-2); }
 .so-main { overflow: auto; display: flex; flex-direction: column; }
 .so-handle { cursor: col-resize; touch-action: none; background: transparent; }
 .so-handle:hover, .so-handle.dragging { background: var(--emerald); }
 
-.so-filters { display: grid; gap: 6px; padding: 8px; border-bottom: 1px solid var(--line); }
+.so-filters { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 8px; border-bottom: 1px solid var(--line); }
 .so-filter-row { display: flex; gap: 6px; }
 .so-filter-row select { flex: 1 1 0; min-width: 0; }
 .so-check { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
@@ -174,7 +179,7 @@ textarea.so-input { resize: vertical; font-family: var(--sans); width: 100%; }
 .so-colswitch { display: flex; gap: 4px; overflow-x: auto; padding: 8px 10px 0; }
 .so-colchip { border-radius: 14px; min-height: 36px; }
 .so-colchip.active { background: var(--deep); border-color: var(--emerald); }
-.so-board { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: repeat(5, minmax(150px, 1fr)); gap: 8px; padding: 10px; overflow-x: auto; }
+.so-board { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: repeat(5, minmax(120px, 1fr)); gap: 8px; padding: 10px; overflow-x: auto; }
 .so-board.single { grid-template-columns: 1fr; }
 .so-col { display: flex; flex-direction: column; min-height: 0; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
 .so-col-head { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
