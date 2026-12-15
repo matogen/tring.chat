@@ -1,4 +1,5 @@
-import { TASK_COLUMNS, type TaskColumn, type TeamTask } from '@tring/shared/team'
+import { currentTask, TASK_COLUMNS, type TaskColumn, type TeamState, type TeamTask } from '@tring/shared/team'
+import { agentDot } from './dom.ts'
 
 /** The Board's columns, drag-and-drop index maths and the phone's column switcher. Pure. */
 
@@ -67,7 +68,50 @@ export function moveOptions(columns: readonly BoardColumn[], task: Pick<TeamTask
 }
 
 /** The reported percentage, clamped for a bar; null when the agent gave none. */
-export function reportedPercent(t: Pick<TeamTask, 'report'>): number | null {
+export function reportedPercent(t: Pick<TeamTask, 'report'> & Partial<Pick<TeamTask, 'column'>>): number | null {
+  // Done is done, whatever was last reported on the way.
+  if (t.column === 'done' && t.report) return 100
   const p = t.report?.percent
   return typeof p === 'number' && Number.isFinite(p) ? Math.max(0, Math.min(100, Math.round(p))) : null
+}
+
+/** A card's status dot: its class (theme.css .st-*) and what it says. */
+export interface CardSignal { cls: string; label: string }
+
+/** Roles that review a task rather than build it. */
+const REVIEWS = /review|tester/i
+
+/**
+ * The dot on a task's card, for that TASK. One agent works task after task,
+ * so its live state belongs on the card of the task it is on now
+ * (currentTask), and nowhere else: a done task never pulses busy, nor turns
+ * red, because of what its agent does since.
+ * - Done: done. Blocked: blocked.
+ * - Review: under review while a reviewer at work last wrote on it; else waiting for review.
+ * - In progress (or assigned in the backlog): the assignee's live state on its
+ *   current task; queued behind the task it is on, or idle, otherwise.
+ * Null for an unassigned task that is not done, blocked or in review.
+ */
+export function cardSignal(t: TeamTask, state: Pick<TeamState, 'tasks' | 'agents' | 'comments'>): CardSignal | null {
+  if (t.column === 'done') return { cls: 'st-done', label: 'done' }
+  if (t.column === 'blocked') return { cls: 'st-exited', label: 'blocked' }
+  if (t.column === 'review') {
+    const reviewer = state.agents.find((a) => a.status === 'busy' && REVIEWS.test(a.role ?? '') && lastCommentedOn(state, a.sessionId) === t.id)
+    return reviewer
+      ? { cls: 'st-busy', label: `under review by ${reviewer.name ?? `slot ${reviewer.slot}`}` }
+      : { cls: 'st-idle', label: 'waiting for review' }
+  }
+  if (!t.assignee) return null
+  const a = state.agents.find((x) => x.sessionId === t.assignee!.sessionId)
+  if (!a) return { cls: 'st-exited', label: 'its tile is closed' }
+  const on = currentTask(state.tasks, a.sessionId)
+  if (on?.id === t.id) return { cls: agentDot(a), label: a.waiting ? `waiting on you (${a.waiting})` : a.error ?? a.status }
+  return { cls: 'st-idle', label: on ? `queued: its agent is on ${on.key}` : 'assigned, idle' }
+}
+
+/** The task an agent last wrote a comment on; null for none, or one on the workspace. */
+function lastCommentedOn(state: Pick<TeamState, 'comments'>, sessionId: string): string | null {
+  let last: { at: number; taskId: string | null } | null = null
+  for (const c of state.comments) if (c.author.sessionId === sessionId && (!last || c.at >= last.at)) last = c
+  return last?.taskId ?? null
 }

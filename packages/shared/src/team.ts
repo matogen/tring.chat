@@ -274,6 +274,20 @@ export interface TeamState {
 
 export interface GitCommit { sha: string; subject: string; author: string; at: number }
 
+/**
+ * The task an agent is on now: of the in-progress tasks assigned to it, the
+ * one moved or updated last. Null when it holds none in progress. One agent
+ * works task after task, so its live state is this task's, not its others'.
+ */
+export function currentTask(tasks: readonly TeamTask[], sessionId: string): TeamTask | null {
+  let on: TeamTask | null = null
+  for (const t of tasks) {
+    if (t.column !== 'in-progress' || t.assignee?.sessionId !== sessionId) continue
+    if (!on || t.updatedAt > on.updatedAt) on = t
+  }
+  return on
+}
+
 /** GET /api/team/workspaces/:id/git — read on demand, never broadcast. */
 export interface WorkspaceGit {
   repos: Array<{

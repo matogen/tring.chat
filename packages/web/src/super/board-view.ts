@@ -4,9 +4,9 @@ import {
 import { renderMarkdown } from '../markdown.ts'
 import * as ui from '../overlay.ts'
 import {
-  boardColumns, columnChips, COLUMN_LABEL, dropIndex, moveFor, moveOptions, reportedPercent, type BoardColumn,
+  boardColumns, cardSignal, columnChips, COLUMN_LABEL, dropIndex, moveFor, moveOptions, reportedPercent, type BoardColumn,
 } from './board-model.ts'
-import { actorLabel, agentDot, agentFor, button, chip, dot, el, sig, tileName, typingIn } from './dom.ts'
+import { actorLabel, agentFor, button, chip, dot, el, sig, tileName, typingIn } from './dom.ts'
 import { relTime, stamp } from './time.ts'
 import type { Ctx } from './types.ts'
 
@@ -57,7 +57,7 @@ export class BoardView {
       this.columns.map((c) => c.tasks.map((t) => [
         t.id, t.key, t.title, t.priority, t.role, t.assignee, t.blockedReason, t.report, t.updatedAt,
         commentCount.get(t.id) ?? 0, openDecisions.get(t.id) ?? 0,
-        t.assignee?.sessionId ? agentDot(agentFor(ctx.state, t.assignee.sessionId) ?? { status: 'exited', waiting: null, error: null }) : null,
+        cardSignal(t, ctx.state),
       ])),
     )
     // Never under a finger: a drag in progress keeps its cards (repaint.ts's rule).
@@ -150,14 +150,18 @@ export class BoardView {
     card.append(top, el('div', 'so-card-title', t.title))
     if (t.column === 'blocked' && t.blockedReason) card.append(el('div', 'so-blocked', t.blockedReason))
     const foot = el('div', 'so-card-foot')
+    // The task's state, not its agent's: that is on the agent chips (cardSignal).
+    const signal = cardSignal(t, ctx.state)
     if (t.assignee) {
       const a = agentFor(ctx.state, t.assignee.sessionId)
       const who = el('span', 'so-assignee')
-      who.append(dot(a ? agentDot(a) : 'st-exited', a ? a.status : 'closed'), el('span', undefined, tileName(t.assignee) + (a ? '' : ' (closed)')))
+      if (signal) who.append(dot(signal.cls, signal.label))
+      who.append(el('span', undefined, tileName(t.assignee) + (a ? '' : ' (closed)')))
       foot.append(who)
       const sid = t.assignee.sessionId
       if (a && sid) foot.append(button('▣', 'so-icon', () => ctx.showTile(t.workspaceId, sid), 'Open its terminal'))
     } else {
+      if (signal) foot.append(dot(signal.cls, signal.label))
       foot.append(el('span', 'so-unassigned', 'unassigned'))
     }
     if (ctx.phone) foot.append(button('Move to…', 'so-small', () => this.moveMenu(t)))
@@ -444,7 +448,9 @@ class TaskDrawer {
     const who = el('span', 'so-assignee')
     if (t.assignee) {
       const a = agentFor(ctx.state, t.assignee.sessionId)
-      who.append(dot(a ? agentDot(a) : 'st-exited'), el('span', undefined, tileName(t.assignee) + (a ? ` · ${a.projectName}` : ' (closed)')))
+      const signal = cardSignal(t, ctx.state)
+      if (signal) who.append(dot(signal.cls, signal.label))
+      who.append(el('span', undefined, tileName(t.assignee) + (a ? ` · ${a.projectName}` : ' (closed)')))
     } else {
       who.append(el('span', 'so-unassigned', 'unassigned'))
     }
