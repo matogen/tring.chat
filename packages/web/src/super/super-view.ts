@@ -420,14 +420,22 @@ export class SuperView {
   private paintHead(ctx: Ctx, w: WorkspaceView): void {
     const total = Object.values(w.counts).reduce((a, b) => a + b, 0)
     const agents = w.sessionIds.map((id) => agentFor(ctx.state, id) ?? null)
-    const s = sig(w.name, w.source, w.phase, w.status, w.stall ?? null, w.counts, w.approvals, w.errors, w.projectId, w.repos, agents.map((a) => a && [a.sessionId, a.name, a.slot, a.role, agentDot(a)]), w.sessionIds, ctx.phone)
+    const s = sig(w.name, w.source, w.phase, w.status, w.stall ?? null, w.managed !== false, w.counts, w.approvals, w.errors, w.projectId, w.repos, agents.map((a) => a && [a.sessionId, a.name, a.slot, a.role, agentDot(a)]), w.sessionIds, ctx.phone)
     if (s === this.sigs.head) return
     this.sigs.head = s
     const title = el('div', 'so-ws-title')
     title.append(dot(workspaceDot(w.status), STATUS_WORDS[w.status]), el('h2', 'so-h2', w.name), chip(SOURCE_LABEL[w.source], `so-src src-${w.source}`))
     if (w.phase !== 'active') title.append(chip(w.phase.replace('-', ' '), w.phase === 'awaiting-approval' ? 'so-chip-wait' : ''))
     if (w.projectId === null) title.append(chip('tab closed', 'so-chip-err'))
-    title.append(el('span', 'so-spacer'),
+    // Off: nothing in this workspace wakes tring's team lead; the user assigns its work.
+    const manages = el('label', 'so-check')
+    manages.title = 'On: the team lead hands review on and assigns the next task as the team works. Off: it is never woken for this workspace.'
+    const managed = el('input')
+    managed.type = 'checkbox'
+    managed.checked = w.managed !== false
+    managed.onchange = () => ctx.host.send({ op: 'updateWorkspace', workspaceId: w.id, managed: managed.checked })
+    manages.append(managed, el('span', undefined, 'Orchestrator manages this team'))
+    title.append(el('span', 'so-spacer'), manages,
       button('Rename…', 'so-small', () => ui.openTextPrompt({ title: 'Rename workspace', label: 'Name', value: w.name },
         (name) => ctx.host.send({ op: 'updateWorkspace', workspaceId: w.id, name }))),
       button('Delete…', 'so-small danger', () => ui.openConfirm(`Delete ${w.name}?`,
