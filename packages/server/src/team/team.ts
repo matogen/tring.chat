@@ -504,6 +504,7 @@ export class Team {
       const task = key ? tasks.find((t) => t.key === key[1]!.toUpperCase()) : undefined
       const holder = task && mine.find((a) => a.taskIds.includes(task.id) && (!a.role || a.role === m))
       if (holder) { reach(holder); continue }
+      // No such task, unassigned, or held by another role ("@code-reviewer T1" when T1 is a developer's): the role, as a bare @role.
       const slot = /^slot-(\d+)$/.exec(m)
       for (const a of mine) if (slot ? a.slot === Number(slot[1]) : a.role === m) reach(a)
     }

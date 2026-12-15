@@ -213,10 +213,15 @@ describe('Team service: live state', () => {
     // The whole tile name.
     expect(said('@developer T7 one more item for Part B.')).toEqual(['s2'])
     expect(said('@developer T1, thanks.')).toEqual(['s1'])
+    // A whole name only: "@developer T10" is not "developer T1", and the longest name wins.
+    r.sessions.get('s2')!.name = 'developer T10'
+    await r.settle()
+    expect(said('@developer T10 please')).toEqual(['s2'])
+    expect(said('@developer T1 please')).toEqual(['s1'])
     // A role and a task key: that task's assignee, whatever its tile is called.
     r.sessions.get('s1')!.name = 'tile0'
     r.sessions.get('s2')!.name = 'tile1'
-    const t =r.team.apply({ op: 'createTask', workspaceId: ws, title: 'Bug 5' }, orch).id!
+    const t = r.team.apply({ op: 'createTask', workspaceId: ws, title: 'Bug 5' }, orch).id!
     r.team.apply({ op: 'assignTask', taskId: t, sessionId: 's2' }, orch)
     await r.settle()
     expect(said('@developer T1 is the key here')).toEqual(['s2'])
