@@ -6,6 +6,7 @@ import * as ui from '../overlay.ts'
 import {
   boardColumns, cardSignal, columnChips, COLUMN_LABEL, dropIndex, moveFor, moveOptions, reportedPercent, type BoardColumn,
 } from './board-model.ts'
+import { membersOf } from './agents-model.ts'
 import { actorLabel, agentFor, button, chip, dot, el, sig, tileName, typingIn } from './dom.ts'
 import { relTime, stamp } from './time.ts'
 import type { Ctx } from './types.ts'
@@ -488,13 +489,14 @@ class TaskDrawer {
     this.form.replaceChildren(...parts)
   }
 
-  /** Live tiles in this workspace first, then every other agent. */
+  /** Only this workspace's own agents (membersOf): another workspace's are never offered. */
   private assignMenu(ctx: Ctx, w: WorkspaceView, t: TeamTask): void {
-    const inWs = new Set(w.sessionIds)
-    const agents = [...ctx.state.agents].sort((a, b) => Number(inWs.has(b.sessionId)) - Number(inWs.has(a.sessionId)))
-    ui.openMenu(`Assign ${t.key}`, 'Its assignee is told when it is next idle.', agents.map((a) => ({
+    const agents = membersOf(ctx.state, w)
+    ui.openMenu(`Assign ${t.key}`, agents.length
+      ? 'Its assignee is told when it is next idle.'
+      : `${w.name} has no agents yet: attach a tile to it (Terminals → Attach a tile…), then assign.`, agents.map((a) => ({
       label: `${tileName(a)}${a.role ? ` · ${a.role}` : ''}`,
-      tag: inWs.has(a.sessionId) ? 'in this workspace' : a.projectName,
+      tag: a.status === 'exited' ? 'exited' : a.role ?? '',
       disabled: a.sessionId === t.assignee?.sessionId,
       onPick: () => ctx.host.send({ op: 'assignTask', taskId: t.id, sessionId: a.sessionId }),
     })))

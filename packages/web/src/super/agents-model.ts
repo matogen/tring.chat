@@ -1,4 +1,4 @@
-import type { AgentView, TeamState } from '@tring/shared/team'
+import type { AgentView, TeamState, WorkspaceView } from '@tring/shared/team'
 
 /** The global Agents panel: one row per agent, what needs you first. Pure. */
 
@@ -32,10 +32,21 @@ export function sortAgents<T extends Pick<AgentView, 'waiting' | 'error' | 'stat
     agentRank(a) - agentRank(b) || b.lastActivityAt - a.lastActivityAt || a.sessionId.localeCompare(b.sessionId))
 }
 
-export function agentRows(state: Pick<TeamState, 'agents' | 'workspaces' | 'tasks'>): AgentRow[] {
+/**
+ * A workspace's own agents: its live tiles (discovered, plus attached, minus
+ * detached). The only ones its tasks can be assigned to or that are listed in
+ * it (T10); the named roster (T9) adds its members here.
+ */
+export function membersOf(state: Pick<TeamState, 'agents'>, w: Pick<WorkspaceView, 'sessionIds'>): AgentView[] {
+  const ids = new Set(w.sessionIds)
+  return state.agents.filter((a) => ids.has(a.sessionId))
+}
+
+/** Every agent; inside a workspace (`inWorkspace`), only its own. */
+export function agentRows(state: Pick<TeamState, 'agents' | 'workspaces' | 'tasks'>, inWorkspace: Pick<WorkspaceView, 'sessionIds'> | null = null): AgentRow[] {
   const ws = new Map(state.workspaces.map((w) => [w.id, w.name]))
   const keys = new Map(state.tasks.map((t) => [t.id, t.key]))
-  return sortAgents(state.agents).map((a) => ({
+  return sortAgents(inWorkspace ? membersOf(state, inWorkspace) : state.agents).map((a) => ({
     sessionId: a.sessionId,
     name: a.name ?? `slot ${a.slot}`,
     project: a.projectName,

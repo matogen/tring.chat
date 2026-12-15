@@ -246,6 +246,8 @@ export class TeamFlow {
 
     // The brief says it all, so the assignment itself is not typed again.
     const fail = (e: string | undefined): void => { if (e) throw new ToolError(e) }
+    // In the workspace first: only its own agents take its tasks.
+    fail(team.run({ op: 'attachTile', workspaceId: ws.id, sessionId: s.id }, ORCHESTRATOR).error)
     fail(team.run({ op: 'assignTask', taskId: task.id, sessionId: s.id }, ORCHESTRATOR, { deliver: false }).error)
     if (role) {
       fail(team.run({ op: 'setRole', workspaceId: ws.id, sessionId: s.id, role }, ORCHESTRATOR).error)

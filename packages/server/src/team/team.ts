@@ -5,7 +5,7 @@ import type { Actor, AgentView, TeamState, TileRef, Workspace, WorkspaceGit, Wor
 import { asksUser, handBackDelay } from '../hand-back.ts'
 import type { HookPayload, Timers } from '../inbox.ts'
 import { agentViews, transcriptModel, type AgentInput } from './agents.ts'
-import { apply as applyOp, MENTION, onUnfinishedWork, type ApplyResult, type BoardOp, type BoardState } from './board.ts'
+import { apply as applyOp, MENTION, onUnfinishedWork, sameTile, type ApplyResult, type BoardOp, type BoardState } from './board.ts'
 import { discover, summarize, type Found, type TicketInput, type TilePlace } from './discover.ts'
 import { teamPlace, workspaceGit, type GitTarget } from './git.ts'
 import { EDIT_TOOLS, readTranscript, transcriptOpening } from '../transcript.ts'
@@ -196,6 +196,8 @@ export class Team {
   run(op: BoardOp, actor: Actor, opts: { deliver?: boolean } = {}): ApplyResult {
     const board = this.d.store.get()
     if (!this.enabled) return { state: board, events: [], error: TEAM_OFF }
+    const outsider = this.outsider(op, actor)
+    if (outsider) return { state: board, events: [], error: outsider }
     const found = new Map(this.found.map((f) => [f.workspace.id, f.workspace]))
     const r = applyOp(board, op, actor, this.now(), this.newId, {
       tile: (id) => this.tileOf(id),
@@ -590,6 +592,39 @@ export class Team {
       for (const a of mine) if (slot ? a.slot === Number(slot[1]) : a.role === m) reach(a)
     }
     return [...out.values()]
+  }
+
+  /**
+   * Why this assignment or claim would give a task to a tile that is not one of
+   * its workspace's own, or null. A workspace's tasks go only to its members
+   * (memberOf), never to another workspace's agents (T10).
+   */
+  private outsider(op: BoardOp, actor: Actor): string | null {
+    if (op.op !== 'assignTask' && op.op !== 'claimTask') return null
+    const sessionId = op.op === 'assignTask' ? op.sessionId : actor.sessionId ?? null
+    if (!sessionId) return null
+    const t = this.d.store.get().tasks.find((x) => x.id === op.taskId)
+    if (!t || this.memberOf(t.workspaceId, sessionId)) return null
+    const w = this.d.store.get().workspaces.find((x) => x.id === t.workspaceId)
+    const tile = this.tileOf(sessionId)
+    // An unknown tile is the board's to refuse, in its own words.
+    if (!w || !tile) return null
+    const there = this.found.find((f) => f.workspace.id !== w.id && f.workspace.source !== 'derived' && f.sessionIds.includes(sessionId))
+    return `${tile.name ?? `slot ${tile.slot}`} is not in ${w.name}${there ? ` (it is ${there.workspace.name}'s)` : ''}: ` +
+      `only ${w.name}'s own agents can take its tasks. Attach the tile to ${w.name} first, or use assign_task for a new agent.`
+  }
+
+  /**
+   * One of a workspace's own tiles: live in it as discovered, or attached to
+   * it. Who can be assigned its tasks, mentioned in it and listed in it. The
+   * named roster (T9) adds its members here.
+   */
+  memberOf(workspaceId: string, sessionId: string): boolean {
+    if (!this.current || this.stale) this.compute()
+    if (this.found.find((f) => f.workspace.id === workspaceId)?.sessionIds.includes(sessionId)) return true
+    const tile = this.tileOf(sessionId)
+    const w = this.d.store.get().workspaces.find((x) => x.id === workspaceId)
+    return !!tile && !!w && w.tiles.some((t) => sameTile(t, tile)) && !w.detached.some((t) => sameTile(t, tile))
   }
 
   /** The workspace a live tile is in, or null. */

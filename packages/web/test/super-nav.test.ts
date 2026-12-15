@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { breadcrumb, HOME, notesByKind, resolveRoute, workspaceActivity } from '../src/super/nav-model.ts'
-import { agentRows, exitActions, sortAgents, statusWords } from '../src/super/agents-model.ts'
+import { agentRows, exitActions, membersOf, sortAgents, statusWords } from '../src/super/agents-model.ts'
 import { relTime } from '../src/super/time.ts'
 import { agent, task, workspace } from './super-fixtures.ts'
 
@@ -105,5 +105,28 @@ describe('relative time', () => {
     expect(relTime(now - 3 * 86400_000, now)).toBe('3d ago')
     expect(relTime(0, now)).toBe('—')
     expect(relTime(null, now)).toBe('—')
+  })
+})
+
+describe('agents inside a workspace (T10)', () => {
+  const state = {
+    agents: [
+      agent({ sessionId: 'a1', name: 'developer T1', role: 'developer', workspaceId: 'w1' }),
+      agent({ sessionId: 'a2', name: 'code-reviewer T5', role: 'code-reviewer', workspaceId: 'w1' }),
+      agent({ sessionId: 'b1', name: 'developer B', role: 'developer', workspaceId: 'w2' }),
+      agent({ sessionId: 'loose', name: 'shell', workspaceId: null }),
+    ],
+    workspaces: [workspace({ id: 'w1', name: 'payments', sessionIds: ['a1', 'a2'] }), workspace({ id: 'w2', name: 'search', sessionIds: ['b1'] })],
+    tasks: [],
+  }
+
+  it('lists and offers only the workspace\'s own agents, never another workspace\'s', () => {
+    expect(membersOf(state, state.workspaces[0]!).map((a) => a.sessionId)).toEqual(['a1', 'a2'])
+    expect(agentRows(state, state.workspaces[0]!).map((r) => r.sessionId).sort()).toEqual(['a1', 'a2'])
+    expect(agentRows(state, state.workspaces[1]!).map((r) => r.sessionId)).toEqual(['b1'])
+  })
+
+  it('keeps every agent in the global view', () => {
+    expect(agentRows(state).map((r) => r.sessionId).sort()).toEqual(['a1', 'a2', 'b1', 'loose'])
   })
 })

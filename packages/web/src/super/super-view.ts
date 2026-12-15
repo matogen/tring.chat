@@ -259,12 +259,14 @@ export class SuperView {
   }
 
   private paintAgents(ctx: Ctx): void {
-    const rows = agentRows(ctx.state)
-    const s = sig(rows, Math.floor(ctx.now / 30_000), ctx.phone)
+    // Inside a workspace, only its own agents; the global view keeps every one.
+    const inWs = ctx.route.workspaceId ? ctx.state.workspaces.find((w) => w.id === ctx.route.workspaceId) ?? null : null
+    const rows = agentRows(ctx.state, inWs)
+    const s = sig(inWs?.id ?? null, rows, Math.floor(ctx.now / 30_000), ctx.phone)
     if (s === this.sigs.agents) return
     this.sigs.agents = s
     const head = el('div', 'so-section-head')
-    head.append(el('span', 'so-section-title', `Agents (${rows.length})`))
+    head.append(el('span', 'so-section-title', inWs ? `Agents in ${inWs.name} (${rows.length})` : `Agents (${rows.length})`))
     const list = el('div', 'so-agent-list')
     for (const r of rows) {
       const row = el('button', 'so-agent-row')
