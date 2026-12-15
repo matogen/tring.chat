@@ -301,7 +301,7 @@ export function workspaceSettings(multiPr = false, team = false): Record<string,
   return { permissions: { defaultMode: 'default', allow, deny: DENIED } }
 }
 
-/** The team lead's \`.claude/settings.json\`: its tools, and every other one refused without asking. */
+/** The team lead's `.claude/settings.json`: its tools, and every other one refused without asking. */
 export function leadSettings(): Record<string, unknown> {
   return { permissions: { defaultMode: 'dontAsk', allow: LEAD_ALLOWED, deny: DENIED } }
 }
