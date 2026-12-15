@@ -56,3 +56,21 @@ describe('Overview search and filters', () => {
     expect(isFiltered({ ...NO_FILTER, source: 'team' })).toBe(true)
   })
 })
+
+describe('a stalled workspace', () => {
+  const stalled = workspace({ id: 's', name: 'reliability', projectId: 'p1', projectName: 'api', status: 'stalled', stall: 'T1 in review, no reviewer at work' })
+  const idle = workspace({ id: 'i', name: 'aaa', projectId: 'p1', projectName: 'api', status: 'idle' })
+  const working = workspace({ id: 'w', name: 'aab', projectId: 'p1', projectName: 'api', status: 'working' })
+
+  it('carries why on its card, and comes before working and idle ones', () => {
+    expect(toCard(stalled)).toMatchObject({ status: 'stalled', stall: 'T1 in review, no reviewer at work' })
+    expect(toCard(idle).stall).toBeUndefined()
+    const [g] = overviewGroups({ workspaces: [idle, working, stalled], tasks: [] }, NO_FILTER, ['p1'])
+    expect(g!.workspaces.map((w) => w.id)).toEqual(['s', 'w', 'i'])
+  })
+
+  it('can be filtered on', () => {
+    const g = overviewGroups({ workspaces: [idle, stalled], tasks: [] }, { ...NO_FILTER, status: 'stalled' }, ['p1'])
+    expect(g.flatMap((x) => x.workspaces.map((w) => w.id))).toEqual(['s'])
+  })
+})

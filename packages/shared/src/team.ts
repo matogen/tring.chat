@@ -251,9 +251,12 @@ export interface WorkspaceView extends Workspace {
    * Most urgent reported state of its agents. `waiting` (on you) only for an
    * open permission prompt, question, decision or plan approval; `review`: none
    * at work and tasks wait in review; `ready`: none at work, the backlog has
-   * unassigned tasks.
+   * unassigned tasks; `stalled`: tasks are left, none at work and nothing
+   * waits on you, for longer than a hand-over takes (team/stall.ts).
    */
-  status: 'working' | 'waiting' | 'review' | 'ready' | 'idle' | 'error' | 'empty'
+  status: 'working' | 'waiting' | 'review' | 'ready' | 'stalled' | 'idle' | 'error' | 'empty'
+  /** Why it is stalled, in one line; only while `status` is `stalled`. */
+  stall?: string
 }
 
 /** The whole board, broadcast as `team` on every change while the setting is on. */

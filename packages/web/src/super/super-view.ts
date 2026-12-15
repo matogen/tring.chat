@@ -19,7 +19,12 @@ const RIGHT = { min: 260, max: 720, def: 380 }
 
 const SOURCE_LABEL: Record<WorkspaceSource, string> = { derived: 'derived', ticket: 'ticket', team: 'team', manual: 'manual' }
 const STATUS_WORDS: Record<WorkspaceView['status'], string> = {
-  working: 'working', waiting: 'waiting on you', review: 'in review', ready: 'ready for next task', idle: 'idle', error: 'error', empty: 'no terminals',
+  working: 'working', waiting: 'waiting on you', review: 'in review', ready: 'ready for next task', stalled: 'stalled', idle: 'idle', error: 'error', empty: 'no terminals',
+}
+
+/** What a workspace's status says in its header: a stall with its reason. */
+export function statusLine(w: Pick<WorkspaceView, 'status' | 'stall'>): string {
+  return w.status === 'stalled' && w.stall ? `stalled: ${w.stall}` : STATUS_WORDS[w.status]
 }
 
 /**
@@ -205,7 +210,7 @@ export class SuperView {
       s.onchange = () => on(s.value)
       return s
     }
-    const status = select('Status', [['all', 'Any status'], ['working', 'Working'], ['waiting', 'Waiting on you'], ['review', 'In review'], ['ready', 'Ready for next task'], ['idle', 'Idle'], ['error', 'Error'], ['empty', 'No terminals']],
+    const status = select('Status', [['all', 'Any status'], ['working', 'Working'], ['waiting', 'Waiting on you'], ['review', 'In review'], ['ready', 'Ready for next task'], ['stalled', 'Stalled'], ['idle', 'Idle'], ['error', 'Error'], ['empty', 'No terminals']],
       (v) => { this.filter = { ...this.filter, status: v as OverviewFilter['status'] }; this.render() })
     const source = select('Source', [['all', 'Any source'], ['derived', 'Derived'], ['ticket', 'Ticket'], ['team', 'Team'], ['manual', 'Manual']],
       (v) => { this.filter = { ...this.filter, source: v as OverviewFilter['source'] }; this.render() })
@@ -389,8 +394,9 @@ export class SuperView {
     for (const p of w.places) card.append(el('div', 'so-mono so-place', p))
     if (w.places.length === 0) card.append(el('div', 'so-meta', w.closed ? 'tab closed' : 'no repository'))
     const stats = el('div', 'so-ws-stats')
-    stats.append(el('span', undefined, `${w.terminals} terminal${w.terminals === 1 ? '' : 's'}`), el('span', undefined, `${w.activeAgents} active`),
-      el('span', `so-status-word ${workspaceDot(w.status)}`, STATUS_WORDS[w.status]))
+    const word = el('span', `so-status-word ${workspaceDot(w.status)}`, STATUS_WORDS[w.status])
+    if (w.stall) word.title = statusLine(w)
+    stats.append(el('span', undefined, `${w.terminals} terminal${w.terminals === 1 ? '' : 's'}`), el('span', undefined, `${w.activeAgents} active`), word)
     if (w.approvals) stats.append(chip(`${w.approvals} approval${w.approvals === 1 ? '' : 's'}`, 'so-chip-wait'))
     if (w.errors) stats.append(chip(`${w.errors} error${w.errors === 1 ? '' : 's'}`, 'so-chip-err'))
     card.append(stats, progress(w.done, w.total))
@@ -401,7 +407,7 @@ export class SuperView {
   private paintHead(ctx: Ctx, w: WorkspaceView): void {
     const total = Object.values(w.counts).reduce((a, b) => a + b, 0)
     const agents = w.sessionIds.map((id) => agentFor(ctx.state, id) ?? null)
-    const s = sig(w.name, w.source, w.phase, w.status, w.counts, w.approvals, w.errors, w.projectId, w.repos, agents.map((a) => a && [a.sessionId, a.name, a.slot, a.role, agentDot(a)]), w.sessionIds, ctx.phone)
+    const s = sig(w.name, w.source, w.phase, w.status, w.stall ?? null, w.counts, w.approvals, w.errors, w.projectId, w.repos, agents.map((a) => a && [a.sessionId, a.name, a.slot, a.role, agentDot(a)]), w.sessionIds, ctx.phone)
     if (s === this.sigs.head) return
     this.sigs.head = s
     const title = el('div', 'so-ws-title')
@@ -421,7 +427,7 @@ export class SuperView {
     stats.append(el('span', undefined, `${w.counts.done}/${total} done`))
     if (w.approvals) stats.append(chip(`${w.approvals} approval${w.approvals === 1 ? '' : 's'}`, 'so-chip-wait'))
     if (w.errors) stats.append(chip(`${w.errors} error${w.errors === 1 ? '' : 's'}`, 'so-chip-err'))
-    stats.append(el('span', `so-status-word ${workspaceDot(w.status)}`, STATUS_WORDS[w.status]))
+    stats.append(el('span', `so-status-word ${workspaceDot(w.status)}`, statusLine(w)))
     const strip = el('div', 'so-agent-strip')
     w.sessionIds.forEach((id, i) => {
       const a = agents[i]

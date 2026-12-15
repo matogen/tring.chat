@@ -23,6 +23,8 @@ export interface WorkspaceCard {
   terminals: number
   activeAgents: number
   status: WorkspaceStatus
+  /** Why it is stalled; only while it is. */
+  stall?: string
   done: number
   total: number
   approvals: number
@@ -39,7 +41,7 @@ export interface ProjectGroup {
 }
 
 /** Most urgent first, so what needs you is at the top of each tab. */
-const URGENCY: Record<WorkspaceStatus, number> = { error: 0, waiting: 1, working: 2, review: 3, ready: 4, idle: 5, empty: 6 }
+const URGENCY: Record<WorkspaceStatus, number> = { error: 0, waiting: 1, stalled: 2, working: 3, review: 4, ready: 5, idle: 6, empty: 7 }
 
 export function places(w: Pick<WorkspaceView, 'repos'>): string[] {
   return w.repos.map((r) => (r.branch ? `${r.repo} · ${r.branch}` : r.repo))
@@ -51,6 +53,7 @@ export function toCard(w: WorkspaceView): WorkspaceCard {
     id: w.id, name: w.name, source: w.source, places: places(w), terminals: w.sessionIds.length,
     activeAgents: w.activeAgents, status: w.status, done: w.counts.done, total,
     approvals: w.approvals, errors: w.errors, closed: w.projectId === null, phase: w.phase,
+    ...(w.status === 'stalled' && w.stall ? { stall: w.stall } : {}),
   }
 }
 

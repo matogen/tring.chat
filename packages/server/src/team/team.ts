@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import type { InboxAction, InboxItem, ProjectInfo, SessionInfo } from '@tring/shared/protocol'
-import type { Actor, AgentView, TeamState, TileRef, Workspace, WorkspaceGit } from '@tring/shared/team'
+import type { Actor, AgentView, TeamState, TileRef, Workspace, WorkspaceGit, WorkspaceView } from '@tring/shared/team'
 import { asksUser, handBackDelay } from '../hand-back.ts'
 import type { HookPayload, Timers } from '../inbox.ts'
 import { agentViews, transcriptModel, type AgentInput } from './agents.ts'
@@ -9,6 +9,7 @@ import { apply as applyOp, MENTION, onUnfinishedWork, type ApplyResult, type Boa
 import { discover, summarize, type Found, type TicketInput, type TilePlace } from './discover.ts'
 import { teamPlace, workspaceGit, type GitTarget } from './git.ts'
 import { EDIT_TOOLS, readTranscript, transcriptOpening } from '../transcript.ts'
+import { STALL_CARD, STALL_CHECK_MS, stallOf, StallWatch, type Stall } from './stall.ts'
 import type { TeamStore } from './store.ts'
 
 /**
@@ -84,6 +85,8 @@ export interface TeamDeps {
   debounceMs?: number
   /** How often every tile's git place is read again. */
   gitMs?: number
+  /** The stall watchdog's timing (stall.ts); its defaults otherwise. */
+  stall?: { debounceMs?: number; escalateMs?: number; checkMs?: number }
 }
 
 const realTimers: Timers = {
@@ -105,6 +108,10 @@ export const PLAN_CARD = 'team-plan:'
 export class Team {
   private timer: unknown = null
   private gitTimer: ReturnType<typeof setInterval> | null = null
+  private stallTimer: ReturnType<typeof setInterval> | null = null
+  private readonly stallWatch: StallWatch
+  /** Stalled workspaces whose stall is the user's card now, with what it says. */
+  private stallCards = new Map<string, { name: string; stall: Stall }>()
   private current: TeamState | null = null
   private sent: string | null = null
   private wasOn = false
@@ -135,6 +142,7 @@ export class Team {
     this.newId = d.newId ?? randomUUID
     this.timers = d.timers ?? realTimers
     this.deliver = d.deliver ?? noDelivery
+    this.stallWatch = new StallWatch(d.stall ?? {})
   }
 
   get enabled(): boolean {
@@ -145,12 +153,17 @@ export class Team {
   start(): void {
     this.gitTimer ??= setInterval(() => { void this.refreshGit() }, this.d.gitMs ?? 10_000)
     this.gitTimer.unref?.()
+    // A stall is time passing with nothing changing, so the watch also looks on a clock.
+    this.stallTimer ??= setInterval(() => this.changed(), this.d.stall?.checkMs ?? STALL_CHECK_MS)
+    this.stallTimer.unref?.()
     this.changed()
   }
 
   stop(): void {
     if (this.gitTimer) clearInterval(this.gitTimer)
     this.gitTimer = null
+    if (this.stallTimer) clearInterval(this.stallTimer)
+    this.stallTimer = null
     if (this.timer !== null) this.timers.clear(this.timer)
     this.timer = null
   }
@@ -221,6 +234,11 @@ export class Team {
         return err ?? null
       }
       return 'unknown action'
+    }
+    if (itemId.startsWith(STALL_CARD)) {
+      if (actionId !== 'dismiss') return 'unknown action'
+      if (this.stallWatch.dismiss(itemId.slice(STALL_CARD.length))) this.changed()
+      return null
     }
     return 'not a Super-Orchestrator card'
   }
@@ -414,6 +432,7 @@ export class Team {
     })
     const items = this.d.inbox.list()
     this.agents = agentViews(inputs, items, { workspaceOf, tasks: board.tasks, decisions: board.decisions })
+    const workspaces = this.watchStalls(summarize(this.found, board.tasks, board.decisions, this.agents), board)
     // Not announced the first time: those cards buzzed a phone before a restart.
     this.d.inbox.syncTeam(this.cards(board), this.synced)
     this.synced = true
@@ -426,7 +445,7 @@ export class Team {
     this.stale = false
     this.current = {
       enabled: true,
-      workspaces: summarize(this.found, board.tasks, board.decisions, this.agents),
+      workspaces,
       tasks: board.tasks,
       comments: sentComments,
       decisions: board.decisions,
@@ -435,6 +454,31 @@ export class Team {
       activity: board.activity.slice(0, SENT_ACTIVITY),
     }
     return this.current
+  }
+
+  /**
+   * The stall watchdog's look at every workspace (stall.ts): one that has
+   * stayed stalled past the debounce reads `stalled`, with why; its
+   * orchestrator is woken once, and the user gets one card when there is no
+   * orchestrator, or it has let the stall stand.
+   */
+  private watchStalls(views: WorkspaceView[], board: BoardState): WorkspaceView[] {
+    const found = new Map<string, Stall>()
+    for (const v of views) {
+      const s = stallOf(v, board.tasks, this.agents)
+      if (s) found.set(v.id, s)
+    }
+    const tick = this.stallWatch.update(this.now(), found, this.orchestratorUp())
+    const out = views.map((v) => {
+      const s = tick.stalled.get(v.id)
+      return s ? { ...v, status: 'stalled' as const, stall: s.reason } : v
+    })
+    for (const id of tick.wake) {
+      const s = tick.stalled.get(id)!
+      this.wake(id, null, `stall:${id}`, `stall: ${s.reason}.\n${s.detail}`)
+    }
+    this.stallCards = new Map(tick.cards.map((id) => [id, { name: views.find((v) => v.id === id)?.name ?? 'workspace', stall: tick.stalled.get(id)! }]))
+    return out
   }
 
   /** Decision and plan cards for the inbox, derived from the board like a ticket's cards. */
@@ -466,6 +510,14 @@ export class Team {
           { id: 'approve', label: 'Approve plan', primary: true },
           { id: 'change', label: 'Change…', needsText: true },
         ],
+      })
+    }
+    for (const [id, { name, stall }] of this.stallCards) {
+      items.push({
+        id: `${STALL_CARD}${id}`, sessionId: '', kind: 'team', createdAt: this.now(),
+        title: `Workspace stalled · ${name}`,
+        message: `**${stall.reason}.** ${this.orchestratorUp() ? 'The orchestrator was told and has not moved it.' : 'The orchestrator agent is off.'}\n\n${stall.detail}`,
+        actions: [{ id: 'dismiss', label: 'Dismiss' }],
       })
     }
     return items
