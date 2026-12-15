@@ -86,7 +86,7 @@ export interface TeamDeps {
   /** How often every tile's git place is read again. */
   gitMs?: number
   /** The stall watchdog's timing (stall.ts); its defaults otherwise. */
-  stall?: { debounceMs?: number; escalateMs?: number; checkMs?: number }
+  stall?: { debounceMs?: number; escalateMs?: number; rewakeMs?: readonly number[]; graceMs?: number; checkMs?: number }
 }
 
 const realTimers: Timers = {
@@ -471,13 +471,14 @@ export class Team {
     const tick = this.stallWatch.update(this.now(), found, this.orchestratorUp())
     const out = views.map((v) => {
       const s = tick.stalled.get(v.id)
-      return s ? { ...v, status: 'stalled' as const, stall: s.reason } : v
+      // An error, or something waiting on the user, says more than "stalled".
+      return s && v.status !== 'error' && v.status !== 'waiting' ? { ...v, status: 'stalled' as const, stall: s.reason } : v
     })
     for (const id of tick.wake) {
       const s = tick.stalled.get(id)!
       this.wake(id, null, `stall:${id}`, `stall: ${s.reason}.\n${s.detail}`)
     }
-    this.stallCards = new Map(tick.cards.map((id) => [id, { name: views.find((v) => v.id === id)?.name ?? 'workspace', stall: tick.stalled.get(id)! }]))
+    this.stallCards = new Map([...tick.cards].map(([id, stall]) => [id, { name: views.find((v) => v.id === id)?.name ?? 'workspace', stall }]))
     return out
   }
 

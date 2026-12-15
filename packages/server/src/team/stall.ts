@@ -16,6 +16,14 @@ export const STALL_DEBOUNCE_MS = 90_000
 export const STALL_ESCALATE_MS = 10 * 60_000
 /** How often the watch looks again when nothing changes. */
 export const STALL_CHECK_MS = 30_000
+/**
+ * The gaps between wakes for one board that stays stalled: an agent nudged
+ * awake, replying "I am waiting on X", and idling again is the same stall, not
+ * a new one to wake the orchestrator about every couple of minutes.
+ */
+export const STALL_REWAKE_MS = [5 * 60_000, 15 * 60_000, 45 * 60_000, 60 * 60_000]
+/** How long a stall that cleared (someone took a turn) is remembered, so it carries on if it comes back. */
+export const STALL_GRACE_MS = 15 * 60_000
 /** The inbox card of a stalled workspace: `team-stall:<workspace id>`. */
 export const STALL_CARD = 'team-stall:'
 
@@ -47,7 +55,9 @@ const REVIEWER = /review/i
  * Pure; `w` is summarize()'s view (its approvals), `agents` every agent view.
  */
 export function stallOf(w: WorkspaceView, allTasks: readonly TeamTask[], allAgents: readonly AgentView[]): Stall | null {
-  if (w.phase === 'done' || w.phase === 'archived') return null
+  // Only a board the orchestrator runs, once its plan is approved: a user's own
+  // board, or a derived one, is worked when and as the user says.
+  if (w.source !== 'team' || w.phase !== 'active') return null
   const tasks = allTasks.filter((t) => t.workspaceId === w.id).sort((a, b) => a.order - b.order)
   const open = tasks.filter((t) => t.column !== 'done')
   if (!open.length || open.every((t) => t.column === 'blocked')) return null
@@ -97,19 +107,25 @@ export function stallOf(w: WorkspaceView, allTasks: readonly TeamTask[], allAgen
   lines.push('Assign the next backlog task, nudge an idle assignee, hand review to the code-reviewer, restart or resume an exited agent, ' +
     'or free a slot. If it waits for something legitimate, move the task to blocked with the reason, or request_decision.')
 
-  const sig = JSON.stringify([
-    tasks.map((t) => [t.key, t.column, t.assignee?.sessionId ?? null]),
-    agents.map((a) => [a.sessionId, agentState(a)]),
-  ])
+  // The board alone: an agent taking a turn to say it waits, then idling again, is no news.
+  const sig = JSON.stringify(tasks.map((t) => [t.key, t.column, t.assignee?.sessionId ?? null]))
   return { reason: reasons.join('; ') || `${open.length} open, no agent working`, detail: lines.join('\n'), sig }
 }
 
 interface Seen {
+  /** When this board first stalled. */
   since: number
+  /** The board it is (Stall.sig): another board is another stall. */
   sig: string
-  wokeAt: number | null
+  /** The latest picture, for a card kept up while it has briefly cleared. */
+  last: Stall
+  firstWakeAt: number | null
+  wakes: number
+  nextWakeAt: number
   card: boolean
   dismissed: boolean
+  /** Someone took a turn and it cleared; kept a while in case it comes back. */
+  clearedAt: number | null
 }
 
 export interface StallTick {
@@ -117,36 +133,60 @@ export interface StallTick {
   stalled: Map<string, Stall>
   /** Workspaces whose orchestrator should be woken now. */
   wake: string[]
-  /** Workspaces whose stall is the user's card now. */
-  cards: string[]
+  /** The user's cards now, with what each says. */
+  cards: Map<string, Stall>
 }
 
 /**
  * Which stalls have lasted, and who hears of them. Clock-driven and kept per
- * workspace: the orchestrator once per stall (again only when what it is made
- * of changes, which means someone did something), the user once, when there is
- * no orchestrator or it let `escalateMs` pass after its wake.
+ * workspace and board: only a board move (a task's column or assignee) is
+ * news. An agent taking a turn clears a stall for that turn, but if it comes
+ * back on the same board within `graceMs` it carries on where it was, so the
+ * orchestrator is woken again only on the back-off (`rewakeMs`), and the user
+ * gets one card, when there is no orchestrator or it let `escalateMs` pass
+ * after its first wake.
  */
 export class StallWatch {
   private readonly seen = new Map<string, Seen>()
 
-  constructor(private readonly o: { debounceMs?: number; escalateMs?: number } = {}) {}
+  constructor(private readonly o: { debounceMs?: number; escalateMs?: number; rewakeMs?: readonly number[]; graceMs?: number } = {}) {}
 
   update(now: number, found: ReadonlyMap<string, Stall>, orchestratorUp: boolean): StallTick {
     const debounce = this.o.debounceMs ?? STALL_DEBOUNCE_MS
     const escalate = this.o.escalateMs ?? STALL_ESCALATE_MS
-    for (const id of [...this.seen.keys()]) if (!found.has(id)) this.seen.delete(id)
-    const tick: StallTick = { stalled: new Map(), wake: [], cards: [] }
+    const rewake = this.o.rewakeMs ?? STALL_REWAKE_MS
+    const grace = this.o.graceMs ?? STALL_GRACE_MS
+    for (const [id, e] of this.seen) {
+      if (found.has(id)) continue
+      // Cleared before anyone was told: that turn was progress, and the next stall starts afresh.
+      if (e.firstWakeAt === null && !e.card) { this.seen.delete(id); continue }
+      e.clearedAt ??= now
+      if (now - e.clearedAt >= grace) this.seen.delete(id)
+    }
+    const tick: StallTick = { stalled: new Map(), wake: [], cards: new Map() }
     for (const [id, s] of found) {
       let e = this.seen.get(id)
-      if (!e) this.seen.set(id, e = { since: now, sig: s.sig, wokeAt: null, card: false, dismissed: false })
-      // Something moved, yet it is still stalled: the orchestrator hears the new picture.
-      if (e.sig !== s.sig) { e.sig = s.sig; e.wokeAt = null }
+      // Someone moved a task: a new board, and a new stall if it still stands.
+      if (!e || e.sig !== s.sig) {
+        e = { since: now, sig: s.sig, last: s, firstWakeAt: null, wakes: 0, nextWakeAt: 0, card: false, dismissed: false, clearedAt: null }
+        this.seen.set(id, e)
+      }
+      e.clearedAt = null
+      e.last = s
       if (now - e.since < debounce) continue
       tick.stalled.set(id, s)
-      if (orchestratorUp && e.wokeAt === null) { e.wokeAt = now; tick.wake.push(id) }
-      if (!orchestratorUp || (e.wokeAt !== null && now - e.wokeAt >= escalate)) e.card = true
-      if (e.card && !e.dismissed) tick.cards.push(id)
+      if (orchestratorUp && now >= e.nextWakeAt) {
+        tick.wake.push(id)
+        e.firstWakeAt ??= now
+        e.nextWakeAt = now + rewake[Math.min(e.wakes, rewake.length - 1)]!
+        e.wakes++
+      }
+      if (!orchestratorUp || (e.firstWakeAt !== null && now - e.firstWakeAt >= escalate)) e.card = true
+    }
+    // A card stays up through a turn that clears its stall briefly, rather than going and
+    // coming back as a new card; once work has gone on longer than that, it goes.
+    for (const [id, e] of this.seen) {
+      if (e.card && !e.dismissed && (e.clearedAt === null || now - e.clearedAt < debounce)) tick.cards.set(id, e.last)
     }
     return tick
   }
