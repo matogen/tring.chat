@@ -154,6 +154,7 @@ const superView = new SuperView(superEl, {
   lastShot: (id) => lastShots.get(id),
   showTerminal: (into, id) => superShow(into, id),
   releaseTerminal: () => superRelease(),
+  respawn: (id, resume) => ws.send({ type: 'respawn', id, resume }),
   openTile: (id) => openFromInbox(id),
   agentRunning: () => agent.enabled && agent.id !== null,
   inboxEl: inboxPanel.el,

@@ -7,6 +7,8 @@ import type { TeamDecision, TeamTask, Workspace } from '@tring/shared/team'
 import { agentViews, lastModel, transcriptModel, type AgentInput, type BoardFacts } from '../src/team/agents.ts'
 import { routeHook, type HookSession } from '../src/hook-route.ts'
 import { Inbox } from '../src/inbox.ts'
+import { typeBlock } from '../src/type-prompt.ts'
+import { ActivityTracker } from '@tring/shared/status'
 
 function info(over: Partial<SessionInfo> = {}): SessionInfo {
   return {
@@ -43,10 +45,18 @@ describe('agentViews', () => {
     expect(agentViews([input()], [], { ...none, decisions: [{ ...decision, status: 'answered' }] })[0]!.waiting).toBeNull()
   })
 
-  it('an error is a non-zero exit, else the last tool failure', () => {
+  it('an error is only a real non-zero exit', () => {
     expect(agentViews([input({}, { exitCode: 2, status: 'exited' })], [], none)[0]!.error).toBe('exited with code 2')
-    expect(agentViews([input({ lastError: 'Bash failed: boom' }, { exitCode: 0 })], [], none)[0]!.error).toBe('Bash failed: boom')
+    expect(agentViews([input({}, { exitCode: 0, status: 'exited' })], [], none)[0]!.error).toBeNull()
+    // A code left from an exit that was not one (the tile came back) is no error.
+    expect(agentViews([input({}, { exitCode: 1, status: 'idle' })], [], none)[0]!.error).toBeNull()
     expect(agentViews([input()], [], none)[0]!.error).toBeNull()
+  })
+
+  it('a failed Bash call is a note on a live agent, never its error or its status', () => {
+    const [a] = agentViews([input({ lastError: 'Bash failed: Exit code 1' }, { status: 'idle' })], [], none)
+    expect(a).toMatchObject({ status: 'idle', error: null, note: 'Bash failed: Exit code 1' })
+    expect(agentViews([input({ lastError: 'Bash failed: x' }, { status: 'exited', exitCode: 1 })], [], none)[0]!.note).toBeNull()
   })
 
   it('takes its workspace, role and tasks from the board', () => {
@@ -104,13 +114,31 @@ describe('hook route: tool failures', () => {
   const req = (s: HookSession, event: string, payload: Record<string, unknown> = {}) =>
     routeHook({ inbox: new Inbox(), session: s, event, payload, signal: new AbortController().signal })
 
-  it('keeps the last PostToolUseFailure error until the next prompt', async () => {
+  it('keeps the last PostToolUseFailure error until a tool works or the next prompt', async () => {
     const s = session()
     await req(s, 'PostToolUseFailure', { tool_name: 'Bash', error: 'Exit code 1\nnpm ERR! missing script' })
     expect(s.error).toBe('Bash failed: Exit code 1')
-    await req(s, 'PostToolUse', { tool_name: 'Bash' })
-    expect(s.error).toBe('Bash failed: Exit code 1')
+    await req(s, 'PostToolUse', { tool_name: 'Read' })
+    expect(s.error).toBeNull()
+    await req(s, 'PostToolUseFailure', { tool_name: 'Bash', error: 'Exit code 1' })
     await req(s, 'UserPromptSubmit', { prompt: 'try again' })
     expect(s.error).toBeNull()
+  })
+
+  it('a Bash failure neither changes the tile\'s status nor locks its input', async () => {
+    const tracker = new ActivityTracker(0)
+    const s = { ...session(), tracker, claude: { id: 'conv-1', cwd: '/src' }, agentUp: () => true }
+    await req(s, 'PostToolUseFailure', { tool_name: 'Bash', error: 'Exit code 1' })
+    expect(tracker.status).toBe('idle')
+    expect(typeBlock(s, [])).toBeNull()
+  })
+
+  it('every hook but SessionEnd says the agent is alive, so a stuck tile can come back', async () => {
+    let alive = 0
+    const s = { ...session(), alive() { alive++ } }
+    for (const event of ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUseFailure', 'Stop', 'Notification']) await req(s, event)
+    expect(alive).toBe(6)
+    await req(s, 'SessionEnd', { reason: 'prompt_input_exit' })
+    expect(alive).toBe(6)
   })
 })

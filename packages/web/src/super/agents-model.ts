@@ -15,6 +15,8 @@ export interface AgentRow {
   parked: boolean
   waiting: AgentView['waiting']
   error: string | null
+  /** Its last tool failure: activity, shown muted, never its status. */
+  note: string | null
   lastActivityAt: number
 }
 
@@ -46,8 +48,19 @@ export function agentRows(state: Pick<TeamState, 'agents' | 'workspaces' | 'task
     parked: a.parked,
     waiting: a.waiting,
     error: a.error,
+    note: a.note ?? null,
     lastActivityAt: a.lastActivityAt,
   }))
+}
+
+/**
+ * What a tile offers once its process has exited: a restart in place always,
+ * and its Claude conversation back (`claude --resume`) when it ran one. A
+ * live tile offers neither: nothing about it needs recovering.
+ */
+export function exitActions(status: AgentView['status'], claude: boolean): Array<'restart' | 'resume'> {
+  if (status !== 'exited') return []
+  return claude ? ['restart', 'resume'] : ['restart']
 }
 
 /** What the status dot says in words. */

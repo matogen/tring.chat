@@ -13,6 +13,8 @@ export interface SuperHost {
    * re-parented into `into`. The same FocusTerminal the ring uses.
    */
   showTerminal: (into: HTMLElement, id: string | 'agent') => void
+  /** Starts an exited tile again in place: its command, or with `resume` its Claude conversation. */
+  respawn: (id: string, resume: boolean) => void
   /** Gives the focus terminal back to the ring. */
   releaseTerminal: () => void
   /** Leaves the command centre for that tile, the normal way (a phone's focus, or a tile with no workspace). */

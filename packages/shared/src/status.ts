@@ -70,7 +70,8 @@ export class ActivityTracker {
 
   /** PTY produced `bytes` of output. */
   output(bytes: number, now: number): void {
-    if (this.status === 'exited') return
+    // Only a live process prints: an exit that was not one does not stick.
+    if (this.status === 'exited') this.revive(now)
 
     // A gap longer than BURST_GAP_MS means the previous burst ended; output
     // that resumes after a pause is a new burst, not a continuing one.
@@ -139,6 +140,17 @@ export class ActivityTracker {
   exit(code: number, now: number): void {
     this.exitCode = code
     this.transition('exited', now)
+  }
+
+  /**
+   * The process is alive after all: it printed, or its agent sent a hook. An
+   * `exited` tile with a live process would refuse every prompt and never
+   * come back, so evidence of life wins over the exit that was reported.
+   */
+  revive(now: number): void {
+    if (this.status !== 'exited') return
+    this.exitCode = null
+    this.transition('idle', now)
   }
 
   /** Called on a timer; detects the quiet period that ends a busy session. */

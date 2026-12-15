@@ -121,7 +121,7 @@ describe('summarize', () => {
   const agent = (sessionId: string, over: Partial<AgentView> = {}): AgentView => ({
     sessionId, projectId: 'p1', projectName: 'A', slot: 0, name: null, claude: true, status: 'idle', parked: false, exitCode: null,
     model: null, role: null, workspaceId: null, taskIds: [], repo: null, branch: null, cwd: '/', lastActivityAt: 0,
-    waiting: null, openCards: 0, error: null, ...over,
+    waiting: null, openCards: 0, error: null, note: null, ...over,
   })
   const found = (sessionIds: string[], over: Partial<Workspace> = {}) => ({ workspace: stored(over), projectName: 'A', sessionIds, stored: true })
   const task = (column: TeamTask['column']) => ({ workspaceId: 'w1', column }) as TeamTask

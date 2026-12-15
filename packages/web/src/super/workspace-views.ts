@@ -4,7 +4,7 @@ import { renderMarkdown, safeHref } from '../markdown.ts'
 import * as ui from '../overlay.ts'
 import { Thumbnail } from '../thumbnail.ts'
 import { api } from '../ws-client.ts'
-import { statusWords } from './agents-model.ts'
+import { exitActions, statusWords } from './agents-model.ts'
 import { decisionEl } from './board-view.ts'
 import { actorLabel, agentDot, agentFor, button, chip, dot, el, sig, tileName, typingIn } from './dom.ts'
 import { ACTIVITY_FILTERS, ACTIVITY_ICON, notesByKind, workspaceActivity, type ActivityFilter } from './nav-model.ts'
@@ -52,7 +52,8 @@ export class TerminalsView {
     const s = sig(w.id, ctx.phone, pick, live.map((id) => {
       const s = ctx.host.session(id)!
       const a = agentFor(ctx.state, id)
-      return [id, s.name, s.slot, s.projectId, w.roles[`${s.projectId}:${s.slot}`] ?? null, a ? agentDot(a) : s.status, a?.model ?? null]
+      return [id, s.name, s.slot, s.projectId, w.roles[`${s.projectId}:${s.slot}`] ?? null, a ? agentDot(a) : s.status, a?.model ?? null,
+        exitActions(s.status, !!a?.claude).join()]
     }))
     if (s !== this.listSig) {
       this.listSig = s
@@ -105,6 +106,12 @@ export class TerminalsView {
       if (role) label.append(chip(role, 'so-role'))
       const meta = el('div', 'so-meta', `slot ${s.slot}${a?.model ? ` · ${a.model}` : ''}${a?.branch ? ` · ${a.branch}` : ''}`)
       const tools = el('div', 'so-term-tools')
+      // Exited, it can still be opened and read; these start it again in the same slot.
+      for (const act of exitActions(s.status, !!a?.claude)) {
+        tools.append(act === 'resume'
+          ? button('Resume', 'so-small', () => ctx.host.respawn(id, true), 'Start Claude Code again in this conversation (claude --resume)')
+          : button('Restart', 'so-small', () => ctx.host.respawn(id, false), s.command ? `Run ${s.command} again` : 'Start its shell again'))
+      }
       tools.append(
         button('Role…', 'so-small', () => roleMenu(ctx, w, id, role)),
         button('Detach', 'so-small', () => ctx.host.send({ op: 'detachTile', workspaceId: w.id, sessionId: id }), 'Take this tile out of the workspace'),

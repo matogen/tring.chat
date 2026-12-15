@@ -51,7 +51,7 @@ export interface ToolSession {
   lastMessage: string | null
   stoppedAt: number
   promptedAt: number
-  tracker: { status: SessionStatus }
+  tracker: { status: SessionStatus; exitCode?: number | null }
   recentText(lines: number): string
   write(data: string): void
   prompted(): void
@@ -822,7 +822,10 @@ export class OrchestratorTools {
   private refusal(s: ToolSession): string | null {
     const waiting = this.waiting(s)
     const block = typeBlock(s, waiting)
-    if (block === 'exited') return `${this.label(s)} has exited`
+    if (block === 'exited') {
+      return `${this.label(s)} has exited (its process ended${s.tracker.exitCode != null ? ` with code ${s.tracker.exitCode}` : ''}). ` +
+        'Ask the user to restart it, or resume its conversation, from its tile; or use create_session for a new one.'
+    }
     const ticket = this.d.workflow?.ticketOf(s.id) ?? null
     if (ticket) {
       return `${this.label(s)} is managed by ticket ${ticket}. Use ticket_action with action "tell" to pass it a message; ` +

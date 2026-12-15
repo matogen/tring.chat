@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { breadcrumb, HOME, notesByKind, resolveRoute, workspaceActivity } from '../src/super/nav-model.ts'
-import { agentRows, sortAgents, statusWords } from '../src/super/agents-model.ts'
+import { agentRows, exitActions, sortAgents, statusWords } from '../src/super/agents-model.ts'
 import { relTime } from '../src/super/time.ts'
 import { agent, task, workspace } from './super-fixtures.ts'
 
@@ -56,6 +56,21 @@ describe('agent list', () => {
     expect(rows[0]).toMatchObject({ name: 'slot 3', workspace: 'payments', tasks: ['T4'], model: '—' })
     expect(statusWords({ status: 'busy', waiting: null, error: null, parked: false })).toBe('working')
     expect(statusWords({ status: 'busy', waiting: 'permission', error: null, parked: false })).toBe('waiting: permission')
+  })
+})
+
+describe('a tile whose tool failed, or whose process exited', () => {
+  it('a live agent with a failed Bash call reads as what it is doing, with the failure as a note', () => {
+    const [row] = agentRows({ agents: [agent({ status: 'idle', note: 'Bash failed: Exit code 1' })], workspaces: [], tasks: [] })
+    expect(row).toMatchObject({ error: null, note: 'Bash failed: Exit code 1' })
+    expect(statusWords(row!)).toBe('idle')
+  })
+
+  it('only an exited tile offers Restart, and Resume when it ran a Claude conversation', () => {
+    expect(exitActions('idle', true)).toEqual([])
+    expect(exitActions('busy', true)).toEqual([])
+    expect(exitActions('exited', true)).toEqual(['restart', 'resume'])
+    expect(exitActions('exited', false)).toEqual(['restart'])
   })
 })
 

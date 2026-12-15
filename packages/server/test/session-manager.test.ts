@@ -123,3 +123,29 @@ describe('SessionManager slots', () => {
     expect(m.at(20)).toBe(s)
   })
 })
+
+describe('SessionManager.respawn with resume', () => {
+  const conv = { id: '0f8e2a6c-1b2d-4c3e-9f4a-5b6c7d8e9f0a', cwd: process.cwd() }
+
+  it('brings an exited Claude tile back to its conversation rather than a new one', () => {
+    const m = manager()
+    const first = m.create({ slot: 4, name: 'agent', command: 'echo hi' })
+    first.setClaude(conv)
+    expect(m.respawn(first.id)!.claude).toBeNull()
+
+    const again = m.at(4)!
+    again.setClaude(conv)
+    const back = m.respawn(again.id, { resume: true })!
+    expect(back.claude).toEqual(conv)
+    expect(back.slot).toBe(4)
+    expect(back.name).toBe('agent')
+  })
+
+  it('restarts as usual when there is no conversation to resume', () => {
+    const m = manager()
+    const first = m.create({ slot: 5, command: 'echo hi' })
+    const back = m.respawn(first.id, { resume: true })!
+    expect(back.claude).toBeNull()
+    expect(back.command).toBe('echo hi')
+  })
+})

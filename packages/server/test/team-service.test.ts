@@ -209,13 +209,14 @@ describe('Team service: live state', () => {
     expect(r.store.get().activity[0]).toMatchObject({ kind: 'branch-changed', workspaceId: ws, text: 'tile0 moved from fix/1 to fix/2' })
   })
 
-  it('reports a tile\'s tool failure as its error', async () => {
+  it('reports a tile\'s tool failure as a note, not an error of the tile or its workspace', async () => {
     const r = await rig()
     r.sessions.get('s1')!.lastError = 'Bash failed: boom'
     await r.settle()
     const last = r.sent.at(-1)!
-    expect(last.agents.find((a) => a.sessionId === 's1')!.error).toBe('Bash failed: boom')
-    expect(last.workspaces[0]).toMatchObject({ errors: 1, status: 'error' })
+    expect(last.agents.find((a) => a.sessionId === 's1')).toMatchObject({ error: null, note: 'Bash failed: boom' })
+    expect(last.workspaces[0]).toMatchObject({ errors: 0 })
+    expect(last.workspaces[0]!.status).not.toBe('error')
   })
 })
 

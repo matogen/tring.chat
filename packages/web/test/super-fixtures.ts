@@ -23,6 +23,6 @@ export const task = (over: Partial<TeamTask>): TeamTask => ({
 export const agent = (over: Partial<AgentView>): AgentView => ({
   sessionId: 's1', projectId: 'p1', projectName: 'api', slot: 1, name: null, claude: true, status: 'idle',
   parked: false, exitCode: null, model: null, role: null, workspaceId: null, taskIds: [], repo: null, branch: null,
-  cwd: '/code', lastActivityAt: 0, waiting: null, openCards: 0, error: null,
+  cwd: '/code', lastActivityAt: 0, waiting: null, openCards: 0, error: null, note: null,
   ...over,
 })

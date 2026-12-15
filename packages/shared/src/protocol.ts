@@ -71,7 +71,8 @@ export type ClientMessage =
   /** Into `slot`, swapping with any session already there. */
   | { type: 'move'; id: string; slot: number }
   | { type: 'ack'; id: string }
-  | { type: 'respawn'; id: string }
+  /** `resume`: reopen its Claude conversation (`claude --resume`) rather than re-run its command. */
+  | { type: 'respawn'; id: string; resume?: boolean }
   | { type: 'activateProject'; projectId: string }
   | { type: 'createProject'; name: string; root: string }
   | { type: 'renameProject'; projectId: string; name: string }

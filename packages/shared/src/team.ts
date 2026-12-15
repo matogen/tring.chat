@@ -225,8 +225,14 @@ export interface AgentView {
   /** What it waits on you for, from its open cards. */
   waiting: 'permission' | 'question' | 'reply' | 'decision' | null
   openCards: number
-  /** Last tool failure or non-zero exit, in words. */
+  /** Its process exited with a non-zero code, in words; null while it runs. */
   error: string | null
+  /**
+   * Its agent's last tool failure ("Bash failed: Exit code 1"), until its next
+   * tool succeeds or prompt goes in. Activity, not the tile's state: an agent
+   * whose command failed is still alive and still takes prompts.
+   */
+  note: string | null
 }
 
 export interface WorkspaceView extends Workspace {

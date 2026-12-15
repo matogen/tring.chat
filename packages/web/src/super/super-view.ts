@@ -278,6 +278,7 @@ export class SuperView {
       )
       row.append(line1, line2)
       if (r.error) row.append(el('div', 'so-error so-agent-error', r.error))
+      else if (r.note) row.append(el('div', 'so-meta so-agent-error', r.note))
       row.title = r.workspaceId ? 'Open its terminal in its workspace' : 'Open its tile'
       row.onclick = () => {
         if (r.workspaceId) ctx.showTile(r.workspaceId, r.sessionId)

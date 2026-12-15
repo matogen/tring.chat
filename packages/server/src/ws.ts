@@ -294,7 +294,7 @@ export class Hub {
       case 'respawn':
         // A parked tile's button brings its Claude Code back; it is not dead.
         if (pm.findSession(msg.id)?.unpark?.()) break
-        pm.findManager(msg.id)?.respawn(msg.id)
+        pm.findManager(msg.id)?.respawn(msg.id, { resume: msg.resume === true })
         break
       case 'action': {
         const item = this.opts.inbox?.get(msg.itemId)

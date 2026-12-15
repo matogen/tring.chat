@@ -18,7 +18,7 @@ export interface AgentInput {
   claudeId: string | null
   promptedAt: number
   stoppedAt: number
-  /** The last PostToolUseFailure's error text, cleared on the next prompt. */
+  /** The last PostToolUseFailure's error text, cleared on the next good tool call or prompt. */
   lastError: string | null
   /** Where the agent works: its hook cwd, else the shell's. */
   cwd: string
@@ -50,7 +50,8 @@ export function agentViews(sessions: AgentInput[], cards: InboxItem[], board: Bo
     const mine = board.tasks.filter((t) => t.assignee && t.assignee.projectId === info.projectId && t.assignee.slot === info.slot &&
       (t.assignee.sessionId === info.id || (!!t.assignee.claude && t.assignee.claude === s.claudeId)))
     const role = w?.roles[`${info.projectId}:${info.slot}`] ?? mine.find((t) => t.role)?.role ?? null
-    const error = info.exitCode !== null && info.exitCode !== 0 ? `exited with code ${info.exitCode}` : s.lastError
+    // Only a real exit is an error: a failed tool call leaves the agent alive at its prompt.
+    const error = info.status === 'exited' && info.exitCode !== null && info.exitCode !== 0 ? `exited with code ${info.exitCode}` : null
     return {
       sessionId: info.id,
       projectId: info.projectId,
@@ -72,6 +73,7 @@ export function agentViews(sessions: AgentInput[], cards: InboxItem[], board: Bo
       waiting: waits[0]?.kind ?? null,
       openCards: waits.length,
       error,
+      note: info.status === 'exited' ? null : s.lastError,
     }
   })
 }

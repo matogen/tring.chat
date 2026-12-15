@@ -163,11 +163,34 @@ describe('ActivityTracker', () => {
     }
   })
 
-  it('ignores output once exited', () => {
+  it('stays exited while nothing shows the process is alive', () => {
     const a = t()
-    a.exit(0, 0)
-    a.output(SUSTAINED_BYTES, 10)
+    a.exit(1, 0)
+    a.tick(60_000)
+    a.hook(60_001)
+    a.ack(60_002)
     expect(a.status).toBe('exited')
+    expect(a.exitCode).toBe(1)
+  })
+
+  it('comes back from exited on output: only a live process prints', () => {
+    const a = t()
+    a.exit(1, 0)
+    a.output(10, 10)
+    expect(a.status).toBe('idle')
+    expect(a.exitCode).toBeNull()
+    a.output(SUSTAINED_BYTES, 20)
+    expect(a.status).toBe('busy')
+  })
+
+  it('revive() brings back an exited tracker and leaves a live one alone', () => {
+    const a = t()
+    a.output(SUSTAINED_BYTES, 0)
+    a.revive(5)
+    expect(a.status).toBe('busy')
+    a.exit(1, 10)
+    a.revive(20)
+    expect(a).toMatchObject({ status: 'idle', exitCode: null, since: 20 })
   })
 })
 
