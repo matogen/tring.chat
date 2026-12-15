@@ -547,6 +547,55 @@ export function openConfirm(title: string, body: string, onYes: () => void, yes 
 }
 
 /**
+ * A destructive step spelled out first: what it does, the things it ends (a
+ * list), and, when `confirm` is given, a tick the user must give before the
+ * button works (busy agents to stop). `note` fills in what is read after it
+ * opens (uncommitted changes); a warning stands out.
+ */
+export function openDangerConfirm(
+  opts: { title: string; lines: string[]; items: string[]; confirm: string | null; yes: string; pending?: string },
+  onYes: () => void,
+): { note: (text: string, warn: boolean) => void } {
+  const panel = el('div', 'panel')
+  panel.append(el('h2', undefined, opts.title))
+  const [first, ...rest] = opts.lines
+  if (first) panel.append(el('p', 'hint', first))
+  if (opts.items.length) {
+    const list = el('ul', 'danger-list')
+    for (const it of opts.items) list.append(el('li', undefined, it))
+    panel.append(list)
+  }
+  for (const line of rest) panel.append(el('p', 'hint', line))
+  const note = el('p', 'hint', opts.pending ?? '')
+  note.hidden = !opts.pending
+  panel.append(note)
+  const actions = el('div', 'actions')
+  const cancel = el('button', 'btn', 'Cancel') as HTMLButtonElement
+  cancel.onclick = () => close()
+  const ok = el('button', 'btn danger', opts.yes) as HTMLButtonElement
+  if (opts.confirm) {
+    const row = el('label', 'field toggle')
+    const tick = el('input') as HTMLInputElement
+    tick.type = 'checkbox'
+    row.append(tick, el('span', undefined, opts.confirm))
+    panel.append(row)
+    ok.disabled = true
+    tick.onchange = () => { ok.disabled = !tick.checked }
+  }
+  ok.onclick = () => { close(); onYes() }
+  actions.append(cancel, ok)
+  panel.append(actions)
+  open(panel)
+  return {
+    note: (text, warn) => {
+      note.textContent = text
+      note.hidden = !text
+      note.classList.toggle('warn', warn)
+    },
+  }
+}
+
+/**
  * Asks for words: a name, a reason, a brief. `multiline` gives a textarea
  * (Ctrl+Enter submits). Nothing is sent for an empty answer unless `allowEmpty`.
  */

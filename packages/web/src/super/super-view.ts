@@ -1,6 +1,7 @@
 import type { ScreenSnapshot } from '@tring/shared/protocol'
-import type { TeamState, WorkspaceSource, WorkspaceView } from '@tring/shared/team'
+import type { TeamState, WorkspaceGit, WorkspaceSource, WorkspaceView } from '@tring/shared/team'
 import * as ui from '../overlay.ts'
+import { api } from '../ws-client.ts'
 import { agentRows, exitActions, statusWords } from './agents-model.ts'
 import { BoardView } from './board-view.ts'
 import { agentDot, agentFor, button, chip, dot, el, saveNumber, savedNumber, sig, workspaceDot } from './dom.ts'
@@ -8,6 +9,7 @@ import {
   breadcrumb, HOME, resolveRoute, TAB_LABEL, WORKSPACE_TABS, type Route,
 } from './nav-model.ts'
 import { isFiltered, NO_FILTER, overviewGroups, type OverviewFilter, type WorkspaceCard } from './overview-model.ts'
+import { removalText, uncommittedNote } from './removal-model.ts'
 import { relTime } from './time.ts'
 import type { Ctx, SuperHost } from './types.ts'
 import { ActivityView, ContextView, TerminalsView } from './workspace-views.ts'
@@ -417,6 +419,27 @@ export class SuperView {
     return card
   }
 
+  /**
+   * Delete…: what goes is listed first (Team.removal), busy agents need a
+   * tick, and uncommitted work in its worktrees is warned of once git is read.
+   */
+  private confirmDelete(ctx: Ctx, w: WorkspaceView): void {
+    const t = removalText(w)
+    const dialog = ui.openDangerConfirm({
+      title: `Delete ${w.name}?`, lines: t.lines, items: t.tiles, confirm: t.confirm, yes: 'Delete',
+      pending: w.repos.length ? 'Checking its worktrees for uncommitted changes…' : '',
+    }, () => {
+      ctx.host.send({ op: 'deleteWorkspace', workspaceId: w.id, ...(t.busy ? { busyOk: true } : {}) })
+      // Its tab may go with it.
+      this.go({ ...HOME, projectId: w.removal?.tab ? null : w.projectId })
+    })
+    if (!w.repos.length) return
+    api<WorkspaceGit>(`/api/team/workspaces/${encodeURIComponent(w.id)}/git`).then((git) => {
+      const warn = uncommittedNote(git)
+      dialog.note(warn ?? 'No uncommitted changes in its worktrees.', !!warn)
+    }, () => dialog.note('Could not read its worktrees: check them for uncommitted changes yourself.', true))
+  }
+
   private paintHead(ctx: Ctx, w: WorkspaceView): void {
     const total = Object.values(w.counts).reduce((a, b) => a + b, 0)
     const agents = w.sessionIds.map((id) => agentFor(ctx.state, id) ?? null)
@@ -438,11 +461,7 @@ export class SuperView {
     title.append(el('span', 'so-spacer'), manages,
       button('Rename…', 'so-small', () => ui.openTextPrompt({ title: 'Rename workspace', label: 'Name', value: w.name },
         (name) => ctx.host.send({ op: 'updateWorkspace', workspaceId: w.id, name }))),
-      button('Delete…', 'so-small danger', () => ui.openConfirm(`Delete ${w.name}?`,
-        'Its tasks, comments and notes go. Tiles and branches are not touched.', () => {
-          ctx.host.send({ op: 'deleteWorkspace', workspaceId: w.id })
-          this.go({ ...HOME, projectId: w.projectId })
-        }, 'Delete')))
+      button('Delete…', 'so-small danger', () => this.confirmDelete(ctx, w)))
     const stats = el('div', 'so-ws-stats')
     for (const r of w.repos) stats.append(el('span', 'so-mono so-place', r.branch ? `${r.repo} · ${r.branch}` : r.repo))
     stats.append(el('span', undefined, `${w.counts.done}/${total} done`))
