@@ -27,18 +27,25 @@ export function errorOf(a: Pick<AgentView, 'status' | 'claude' | 'error' | 'note
   return null
 }
 
-const OPEN = new Set<TeamTask['column']>(['backlog', 'in-progress', 'blocked'])
+/**
+ * The columns an exited agent still holds up. Not blocked: a blocked task
+ * waits on a decision or a handover, not on its agent, so an agent that ends
+ * there (or in review or done) has simply finished.
+ */
+const OPEN = new Set<TeamTask['column']>(['backlog', 'in-progress'])
 
 /**
  * Why an error no longer holds anything up, though its tile is still as it
  * was; null while it does. A team agent (a role or tasks in a workspace) whose
- * tasks have all moved on to review or done; or an exited tile whose
- * conversation was resumed in another tile (create_session with resume opens
- * a new one). A tile outside any team always may hold something up.
+ * tasks have all moved on to blocked, review or done, or whose tile is parked;
+ * or an exited tile whose conversation was resumed in another tile
+ * (create_session with resume opens a new one). A tile outside any team
+ * always may hold something up.
  */
 function settledBy(a: AgentView, err: AgentError, member: boolean, tasks: readonly TeamTask[], resumed: ReadonlySet<string>): string | null {
   if (err.kind === 'exited' && resumed.has(a.sessionId)) return 'its conversation runs in another tile'
   if (!member) return null
+  if (a.parked) return 'its tile is parked'
   return tasks.some((t) => a.taskIds.includes(t.id) && OPEN.has(t.column)) ? null : 'its tasks moved on'
 }
 

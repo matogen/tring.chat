@@ -212,6 +212,23 @@ describe('Team: error badges', () => {
     expect(r.activity()).toContain('tile0: exited with code 1, resolved (its tasks moved on)')
   })
 
+  it('an agent that exits after its task is blocked or done has finished: no wake, no badge, ever', async () => {
+    const r = await rig()
+    const t1 = r.task('Bug 2', 's1')
+    const t2 = r.task('Bug 4', 's2')
+    r.team.apply({ op: 'moveTask', taskId: t1, column: 'blocked', index: 0, blockedReason: 'handed over' }, orch)
+    r.team.apply({ op: 'moveTask', taskId: t2, column: 'done', index: 0 }, orch)
+    r.exit('s1', 1)
+    r.exit('s2', 1)
+    await r.after(0)
+    expect(r.delivered.filter((d) => d.why === 'wake' && /exited/.test(d.text))).toEqual([])
+    await r.after(10)
+    expect(r.view()).toMatchObject({ errors: 0 })
+    expect(r.agentOf('s1')!.error).toBeNull()
+    expect(r.agentOf('s2')!.error).toBeNull()
+    expect(r.activity().filter((l) => /needs you/.test(l))).toEqual([])
+  })
+
   it('an agent exited, then its resume failed: exactly one error for the user, cleared when Claude Code runs again', async () => {
     const r = await rig()
     r.task('Bug 2', 's1')
