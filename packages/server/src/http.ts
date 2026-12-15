@@ -395,7 +395,8 @@ export function createHandler(opts: HttpOptions) {
       const output = await routeHook({
         inbox: opts.inbox, session: s, event: body.event, payload,
         signal: gone.signal, onPermission: opts.onPermission, driven: opts.driven?.(s.id) ?? false,
-        teamAgent: opts.teamAgent?.(s.id) ?? false,
+        // Only the Stop case reads it, and it recomputes the board: not on every tool call.
+        teamAgent: body.event === 'Stop' && (opts.teamAgent?.(s.id) ?? false),
         ...(opts.gate ? { gate: (tool: string, input: Record<string, unknown>) => opts.gate!(s.id, tool, input) } : {}),
       })
       if (gone.signal.aborted) return

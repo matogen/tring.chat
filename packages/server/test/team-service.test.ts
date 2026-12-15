@@ -335,4 +335,13 @@ describe('Team service: a team agent reports to the orchestrator, not the user',
     r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'done', index: 0 }, orch)
     expect(wakes(r.delivered)).toHaveLength(1)
   })
+
+  it('counts agents as the limit does: one whose every task is done frees its place', async () => {
+    const r = await team()
+    r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'review', index: 0 }, agent)
+    // s1 on T1 in review, s2 holding no task: both count.
+    expect(wakes(r.delivered).at(-1)!.text).toContain('Agents: 2 of 4.')
+    r.team.apply({ op: 'moveTask', taskId: r.t1, column: 'done', index: 0 }, agent)
+    expect(wakes(r.delivered).at(-1)!.text).toContain('Agents: 1 of 4.')
+  })
 })

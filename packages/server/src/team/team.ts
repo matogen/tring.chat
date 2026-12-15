@@ -4,7 +4,7 @@ import type { Actor, AgentView, TeamState, TileRef, Workspace, WorkspaceGit } fr
 import { asksUser, handBackDelay } from '../hand-back.ts'
 import type { HookPayload, Timers } from '../inbox.ts'
 import { agentViews, transcriptModel, type AgentInput } from './agents.ts'
-import { apply as applyOp, MENTION, type ApplyResult, type BoardOp, type BoardState } from './board.ts'
+import { apply as applyOp, MENTION, onUnfinishedWork, type ApplyResult, type BoardOp, type BoardState } from './board.ts'
 import { discover, summarize, type Found, type TicketInput, type TilePlace } from './discover.ts'
 import { teamPlace, workspaceGit, type GitTarget } from './git.ts'
 import type { TeamStore } from './store.ts'
@@ -296,7 +296,9 @@ export class Team {
     const keys = (xs: typeof tasks): string => xs.length ? xs.map((t) => t.key).join(', ') : 'none'
     const backlog = tasks.filter((t) => t.column === 'backlog' && !t.assignee)
     const review = tasks.filter((t) => t.column === 'review')
-    const live = this.agents.filter((a) => a.workspaceId === workspaceId && a.claude && a.status !== 'exited').length
+    // The limit's rule (orchestrate.ts liveAgents): an agent whose every task is done frees its place.
+    const live = this.agents.filter((a) => a.workspaceId === workspaceId && a.claude && a.status !== 'exited' &&
+      onUnfinishedWork(board.tasks.filter((t) => a.taskIds.includes(t.id)))).length
     const text = [
       `[tring team] ${w.name}: ${event}`,
       `In review: ${keys(review)}. Unassigned backlog: ${keys(backlog)}. Agents: ${live} of ${w.maxAgents}.`,

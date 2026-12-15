@@ -97,6 +97,11 @@ export function parseMentions(text: string): string[] {
   return [...out]
 }
 
+/** An agent holding these tasks still counts against its workspace's limit: it holds none, or one not done. */
+export function onUnfinishedWork(held: readonly Pick<TeamTask, 'column'>[]): boolean {
+  return !held.length || held.some((t) => t.column !== 'done')
+}
+
 /** A task by id, or by its key ("T3", any case) within `workspaceId` when given. */
 export function findTask(state: BoardState, ref: string, workspaceId?: string | null): TeamTask | undefined {
   const byId = state.tasks.find((t) => t.id === ref)

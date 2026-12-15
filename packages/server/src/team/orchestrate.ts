@@ -3,7 +3,7 @@ import type { ProjectInfo } from '@tring/shared/protocol'
 import { TASK_PRIORITIES, type Actor, type TaskPriority, type WorkspaceRepo, type WorkspaceView } from '@tring/shared/team'
 import { TAB_NAME_MAX, ToolError, type ToolDef, type ToolSession } from '../orchestrator-tools.ts'
 import { branchSlug } from '../git-worktrees.ts'
-import { findTask } from './board.ts'
+import { findTask, onUnfinishedWork } from './board.ts'
 import { roleBrief } from './brief.ts'
 import type { TilePlace } from './discover.ts'
 import { teamPlace } from './git.ts'
@@ -281,7 +281,7 @@ export class TeamFlow {
       if (!s || s.tracker.status === 'exited' || !(s.claude || /^claude\b/.test(s.command ?? ''))) return false
       const held = board.tasks.filter((t) => t.assignee && t.assignee.projectId === s.projectId && t.assignee.slot === s.slot &&
         (t.assignee.sessionId === s.id || (!!t.assignee.claude && t.assignee.claude === s.claude?.id)))
-      return !held.length || held.some((t) => t.column !== 'done')
+      return onUnfinishedWork(held)
     }).length
   }
 }

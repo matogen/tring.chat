@@ -42,7 +42,7 @@ export function workflowControls(s: WorkflowSettings): WorkflowControl[] {
     out.push(now({
       key: 'notifyTeamFinished', kind: 'toggle', value: s.notifyTeamFinished, label: 'Notify me when team agents finish',
       hint: 'Off, a workspace agent finishing a turn tells the orchestrator, which assigns the next task or hands it to review; ' +
-        'you get a card only for permissions, decisions and failures. On, you also get its "finished" card.',
+        'you get a card only for permission prompts, questions and decisions. On, you also get its "finished" card.',
     }))
   }
   // Any tile, workflow or not.
