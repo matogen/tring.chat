@@ -210,6 +210,35 @@ export interface Workspace {
    * its header, and no wake is sent for it. Absent means on.
    */
   managed?: boolean
+  /**
+   * The tiles its orchestrator opened for it (assign_task): what deleting it
+   * closes. Never a tile the user started or attached. Absent on a workspace
+   * saved before it was recorded (Team.removal reads its team's own tab then).
+   */
+  spawned?: TileRef[]
+}
+
+/**
+ * What deleting a workspace closes (Team.removal): the agent tiles it
+ * started, and the tab started for it once nothing else is in it. Its git
+ * worktrees and branches are never touched; its conversations are kept.
+ */
+export interface WorkspaceRemoval {
+  tiles: Array<{
+    /** Null: a tile of a tab not opened since the restart, which has no process. */
+    sessionId: string | null
+    projectId: string
+    slot: number
+    name: string | null
+    /** Its Claude conversation, to resume later. */
+    claude: string | null
+    /** At work now: deleting needs the user to confirm stopping it. */
+    busy: boolean
+  }>
+  /** The tab started for it, removed with it; null when it is the user's, or other tiles stay in it. */
+  tab: { id: string; name: string } | null
+  /** Tiles left in its tab that it did not start. */
+  kept: number
 }
 
 /**
@@ -290,6 +319,8 @@ export interface WorkspaceView extends Workspace {
   status: 'working' | 'waiting' | 'review' | 'ready' | 'stalled' | 'idle' | 'error' | 'empty'
   /** Why it is stalled, in one line; only while `status` is `stalled`. */
   stall?: string
+  /** What deleting it closes. */
+  removal?: WorkspaceRemoval
 }
 
 /** The whole board, broadcast as `team` on every change while the setting is on. */
@@ -350,7 +381,8 @@ export interface WorkspaceGit {
 export type TeamOp =
   | { op: 'createWorkspace'; name: string; projectId: string | null; brief?: string }
   | { op: 'updateWorkspace'; workspaceId: string; name?: string; brief?: string; phase?: WorkspacePhase; maxAgents?: number; managed?: boolean }
-  | { op: 'deleteWorkspace'; workspaceId: string }
+  /** Closes the agent tiles it started (WorkspaceRemoval); `busyOk`: the user confirmed stopping busy ones. */
+  | { op: 'deleteWorkspace'; workspaceId: string; busyOk?: boolean }
   | { op: 'attachTile'; workspaceId: string; sessionId: string }
   | { op: 'detachTile'; workspaceId: string; sessionId: string }
   | { op: 'setRole'; workspaceId: string; sessionId: string; role: string | null }

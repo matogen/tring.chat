@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import type { InboxAction, InboxItem, ProjectInfo, SessionInfo } from '@tring/shared/protocol'
-import type { Actor, AgentView, TeamState, TileRef, Workspace, WorkspaceGit, WorkspaceView } from '@tring/shared/team'
+import type { Actor, AgentView, TeamState, TileRef, Workspace, WorkspaceGit, WorkspaceRemoval, WorkspaceView } from '@tring/shared/team'
 import { rosterRoles } from '@tring/shared/workflow'
 import { asksUser, handBackDelay } from '../hand-back.ts'
 import type { HookPayload, Timers } from '../inbox.ts'
@@ -99,6 +99,10 @@ export interface TeamDeps {
   errors?: { graceMs?: number }
   /** How long a workspace's news is gathered before it goes as one wake (WAKE_MS). */
   wakeMs?: number
+  /** The tiles a tab not opened since the restart will reopen (ProjectManager.asleep): no process, no session yet. */
+  asleep?(projectId: string): Array<{ slot: number; name: string | null; claude?: { id: string } | null }>
+  /** Closes what deleting a workspace closes (team/remove.ts). Absent: nothing is closed. */
+  close?(removal: WorkspaceRemoval): Promise<void>
 }
 
 const realTimers: Timers = {
@@ -120,7 +124,7 @@ export const WAKE_MS = 30_000
 const MAX_WAKE_EVENTS = 6
 
 /** Ops that change nothing a wake is about: the orchestrator's taking them is no reason to forget news. */
-const QUIET_OPS: ReadonlySet<string> = new Set(['logActivity', 'comment', 'addNote', 'requestDecision', 'markDelivered', 'noteClaude'])
+const QUIET_OPS: ReadonlySet<string> = new Set(['logActivity', 'comment', 'addNote', 'requestDecision', 'markDelivered', 'noteClaude', 'spawnedTile'])
 
 /** What the orchestrator acts on in a workspace, to tell news from a turn that changed nothing. */
 interface BoardSig {
@@ -247,6 +251,12 @@ export class Team {
     if (op.op === 'dismissError') return this.dismissError(op.sessionId, actor)
     const outsider = this.outsider(op, actor)
     if (outsider) return { state: board, events: [], error: outsider }
+    const removal = op.op === 'deleteWorkspace' ? this.removal(op.workspaceId) : null
+    const busy = removal?.tiles.filter((t) => t.busy) ?? []
+    if (op.op === 'deleteWorkspace' && busy.length && op.busyOk !== true) {
+      const names = busy.map((t) => t.name ?? `slot ${t.slot}`).join(', ')
+      return { state: board, events: [], error: `${names} ${busy.length === 1 ? 'is' : 'are'} still at work: confirm stopping ${busy.length === 1 ? 'it' : 'them'} to delete the workspace` }
+    }
     const found = new Map(this.found.map((f) => [f.workspace.id, f.workspace]))
     const r = applyOp(board, op, actor, this.now(), this.newId, {
       tile: (id) => this.tileOf(id),
@@ -258,6 +268,7 @@ export class Team {
     })
     if (r.error) return r
     this.d.store.set(r.state)
+    if (removal) this.removed(removal, actor)
     // Its own change is not news to it: a turn that ends on it wakes no one.
     if (actor.kind === 'orchestrator' && !QUIET_OPS.has(op.op)) {
       for (const id of new Set(r.events.map((e) => e.workspaceId))) if (id && !this.waking.has(id)) this.heard.set(id, this.boardSig(id))
@@ -354,7 +365,8 @@ export class Team {
     if (event === 'SessionStart' || (event === 'PostToolUse' && /\bgit\b/.test(command))) void this.lookup(s.agentCwd ?? s.cwd, true)
     // Its conversation, now known, is how its seat and tasks know it after a resume in place (roster.ts memberOfTile).
     const conv = event === 'SessionStart' ? payload?.session_id : undefined
-    if (conv && this.d.store.get().workspaces.some((w) => w.roster?.some((m) => m.tile?.sessionId === sessionId && !m.tile.claude))) {
+    if (conv && this.d.store.get().workspaces.some((w) => w.roster?.some((m) => m.tile?.sessionId === sessionId && !m.tile.claude) ||
+      w.spawned?.some((t) => t.sessionId === sessionId && !t.claude))) {
       this.run({ op: 'noteClaude', sessionId, claude: conv }, SYSTEM)
     }
     if (event === 'Stop') this.finished(s, payload ?? {})
@@ -403,6 +415,66 @@ export class Team {
     this.wake(m.workspaceId, tasks[0]?.id ?? null,
       `${actor.label} finished a turn${on}.${asks ? ' It ends with a question: answer it with a comment, or request_decision if only the user can.' : ''} It said: "${cut(said.replace(/\s+/g, ' '), 600)}"`,
       asks)
+  }
+
+  /**
+   * What deleting a workspace closes: the agent tiles it started and, when
+   * nothing else is left in it, the tab started for it. Null for no such
+   * workspace or while off.
+   */
+  removal(workspaceId: string): WorkspaceRemoval | null {
+    if (!this.enabled) return null
+    if (!this.current || this.stale) this.compute()
+    return this.current?.workspaces.find((w) => w.id === workspaceId)?.removal ?? null
+  }
+
+  /**
+   * A workspace was deleted: its tiles are closed and its tab removed
+   * (team/remove.ts), and each conversation is said in the Activity, so the
+   * user can resume it. Worktrees and branches stay as they are.
+   */
+  private removed(removal: WorkspaceRemoval, actor: Actor): void {
+    if (!this.d.close || (!removal.tiles.length && !removal.tab)) return
+    const n = removal.tiles.length
+    const tiles = removal.tiles.map((t) => `${t.name ?? `slot ${t.slot}`}${t.claude ? ` (conversation ${t.claude})` : ''}`)
+    const text = [
+      n ? `closed ${n} agent tile${n === 1 ? '' : 's'}: ${tiles.join(', ')}` : '',
+      removal.tab ? `removed its tab ${removal.tab.name}` : removal.kept ? `its tab stays: ${removal.kept} other tile${removal.kept === 1 ? '' : 's'} in it` : '',
+      removal.tiles.some((t) => t.claude) ? 'resume one with claude --resume <conversation>; worktrees and branches are untouched' : 'worktrees and branches are untouched',
+    ].filter(Boolean).join('; ')
+    this.run({ op: 'logActivity', workspaceId: null, kind: 'agent-stopped', text }, actor)
+    void this.d.close(removal).catch((err: Error) => console.warn('tring: closing a deleted workspace\'s tiles:', err.message))
+  }
+
+  /** The tiles deleting `w` closes, and whether its tab goes with them. */
+  private removalOf(w: Workspace, projects: ProjectInfo[]): WorkspaceRemoval {
+    // Discovery's and a ticket's: every tile in them is one the user (or the workflow) started.
+    if (w.source === 'derived' || w.source === 'ticket') return { tiles: [], tab: null, kept: 0 }
+    // Saved before `spawned` was: its team's seats and assignees in the tab started for it.
+    const refs = w.spawned ?? (w.source === 'team'
+      ? [...(w.roster ?? []).map((m) => m.tile), ...this.d.store.get().tasks.filter((t) => t.workspaceId === w.id).map((t) => t.assignee)]
+        .filter((t): t is TileRef => !!t && t.projectId === w.projectId)
+      : [])
+    const tiles: WorkspaceRemoval['tiles'] = []
+    for (const p of projects) {
+      for (const i of p.sessions) {
+        const claude = this.d.session(i.id)?.claude?.id ?? null
+        if (!refs.some((r) => r.projectId === p.id && r.slot === i.slot && (r.sessionId === i.id || (!!r.claude && r.claude === claude)))) continue
+        tiles.push({ sessionId: i.id, projectId: p.id, slot: i.slot, name: i.name, claude, busy: i.status === 'busy' })
+      }
+      // A tab not opened since the restart: its tiles are records, known by their conversation.
+      for (const a of this.d.asleep?.(p.id) ?? []) {
+        const claude = a.claude?.id ?? null
+        if (claude && refs.some((r) => r.projectId === p.id && r.slot === a.slot && r.claude === claude)) {
+          tiles.push({ sessionId: null, projectId: p.id, slot: a.slot, name: a.name, claude, busy: false })
+        }
+      }
+    }
+    const tab = w.projectId ? projects.find((p) => p.id === w.projectId) : undefined
+    const mine = (slot: number): boolean => tiles.some((t) => t.projectId === tab?.id && t.slot === slot)
+    const kept = tab ? [...tab.sessions, ...this.d.asleep?.(tab.id) ?? []].filter((x) => !mine(x.slot)).length : 0
+    // Only a team's tab was started for it; a manual workspace's is the user's.
+    return { tiles, tab: tab && w.source === 'team' && kept === 0 ? { id: tab.id, name: tab.name } : null, kept }
   }
 
   /** The orchestrator is up and this workspace is left to it ("Orchestrator manages this team"). */
@@ -568,6 +640,7 @@ export class Team {
     const claudeIds = new Map(inputs.map((x) => [x.info.id, x.claudeId]))
     this.agents = this.watchErrors(agentViews(inputs, items, { workspaceOf, tasks: board.tasks, decisions: board.decisions }), board, claudeIds)
     const workspaces = this.watchStalls(summarize(this.found, board.tasks, board.decisions, this.agents), board)
+      .map((v) => ({ ...v, removal: this.removalOf(v, projects) }))
     // Not announced the first time: those cards buzzed a phone before a restart.
     this.d.inbox.syncTeam(this.cards(board), this.synced)
     this.synced = true

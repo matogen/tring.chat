@@ -51,6 +51,7 @@ import { Team, ticketInputs } from './team/team.ts'
 import { Deliverer, type DeliverySession } from './team/deliver.ts'
 import { TileTools } from './team/tools.ts'
 import { TeamFlow } from './team/orchestrate.ts'
+import { closeRemoval } from './team/remove.ts'
 import { installTeamMcp, teamMcpStatus, uninstallTeamMcp } from './team/mcp-install.ts'
 
 /** Below this much free memory no sleeping tile's Claude Code is brought back (waking.ts). */
@@ -379,6 +380,16 @@ async function main(): Promise<void> {
     broadcast: (state) => hubRef?.broadcastTeam(state),
     deliver: deliverer,
     orchestratorUp: () => lead.enabled && lead.ready(),
+    asleep: (projectId) => pm.asleep(projectId),
+    // A deleted workspace's agent tiles, and its tab (team/remove.ts): never its worktrees or branches.
+    close: (removal) => closeRemoval(removal, {
+      shellPid: (id) => pm.findSession(id)?.pid ?? null,
+      kill: (id) => pm.findManager(id)?.kill(id),
+      forget: (projectId, slots) => pm.forget(projectId, slots),
+      deleteProject: (id) => pm.deleteProject(id),
+      processes: () => listProcesses(),
+      killTree: (pid) => killTree(pid),
+    }),
   })
   const tileTools = new TileTools({ team, session: (id) => pm.findSession(id) })
   const teamFlow: TeamFlow = new TeamFlow({

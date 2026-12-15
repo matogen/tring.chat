@@ -63,6 +63,8 @@ export type AgentOp =
   | { op: 'markDelivered'; decisionId: string }
   /** A tile's Claude conversation is known now (SessionStart): its seat and tasks know it by it from here on. */
   | { op: 'noteClaude'; sessionId: string; claude: string }
+  /** The orchestrator opened this tile for the workspace (assign_task): deleting the workspace closes it. */
+  | { op: 'spawnedTile'; workspaceId: string; sessionId: string }
 
 export type BoardOp = TeamOp | AgentOp
 
@@ -137,6 +139,7 @@ export function apply(
     workspaces: state.workspaces.map((w) => ({
       ...w, repos: [...w.repos], tiles: [...w.tiles], detached: [...w.detached], roles: { ...w.roles },
       ...(w.roster ? { roster: w.roster.map((m) => ({ ...m })) } : {}),
+      ...(w.spawned ? { spawned: [...w.spawned] } : {}),
     })),
     tasks: state.tasks.map((t) => ({ ...t })),
     // Comments and events are never edited, only added or removed.
@@ -463,7 +466,20 @@ function run(d: BoardState, op: BoardOp, actor: Actor, now: number, newId: () =>
       if (typeof op.sessionId !== 'string' || typeof op.claude !== 'string') return fail('sessionId and claude are required')
       for (const w of d.workspaces) for (const m of w.roster ?? []) if (m.tile?.sessionId === op.sessionId && !m.tile.claude) m.tile = { ...m.tile, claude: op.claude }
       for (const t of d.tasks) if (t.assignee?.sessionId === op.sessionId && !t.assignee.claude) t.assignee = { ...t.assignee, claude: op.claude }
+      for (const w of d.workspaces) {
+        if (w.spawned?.some((t) => t.sessionId === op.sessionId && !t.claude)) {
+          w.spawned = w.spawned.map((t) => (t.sessionId === op.sessionId && !t.claude ? { ...t, claude: op.claude } : t))
+        }
+      }
       return undefined
+    }
+    case 'spawnedTile': {
+      const w = ws(op.workspaceId)
+      const t = tileOf(op.sessionId)
+      if (actor.kind !== 'orchestrator') return fail('only the orchestrator opens a workspace\'s tiles')
+      // The slot's earlier tile is gone: this one takes its place.
+      w.spawned = [...(w.spawned ?? []).filter((x) => !sameTile(x, t)), t]
+      return w.id
     }
     case 'claimTask': {
       const t = task(op.taskId)
