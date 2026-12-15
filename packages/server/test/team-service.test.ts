@@ -196,6 +196,35 @@ describe('Team service: live state', () => {
     expect(r.delivered.at(-1)).toMatchObject({ why: 'assignment', taskId: t, to: { kind: 'tile', sessionId: 's2' } })
   })
 
+  it('"@developer T7" reaches only T7\'s agent; a bare @developer reaches every developer', async () => {
+    const r = await rig()
+    r.sessions.get('s1')!.name = 'developer T1'
+    r.sessions.get('s2')!.name = 'developer T7'
+    await r.settle()
+    const ws = r.sent.at(-1)!.workspaces[0]!.id
+    r.team.apply({ op: 'setRole', workspaceId: ws, sessionId: 's1', role: 'developer' }, orch)
+    r.team.apply({ op: 'setRole', workspaceId: ws, sessionId: 's2', role: 'developer' }, orch)
+    await r.settle()
+    const said = (text: string): string[] => {
+      r.delivered.length = 0
+      r.team.apply({ op: 'comment', workspaceId: ws, taskId: null, text }, orch)
+      return r.delivered.filter((d) => d.why === 'mention').map((d) => (d.to.kind === 'tile' ? d.to.sessionId! : 'orchestrator'))
+    }
+    // The whole tile name.
+    expect(said('@developer T7 one more item for Part B.')).toEqual(['s2'])
+    expect(said('@developer T1, thanks.')).toEqual(['s1'])
+    // A role and a task key: that task's assignee, whatever its tile is called.
+    r.sessions.get('s1')!.name = 'tile0'
+    r.sessions.get('s2')!.name = 'tile1'
+    const t =r.team.apply({ op: 'createTask', workspaceId: ws, title: 'Bug 5' }, orch).id!
+    r.team.apply({ op: 'assignTask', taskId: t, sessionId: 's2' }, orch)
+    await r.settle()
+    expect(said('@developer T1 is the key here')).toEqual(['s2'])
+    // Only a bare role broadcasts.
+    expect(said('@developer please all check in')).toEqual(['s1', 's2'])
+    expect(said('@slot-0 and @orchestrator')).toEqual(['s1', 'orchestrator'])
+  })
+
   it('a git commit a tile runs is activity in its workspace; a branch change between reads too', async () => {
     const r = await rig()
     await r.settle()

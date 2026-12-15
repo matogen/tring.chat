@@ -87,10 +87,13 @@ export interface ApplyResult {
 class OpError extends Error {}
 const fail = (msg: string): never => { throw new OpError(msg) }
 
+/** One `@mention`, its word in group 1. */
+export const MENTION = /(?<![\w@.])@([A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*)/g
+
 /** `@tester`, `@slot-3`, `@orchestrator`, `@user`, `@<tile name>`: lower-cased, each once. */
 export function parseMentions(text: string): string[] {
   const out = new Set<string>()
-  for (const m of text.matchAll(/(?<![\w@.])@([A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*)/g)) out.add(m[1]!.toLowerCase())
+  for (const m of text.matchAll(MENTION)) out.add(m[1]!.toLowerCase())
   return [...out]
 }
 

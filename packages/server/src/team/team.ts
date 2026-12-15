@@ -4,7 +4,7 @@ import type { Actor, AgentView, TeamState, TileRef, Workspace, WorkspaceGit } fr
 import { asksUser, handBackDelay } from '../hand-back.ts'
 import type { HookPayload, Timers } from '../inbox.ts'
 import { agentViews, transcriptModel, type AgentInput } from './agents.ts'
-import { apply as applyOp, type ApplyResult, type BoardOp, type BoardState } from './board.ts'
+import { apply as applyOp, MENTION, type ApplyResult, type BoardOp, type BoardState } from './board.ts'
 import { discover, summarize, type Found, type TicketInput, type TilePlace } from './discover.ts'
 import { teamPlace, workspaceGit, type GitTarget } from './git.ts'
 import type { TeamStore } from './store.ts'
@@ -446,7 +446,7 @@ export class Team {
     const board = r.state
     if (op.op === 'comment') {
       const c = board.comments.find((x) => x.id === r.id)
-      for (const to of c ? this.mentioned(c.workspaceId, c.mentions, actor) : []) {
+      for (const to of c ? this.mentioned(c.workspaceId, c.text, actor) : []) {
         this.deliver.enqueue({ to, why: 'mention', workspaceId: c!.workspaceId, taskId: c!.taskId, text: `[tring team] ${actor.label} mentioned you: ${c!.text}` })
       }
     }
@@ -481,19 +481,29 @@ export class Team {
   }
 
   /** Who `@names` reach in a workspace: roles, `slot-N`, tile names, the orchestrator. Never the author. */
-  private mentioned(workspaceId: string, mentions: string[], author: Actor): Delivery['to'][] {
+  private mentioned(workspaceId: string, text: string, author: Actor): Delivery['to'][] {
     const f = this.found.find((x) => x.workspace.id === workspaceId)
     const mine = this.agents.filter((a) => f?.sessionIds.includes(a.sessionId))
+    const tasks = this.d.store.get().tasks.filter((t) => t.workspaceId === workspaceId)
     const out = new Map<string, Delivery['to']>()
-    for (const m of mentions) {
+    const reach = (a: AgentView): void => {
+      if (a.sessionId !== author.sessionId) out.set(a.sessionId, { kind: 'tile', sessionId: a.sessionId, tile: this.tileOf(a.sessionId) })
+    }
+    // The most specific target first: a whole tile name ("@developer T7"), a
+    // role and task key (T7's assignee), a slot. Only a bare @role broadcasts.
+    for (const match of text.matchAll(MENTION)) {
+      const m = match[1]!.toLowerCase()
       if (m === 'user' || m === 'you') continue
       if (m === 'orchestrator') { out.set('orchestrator', { kind: 'orchestrator' }); continue }
+      const said = slug(text.slice(match.index! + 1, match.index! + 1 + 80))
+      const named = mine.filter((a) => a.name && namedAt(said, slug(a.name))).sort((a, b) => b.name!.length - a.name!.length)[0]
+      if (named && !(slug(named.name!) === m && mine.some((a) => a.role === m))) { reach(named); continue }
+      const key = /^\s+(T\d+)\b/i.exec(text.slice(match.index! + match[0].length))
+      const task = key ? tasks.find((t) => t.key === key[1]!.toUpperCase()) : undefined
+      const holder = task && mine.find((a) => a.taskIds.includes(task.id) && (!a.role || a.role === m))
+      if (holder) { reach(holder); continue }
       const slot = /^slot-(\d+)$/.exec(m)
-      for (const a of mine) {
-        const hit = slot ? a.slot === Number(slot[1]) : a.role === m || (a.name !== null && slug(a.name) === m)
-        if (!hit || a.sessionId === author.sessionId) continue
-        out.set(a.sessionId, { kind: 'tile', sessionId: a.sessionId, tile: this.tileOf(a.sessionId) })
-      }
+      for (const a of mine) if (slot ? a.slot === Number(slot[1]) : a.role === m) reach(a)
     }
     return [...out.values()]
   }
@@ -565,6 +575,11 @@ export class Team {
 /** The one state sent when the setting is switched off. */
 export function disabled(): TeamState {
   return { enabled: false, workspaces: [], tasks: [], comments: [], decisions: [], notes: {}, agents: [], activity: [] }
+}
+
+/** `said` (slugged text after an @) starts with the whole tile name `name` (slugged), not just a prefix of a word. */
+function namedAt(said: string, name: string): boolean {
+  return !!name && said.startsWith(name) && !/[a-z0-9]/.test(said.charAt(name.length))
 }
 
 /** At most `n` characters, with an ellipsis when cut. */
