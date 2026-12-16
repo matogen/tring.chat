@@ -1,6 +1,6 @@
 {
   "name": "tring-chat",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Focus-centred terminal deck for agentic work \u2014 16 live terminals around one focus, green when an agent is done",
   "keywords": [
     "terminal",

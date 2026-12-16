@@ -8,7 +8,7 @@ import './style.css'
 import './super.css'
 
 import type {
-  AgentInfo, ProjectInfo, ScreenSnapshot, ServerMessage, SessionInfo, UpdateInfo,
+  AgentInfo, ProjectInfo, ScreenSnapshot, ServerMessage, SessionInfo, UpdateInfo, WorkspaceAgentInfo,
 } from '@tring/shared/protocol'
 import { actionForEvent, isPrefix, legendForSlot, slotForEvent } from '@tring/shared/keymap'
 import { api, apiPost, uploadFile, WsClient } from './ws-client.ts'
@@ -148,12 +148,18 @@ let superSetting = false
 let superAgent = false
 /** Where the focus cell sits while the command centre shows a terminal; null: in the ring. */
 let superHost: HTMLElement | null = null
+/** The workspace whose Workspace Orchestrator the command centre shows, or null. */
+let superWsAgent: string | null = null
+/** Every Workspace Orchestrator the daemon has started, by workspace (`workspaceAgents` messages). */
+let workspaceAgents = new Map<string, WorkspaceAgentInfo>()
 const superView = new SuperView(superEl, {
   send: (op) => ws.send({ type: 'team', op }),
   projects: () => projects,
   session: (id) => sessionById(id),
   lastShot: (id) => lastShots.get(id),
   showTerminal: (into, id) => superShow(into, id),
+  workspaceAgent: (id) => workspaceAgents.get(id),
+  openWorkspaceAgent: (workspaceId, restart) => ws.send({ type: 'workspaceAgent', workspaceId, ...(restart ? { restart } : {}) }),
   releaseTerminal: () => superRelease(),
   respawn: (id, resume) => ws.send({ type: 'respawn', id, resume }),
   openTile: (id) => openFromInbox(id),
@@ -204,7 +210,13 @@ const chimes = new Chimes(tring)
 let agent: AgentInfo = { enabled: false, id: null, status: null, error: null }
 /** The agent session the centre terminal is showing, or null for the focused tile. */
 let shownAgent: string | null = null
-const agentView = (): boolean => inboxPanel.isOpen && agent.enabled && agent.id !== null && (!superView.mounted || superAgent)
+/** The Workspace Orchestrator's session while the command centre shows it, else null. */
+const wsAgentId = (): string | null => (superView.mounted && superWsAgent ? workspaceAgents.get(superWsAgent)?.id ?? null : null)
+/** An orchestrator conversation has the centre: the Super-Orchestrator's agent, or a workspace's. */
+const agentView = (): boolean =>
+  wsAgentId() !== null || (inboxPanel.isOpen && agent.enabled && agent.id !== null && (!superView.mounted || superAgent))
+/** Which orchestrator session the centre shows while agentView(). */
+const centreAgent = (): string | null => wsAgentId() ?? agent.id
 /**
  * Whether this device owns the PTY size of the session in the centre. Set on
  * focusing (a focus claims) and by the daemon's `size` messages after that.
@@ -213,7 +225,7 @@ let sizeMine = true
 let sizeTimer: ReturnType<typeof setTimeout> | null = null
 let pendingSize: { cols: number; rows: number; claim: boolean } | null = null
 /** Whose output the centre terminal shows and whose PTY its keys go to. */
-const target = (): string | null => (agentView() ? agent.id : focusedId)
+const target = (): string | null => (agentView() ? centreAgent() : focusedId)
 
 const ws = new WsClient({
   // Presence too: a daemon that restarted has forgotten every screen.
@@ -446,6 +458,12 @@ function handleMessage(msg: ServerMessage): void {
       break
     case 'agentPromptRefused':
       callScreen.refused(msg.reason)
+      break
+    case 'workspaceAgents':
+      workspaceAgents = new Map(msg.agents.map((a) => [a.workspaceId, a]))
+      // Started (or restarted, a new session) while its tab is up: the centre follows it.
+      applyCentre()
+      superView.refresh()
       break
     case 'agent':
       agent = msg.agent
@@ -852,7 +870,8 @@ function paintSwitcher(): void {
   const done = sessions().filter((s) => s.status === 'done').length
   const listening = dictation?.listening ?? false
   const inbox = { open: inboxPanel.isOpen, count: inboxPanel.count }
-  const override = agentView() ? { key: '\u25c6', name: 'Orchestrator', status: agent.status ?? 'idle' } : null
+  const ws = wsAgentId() && superWsAgent ? workspaceAgents.get(superWsAgent) : undefined
+  const override = agentView() ? { key: '\u25c6', name: ws ? 'Workspace Orchestrator' : 'Orchestrator', status: (ws ?? agent).status ?? 'idle' } : null
   const state = { focused, done, listening, inbox, override }
   // Rebuilt only when its buttons change; a name or status that moved on is
   // rewritten in place (repaint.ts: every title change sends a status).
@@ -970,7 +989,7 @@ function paintSizeNote(): void {
 
 // Using this device is claiming it: back to the front, or a press on its terminal.
 window.addEventListener('focus', () => fitTerminal(true))
-document.addEventListener('visibilitychange', () => { if (!document.hidden) fitTerminal(true) })
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { fitTerminal(true); focusTerm.repaint() } })
 termHost.addEventListener('pointerdown', () => { if (!sizeMine) fitTerminal(true) })
 // And typing or pasting into it. Listened for here, on real key and paste
 // events, not on what xterm sends the PTY: that also carries xterm's own
@@ -979,13 +998,14 @@ termHost.addEventListener('keydown', () => { if (!sizeMine) fitTerminal(true) },
 termHost.addEventListener('paste', () => { if (!sizeMine) fitTerminal(true) }, true)
 
 // Whatever changes the terminal's box — the card column's handle, cards
-// arriving above it on a phone, the diff panel, the window — refits it,
-// once per frame.
+// arriving above it on a phone, the diff panel, the window — or shows it
+// again after it was hidden refits it, once per frame (FocusTerminal watches
+// the box and redraws itself; term-visibility.ts).
 let fitFrame = 0
-new ResizeObserver(() => {
+focusTerm.onShown = () => {
   if (fitFrame) return
   fitFrame = requestAnimationFrame(() => { fitFrame = 0; fitTerminal() })
-}).observe(termHost)
+}
 
 function focusSession(id: string | null, keepInbox = false): void {
   showRing()
@@ -1030,7 +1050,7 @@ function closeInbox(): void {
  * resizes follow; the tile's own focus is left alone to come back to.
  */
 function applyCentre(): void {
-  const want = agentView() ? agent.id : null
+  const want = agentView() ? centreAgent() : null
   focusCell.classList.toggle('agent-view', want !== null)
   // In the command centre the cards are in its Approvals rail, never beside the terminal.
   inboxPanel.setBeside(want !== null && !superView.mounted)
@@ -1204,9 +1224,10 @@ function applySuper(): void {
  */
 function superShow(into: HTMLElement, id: string): void {
   superAgent = id === 'agent'
+  superWsAgent = id.startsWith('workspace:') ? id.slice('workspace:'.length) : null
   hostTerminal(into)
   applyCentre()
-  if (superAgent) return
+  if (superAgent || superWsAgent) return
   const s = sessionById(id)
   if (!s) return
   if (s.projectId !== viewedId) {
@@ -1220,6 +1241,7 @@ function superShow(into: HTMLElement, id: string): void {
 
 function superRelease(): void {
   superAgent = false
+  superWsAgent = null
   hostTerminal(null)
   applyCentre()
 }
@@ -1227,10 +1249,11 @@ function superRelease(): void {
 function hostTerminal(into: HTMLElement | null): void {
   superHost = into
   const parent = into ?? ringEl
-  if (focusCell.parentElement === parent) return
-  parent.append(focusCell)
-  // Moved, the canvas keeps stale pixels at its old size: refit and redraw.
-  requestAnimationFrame(() => { fitTerminal(); focusTerm.term.refresh(0, focusTerm.term.rows - 1) })
+  if (focusCell.parentElement !== parent) parent.append(focusCell)
+  // Moved, or put back where it was, the canvas can hold stale pixels: refit
+  // and redraw. Shown only later (its pane still hidden), FocusTerminal
+  // redraws itself when it appears.
+  requestAnimationFrame(() => { fitTerminal(); focusTerm.repaint() })
 }
 
 async function refreshUsage(): Promise<void> {

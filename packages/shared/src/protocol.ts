@@ -102,6 +102,11 @@ export type ClientMessage =
    */
   | { type: 'agent'; enabled?: boolean; restart?: 'resume' | 'fresh' }
   /**
+   * A workspace's Workspace Orchestrator: started (or resumed) the first time
+   * its tab opens, or started again in the same conversation or a fresh one.
+   */
+  | { type: 'workspaceAgent'; workspaceId: string; restart?: 'resume' | 'fresh' }
+  /**
    * Whether this screen has tring in front of someone: visible, and touched
    * in the last couple of minutes. Repeated while true, so a screen that goes
    * quiet without saying so expires. Phone notifications wait for nobody.
@@ -144,6 +149,8 @@ export type ServerMessage =
   | { type: 'autoAnswer'; enabled: boolean; history: AutoDecision[] }
   /** The orchestrator agent's switch and session, whenever either changes. */
   | { type: 'agent'; agent: AgentInfo }
+  /** Every Workspace Orchestrator started since tring did, whenever one changes. */
+  | { type: 'workspaceAgents'; agents: WorkspaceAgentInfo[] }
   /** What the orchestrator agent said when it stopped, for a voice call to read out. */
   | { type: 'agentSaid'; text: string; at: number }
   /** An `agentPrompt` that was not typed: the agent is off, not running, or still working. */
@@ -284,6 +291,11 @@ export interface AgentInfo {
   status: SessionStatus | null
   /** Why it could not start, in words for the user. */
   error: string | null
+}
+
+/** A Workspace Orchestrator: the orchestrator agent's info, for one workspace. */
+export interface WorkspaceAgentInfo extends AgentInfo {
+  workspaceId: string
 }
 
 /** One permission prompt the supervisor looked at. */

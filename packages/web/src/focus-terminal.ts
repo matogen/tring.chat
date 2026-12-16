@@ -5,6 +5,7 @@ import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { isNewlineKey, isPasteKey, NEWLINE_SEQ } from '@tring/shared/keymap'
 import { xtermTheme } from './xterm-theme.ts'
 import { attachImeReset } from './ime-reset.ts'
+import { rescrollSteps, VisibilityModel } from './term-visibility.ts'
 
 /** RIS. xterm maps ESC c to a full reset, and it travels in the write queue. */
 const RESET = '\x1bc'
@@ -21,6 +22,9 @@ export class FocusTerminal {
   shouldSendKey: ((e: KeyboardEvent) => boolean) | null = null
   /** A mouse selection just finished; the text it covers. */
   onSelect: ((text: string) => void) | null = null
+  /** Its box came back into view or changed size: the owner refits and tells the PTY. */
+  onShown: (() => void) | null = null
+  private readonly seen = new VisibilityModel()
 
   constructor(container: HTMLElement) {
     this.term = new Terminal({
@@ -59,7 +63,55 @@ export class FocusTerminal {
     })
     this.bindTouchScroll(container)
     this.bindCopyOnSelect(container)
+    this.watchVisibility(container)
     this.fitNow()
+  }
+
+  /**
+   * Shown again or resized, it is refitted and redrawn from its buffer
+   * (term-visibility.ts says why). The container is watched, not xterm's own
+   * screen: it is what moves between the ring and the command centre's panes.
+   */
+  private watchVisibility(container: HTMLElement): void {
+    const act = (change: ReturnType<VisibilityModel['size']>): void => {
+      if (!change) return
+      this.onShown?.()
+      // Resized in view, the fit's own resize redraws it; only a return from hidden needs the whole repaint.
+      if (change === 'shown') this.repaint()
+    }
+    new ResizeObserver((entries) => {
+      const box = entries[entries.length - 1]!.contentRect
+      act(this.seen.size(box.width, box.height))
+    }).observe(container)
+    if (typeof IntersectionObserver !== 'undefined') {
+      new IntersectionObserver((entries) => act(this.seen.intersect(entries[entries.length - 1]!.isIntersecting)), { threshold: 0 })
+        .observe(container)
+    }
+  }
+
+  /**
+   * Draws every row from the buffer again and puts the scrollbar back where
+   * the buffer is. Safe at any time; while hidden it waits for the next show.
+   */
+  repaint(): void {
+    if (!this.seen.visible) return
+    this.resumeRenderer()
+    const buf = this.term.buffer.active
+    for (const n of rescrollSteps(buf.viewportY, buf.baseY)) this.term.scrollLines(n)
+    this.term.refresh(0, this.term.rows - 1)
+  }
+
+  /**
+   * xterm pauses its renderer while its own IntersectionObserver says the
+   * screen is out of view, and a refresh asked for then only marks one as due.
+   * Its observer and ours watch the same thing, but nothing orders the two
+   * callbacks, and a refresh from ours that lands first would be dropped. xterm
+   * has no public way to resume, so its own handler is called with the answer
+   * our observer just gave; on a version without it, this does nothing.
+   */
+  private resumeRenderer(): void {
+    const rs = (this.term as unknown as { _core?: { _renderService?: { _handleIntersectionChange?: (e: { isIntersecting: boolean; intersectionRatio: number }) => void } } })._core?._renderService
+    if (typeof rs?._handleIntersectionChange === 'function') rs._handleIntersectionChange({ isIntersecting: true, intersectionRatio: 1 })
   }
 
   /**
@@ -88,7 +140,11 @@ export class FocusTerminal {
     addon.onContextLoss(() => {
       addon.dispose()
       if (++this.webglLosses < 3) this.loadWebgl()
+      // Lost while hidden (a backgrounded window is when the GPU most often
+      // drops it), the redraw is only marked due: repaint() runs it on the
+      // next show, the scrollbar too.
       this.term.refresh(0, this.term.rows - 1)
+      this.repaint()
     })
   }
 

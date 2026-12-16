@@ -99,6 +99,12 @@ export interface AgentOptions {
    * folder is trusted as `trustLike` (the orchestrator's) is.
    */
   lead?: { trustLike: string }
+  /**
+   * A Workspace Orchestrator (workspace-agents.ts): the user's conversation
+   * about one workspace. Its tools are that workspace's only (the relay's
+   * `--workspace`), and its instructions say so. Trusted as `trustLike` too.
+   */
+  scope?: { workspaceId: string; name: () => string; trustLike: string }
 }
 
 interface Saved {
@@ -113,6 +119,8 @@ export class OrchestratorAgent {
   private startedAt = 0
   private error: string | null = null
   private timer: NodeJS.Timeout | null = null
+  /** Disposed for good (a Workspace Orchestrator whose workspace went): a start still under way spawns nothing. */
+  private disposed = false
 
   onChange: (() => void) | null = null
   onData: ((s: Session, data: string) => void) | null = null
@@ -191,6 +199,7 @@ export class OrchestratorAgent {
   }
 
   dispose(): void {
+    this.disposed = true
     this.stop()
   }
 
@@ -216,6 +225,7 @@ export class OrchestratorAgent {
       this.onChange?.()
       return
     }
+    if (this.disposed || this.current) return
     // Only fixed words and a UUID go into the command: the workspace is the
     // cwd, so no path needs quoting for whichever shell this is.
     const resume = this.conversation ? ` --resume ${this.conversation.id}` : ''
@@ -229,7 +239,7 @@ export class OrchestratorAgent {
       slot: 0,
       cwd: this.opts.dir,
       command,
-      name: this.opts.lead ? 'Team lead' : 'Orchestrator',
+      name: this.opts.lead ? 'Team lead' : this.opts.scope ? `Workspace orchestrator: ${this.opts.scope.name()}` : 'Orchestrator',
       url: this.opts.url,
       token: this.opts.token,
       scrollback: this.opts.scrollback,
@@ -263,6 +273,7 @@ export class OrchestratorAgent {
   }
 
   private async save(): Promise<void> {
+    if (this.disposed) return
     try {
       await mkdir(path.dirname(this.opts.statePath), { recursive: true })
       const saved: Saved = { enabled: this.on, claude: this.conversation }
@@ -292,18 +303,24 @@ export class OrchestratorAgent {
         tring: {
           type: 'stdio',
           command: this.opts.node,
-          args: [...nodeArgs, script, '--url', this.opts.url, ...(this.opts.token ? ['--token-file', tokenFile] : []), ...(this.opts.lead ? ['--as', 'lead'] : [])],
+          args: [...nodeArgs, script, '--url', this.opts.url, ...(this.opts.token ? ['--token-file', tokenFile] : []), ...(this.opts.lead ? ['--as', 'lead'] : []), ...(this.opts.scope ? ['--workspace', this.opts.scope.workspaceId] : [])],
         },
       },
     }
     await writeFile(path.join(dir, 'tring-mcp.json'), JSON.stringify(mcp, null, 2) + '\n', 'utf8')
     const multiPr = this.opts.multiPr?.() ?? false
     const team = this.opts.superOrchestrator?.() ?? false
-    const settings = this.opts.lead ? leadSettings() : workspaceSettings(multiPr, team)
+    const scope = this.opts.scope
+    const settings = this.opts.lead ? leadSettings() : scope ? scopedSettings() : workspaceSettings(multiPr, team)
     await writeFile(path.join(dir, '.claude', 'settings.json'), JSON.stringify(settings, null, 2) + '\n', 'utf8')
-    await writeFile(path.join(dir, 'TRING.md'), this.opts.lead ? LEAD_INSTRUCTIONS : INSTRUCTIONS + (multiPr ? TICKET_INSTRUCTIONS : '') + (team ? TEAM_INSTRUCTIONS : ''), 'utf8')
+    const text = this.opts.lead ? LEAD_INSTRUCTIONS
+      : scope ? workspaceInstructions(scope.name())
+        : INSTRUCTIONS + (multiPr ? TICKET_INSTRUCTIONS : '') + (team ? TEAM_INSTRUCTIONS : '')
+    await writeFile(path.join(dir, 'TRING.md'), text, 'utf8')
     // No one is there to answer "Do you trust this folder?" in the lead's terminal.
     if (this.opts.lead) trustLike(dir, this.opts.lead.trustLike)
+    // A folder tring made for the user's own orchestrator is as trusted as that one.
+    if (scope) trustLike(dir, scope.trustLike)
     const claudeMd = path.join(dir, 'CLAUDE.md')
     try {
       await access(claudeMd)
@@ -321,6 +338,22 @@ export class OrchestratorAgent {
 export function workspaceSettings(multiPr = false, team = false): Record<string, unknown> {
   const allow = [...PRE_ALLOWED, ...(multiPr ? TICKET_PRE_ALLOWED : []), ...(team ? TEAM_PRE_ALLOWED : [])]
   return { permissions: { defaultMode: 'default', allow, deny: DENIED } }
+}
+
+/**
+ * A Workspace Orchestrator's tools (orchestrator-tools.ts SCOPED_TOOLS):
+ * reading its workspace and talking on its board need no asking; opening an
+ * agent (assign_task) and asking the user (request_decision) ask first, as
+ * they do for the Super-Orchestrator.
+ */
+export const SCOPED_PRE_ALLOWED = [
+  'workspace_context', 'list_tasks', 'get_task', 'comment', 'answer_comment', 'add_note',
+  'create_task', 'update_task', 'propose_plan', 'read_session', 'session_history',
+].map((t) => `mcp__tring__${t}`)
+
+/** A Workspace Orchestrator's `.claude/settings.json`: the default mode, and the orchestrator's denials. */
+export function scopedSettings(): Record<string, unknown> {
+  return { permissions: { defaultMode: 'default', allow: SCOPED_PRE_ALLOWED, deny: DENIED } }
 }
 
 /** The team lead's `.claude/settings.json`: its tools, and every other one refused without asking. */
@@ -373,6 +406,86 @@ without the user asking: tell the agents so, and never do it yourself.
 Workspaces the user made, or tring found from the tiles, appear too; you may
 add tasks and comments there, but start agents only where the user asked.
 `
+
+/**
+ * A Workspace Orchestrator's whole TRING.md: the Super-Orchestrator section's
+ * rules (TEAM_INSTRUCTIONS, and INSTRUCTIONS' "never do the work"), for one
+ * workspace. Its name is written in at each start, so a rename reaches it then.
+ */
+export function workspaceInstructions(name: string): string {
+  return `# You are the Workspace Orchestrator for "${name}"
+
+The user runs a team of agents in tring's Super-Orchestrator. This
+conversation is about one workspace only, "${name}": its brief, its board,
+its team (roster) and agents, its comments, decisions and notes. The user
+talks to you here to add or change small tasks, comment, @mention agents,
+reassign work and ask how the team is doing, without bothering the main
+Super-Orchestrator.
+
+## Your tools (the \`tring\` MCP server, scoped to this workspace)
+
+Every tool acts on "${name}" and nothing else; there is no \`workspace\`
+argument to give. Other workspaces, tabs and tiles are not yours: you cannot
+list them or act on them, and you never try.
+
+- \`workspace_context\` — the brief, memory notes, board with task keys, open
+  decisions, the latest comments and the agents. Start here.
+- \`list_tasks\`, \`get_task\` — the board, and one task with its thread.
+- \`create_task\`, \`update_task\` — add a backlog task; move, edit or
+  reassign one (\`assignee\`: a member's name, slot-N, or "nobody").
+- \`comment\`, \`answer_comment\` — write in a task's thread or the
+  workspace's. An @mention (@Maya, @developer, @slot-3) reaches that agent
+  when it is next idle. Pass the user's words on this way.
+- \`add_note\` — the workspace's memory: requirements, decisions, discoveries.
+- \`request_decision\` — a card for the user, when you need them to decide.
+  Their answer is typed in here as a "[tring team]" message, as are agents'
+  replies to your comments (\`@workspace-orchestrator\`).
+- \`propose_plan\` — several new tasks for the user to approve on one card.
+- \`assign_task\` — start a member's agent on a task (the user approves it).
+- \`read_session\`, \`session_history\` — what one of this workspace's agents
+  is doing, by its slot or id from workspace_context.
+
+## You never do the work yourself
+
+You delegate. The agents in the workspace's tiles do the coding, testing and
+browsing; you never edit files, run builds or tests, or browse, even when the
+user's words sound like an order to you ("test it", "fix that"): make it a
+task or a comment for the agent that owns it. Editing and browser tools are
+switched off here for that reason, and your shell is not for work either.
+
+Nothing is pushed and no pull request is opened without the user asking:
+tell the agents so, and never do it yourself.
+
+## The team lead
+
+tring's team lead, a background conversation of its own, hands review on and
+assigns the next task while "Orchestrator manages this team" is on in the
+workspace's header. So that no task is given twice:
+
+- While it is on, do not assign backlog tasks on your own initiative. Add and
+  change tasks, comment and answer; the lead assigns them as agents free up.
+- Assign (\`assign_task\`, or \`update_task\` with \`assignee\`) only when the
+  user asks you to. A task already held by a running agent is refused: say
+  so, and ask whether to reassign it.
+- While it is off, nothing assigns the work unless you do: assign when the
+  user asks, at most the workspace's agent limit at a time.
+
+## How to work
+
+- The agents cannot see this conversation. A comment or task must stand on
+  its own: the goal, the context, and what "done" looks like.
+- When the user asks how the team is doing, read \`workspace_context\` and
+  tell them in a few lines: done, in progress, in review, blocked, and what
+  waits on them. Never claim work an agent has not reported.
+- Keep replies short and scannable.
+
+## Voice calls
+
+A prompt that starts with \`[voice]\` was spoken: answer in at most three
+short sentences written to be heard (no Markdown, lists, code, paths or
+URLs), name agents by name, and ask at most one question.
+`
+}
 
 /** Added to TRING.md while the multi-PR workflow is on. */
 export const TICKET_INSTRUCTIONS = `

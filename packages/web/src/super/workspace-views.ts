@@ -11,6 +11,7 @@ import { actorLabel, agentDot, agentFor, button, chip, dot, el, sig, tileName, t
 import { ACTIVITY_FILTERS, ACTIVITY_ICON, notesByKind, workspaceActivity, type ActivityFilter } from './nav-model.ts'
 import { relTime, stamp } from './time.ts'
 import type { Ctx, SuperHost } from './types.ts'
+import { agentPane } from './workspace-agent-model.ts'
 
 /** How often the Context view reads git while it is on screen. */
 const GIT_EVERY_MS = 15_000
@@ -18,6 +19,66 @@ const GIT_EVERY_MS = 15_000
 const UNCOMMITTED_SHOWN = 20
 /** Repos whose whole uncommitted list was asked for. */
 const expandedRepos = new Set<string>()
+
+/**
+ * The workspace's own orchestrator conversation (the daemon's
+ * workspace-agents.ts), in the real focus terminal re-parented into `pane`,
+ * as the Super-Orchestrator's agent is. Opening the tab the first time starts
+ * it; after a restart of tring it resumes the same conversation.
+ */
+export class WorkspaceAgentView {
+  readonly el = el('div', 'so-wsagent')
+  private readonly bar = el('div', 'so-wsagent-bar')
+  readonly pane = el('div', 'so-term-pane so-agent-pane')
+  private readonly note = el('div', 'so-empty-state')
+  /** The workspace whose conversation is in the pane, or null while the terminal is the ring's. */
+  private shown: string | null = null
+  /** Workspaces asked for once this visit, so a slow start is not asked for again on every repaint. */
+  private readonly asked = new Set<string>()
+  private barSig = ''
+
+  constructor() {
+    this.pane.append(this.note)
+    this.el.append(this.bar, this.pane)
+  }
+
+  update(ctx: Ctx, w: WorkspaceView): void {
+    const info = ctx.host.workspaceAgent(w.id)
+    const p = agentPane(info, { phone: ctx.phone, asked: this.asked.has(w.id) })
+    if (p.open) {
+      this.asked.add(w.id)
+      ctx.host.openWorkspaceAgent(w.id)
+    }
+    const s = sig(w.id, w.managed !== false, p.restart, !!info?.id)
+    if (s !== this.barSig) {
+      this.barSig = s
+      const words = el('span', 'so-meta', w.managed !== false
+        ? 'Scoped to this workspace. The team lead assigns the backlog; ask here to add or change tasks, comment, @mention or reassign.'
+        : 'Scoped to this workspace. The team lead is off for it: ask here to assign the work.')
+      const acts: HTMLElement[] = []
+      if (info?.enabled && !ctx.phone) {
+        acts.push(button(p.restart ? 'Resume' : 'Restart', 'so-small', () => ctx.host.openWorkspaceAgent(w.id, 'resume'), 'Start its Claude Code again in the same conversation'),
+          button('New conversation', 'so-small', () => ctx.host.openWorkspaceAgent(w.id, 'fresh'), 'Start over with a fresh conversation'))
+      }
+      this.bar.replaceChildren(words, el('span', 'so-spacer'), ...acts)
+    }
+    this.note.hidden = p.show
+    this.note.textContent = p.note
+    const want = p.show ? w.id : null
+    if (want === this.shown) return
+    if (this.shown) ctx.host.releaseTerminal()
+    this.shown = want
+    if (want) ctx.host.showTerminal(this.pane, `workspace:${want}`)
+  }
+
+  /** The focus terminal goes back to the ring; the next visit may ask for a start again. */
+  leave(host: SuperHost): void {
+    this.asked.clear()
+    if (this.shown === null) return
+    this.shown = null
+    host.releaseTerminal()
+  }
+}
 
 /**
  * A workspace's tiles as thumbnails; the one picked is shown in the real

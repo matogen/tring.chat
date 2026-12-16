@@ -20,6 +20,30 @@ import { ORCHESTRATOR_BOARD_TOOLS, runBoardTool, str, WORKSPACE } from './tools.
  */
 
 const ORCHESTRATOR: Actor = { kind: 'orchestrator', label: 'orchestrator' }
+/**
+ * A Workspace Orchestrator (workspace-agents.ts) acts as an orchestrator, so
+ * it may open its workspace's tiles (board.ts spawnedTile). `scoped`: it acts
+ * for the user, so its changes are news to the team lead as the user's are,
+ * and the answers to its decisions and comments go back to it (team.ts).
+ */
+export const WORKSPACE_ORCHESTRATOR: Actor = { kind: 'orchestrator', label: 'workspace orchestrator', scoped: true }
+
+/** What a Workspace Orchestrator may call: its workspace's board and agents, never another's or a new one. */
+const SCOPED_BOARD = ['workspace_context', 'list_tasks', 'get_task', 'create_task', 'update_task', 'comment', 'request_decision', 'add_note', 'answer_comment']
+const SCOPED_FLOW = ['propose_plan', 'assign_task']
+
+/** A tool as a Workspace Orchestrator sees it: no `workspace` argument, its own is implied. */
+function unscoped(t: ToolDef): ToolDef {
+  const schema = t.inputSchema as { properties: Record<string, unknown>; required?: string[] }
+  const { workspace: _workspace, ...properties } = schema.properties
+  const required = (schema.required ?? []).filter((r) => r !== 'workspace')
+  const { required: _required, ...rest } = schema
+  return {
+    name: t.name,
+    description: t.description.replace(/\ba workspace's\b/i, 'this workspace\'s'),
+    inputSchema: { ...rest, properties, ...(required.length ? { required } : {}) },
+  }
+}
 
 export const TEAM_FLOW_TOOLS: ToolDef[] = [
   {
@@ -123,22 +147,70 @@ export class TeamFlow {
     return this.tools().some((t) => t.name === name)
   }
 
-  async call(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+  /** A Workspace Orchestrator's board tools: the orchestrator's own for one workspace, with no `workspace` to name. */
+  scopedTools(): ToolDef[] {
+    return this.tools().filter((t) => this.scopedHas(t.name)).map(unscoped)
+  }
+
+  scopedHas(name: string): boolean {
+    return SCOPED_BOARD.includes(name) || SCOPED_FLOW.includes(name)
+  }
+
+  /**
+   * A Workspace Orchestrator's call: always on `workspaceId`. A `workspace`
+   * it names anyway must be that one, and a comment it answers must be in it,
+   * so it cannot reach another workspace by id, name or comment.
+   */
+  async callScoped(workspaceId: string, name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+    if (!this.enabled()) throw new ToolError(TEAM_OFF)
+    const ws = this.views().find((w) => w.id === workspaceId)
+    if (!ws) throw new ToolError('this workspace no longer exists')
+    if (!this.scopedHas(name)) throw new ToolError(`${name} is not a Workspace Orchestrator tool: it works on ${ws.name} only`)
+    const named = str(args['workspace'])?.toLowerCase()
+    if (named && named !== ws.id.toLowerCase() && named !== ws.name.toLowerCase() && named !== ws.ticketKey?.toLowerCase()) {
+      throw new ToolError(`this conversation is ${ws.name}'s only; another workspace is the Super-Orchestrator's`)
+    }
+    if (name === 'answer_comment') {
+      const c = this.d.team.board().comments.find((x) => x.id === str(args['comment']))
+      if (!c || c.workspaceId !== ws.id) throw new ToolError(`no comment ${String(args['comment'] ?? '')} in ${ws.name}`)
+    }
+    return this.call(name, { ...args, workspace: ws.id }, signal, WORKSPACE_ORCHESTRATOR)
+  }
+
+  /** One of `workspaceId`'s tiles by id, slot ("3", "slot-3", "<tab>/3") or name; never a tile outside it. */
+  sessionIn(workspaceId: string, ref: unknown): ToolSession {
+    const r = str(ref)
+    if (!r) throw new ToolError('session is required')
+    const ws = this.views().find((w) => w.id === workspaceId)
+    if (!ws) throw new ToolError('this workspace no longer exists')
+    const mine = ws.sessionIds.map((id) => this.d.pm.findSession(id)).filter((s): s is ToolSession => !!s)
+    const slot = /^(?:.*\/|slot-?)?(\d+)$/i.exec(r)
+    const low = r.replace(/^@/, '').toLowerCase()
+    const s = mine.find((x) => x.id === r) ??
+      (slot ? mine.find((x) => x.slot === Number(slot[1])) : undefined) ??
+      mine.find((x) => x.name?.toLowerCase() === low)
+    if (!s) {
+      throw new ToolError(`no tile "${r}" in ${ws.name}; its tiles: ${mine.map((x) => `${x.name ?? 'unnamed'} (slot ${x.slot})`).join(', ') || 'none'}`)
+    }
+    return s
+  }
+
+  async call(name: string, args: Record<string, unknown>, signal?: AbortSignal, actor: Actor = ORCHESTRATOR): Promise<string> {
     if (!this.enabled()) throw new ToolError(TEAM_OFF)
     switch (name) {
       case 'list_workspaces': return this.listWorkspaces(str(args['project']))
       case 'start_workspace': return this.startWorkspace(args)
-      case 'propose_plan': return this.proposePlan(args)
-      case 'assign_task': return this.assignTask(args, signal)
+      case 'propose_plan': return this.proposePlan(args, actor)
+      case 'assign_task': return this.assignTask(args, signal, actor)
       case 'answer_comment': {
         // A comment is found by its id alone; its workspace comes with it.
         const c = this.d.team.board().comments.find((x) => x.id === str(args['comment']))
         if (!c) throw new ToolError(`no comment ${String(args['comment'] ?? '')}`)
-        return runBoardTool(this.d.team, name, args, { actor: ORCHESTRATOR, workspaceId: c.workspaceId })
+        return runBoardTool(this.d.team, name, args, { actor, workspaceId: c.workspaceId })
       }
     }
     if (!ORCHESTRATOR_BOARD_TOOLS.some((t) => t.name === name)) throw new ToolError(`unknown tool ${name}`)
-    return runBoardTool(this.d.team, name, args, { actor: ORCHESTRATOR, workspaceId: this.workspace(args['workspace']).id })
+    return runBoardTool(this.d.team, name, args, { actor, workspaceId: this.workspace(args['workspace']).id })
   }
 
   private views(): WorkspaceView[] {
@@ -205,7 +277,7 @@ export class TeamFlow {
       'Next: propose_plan with its tasks (each may name a member), then wait for the user to approve the plan.'
   }
 
-  private proposePlan(args: Record<string, unknown>): string {
+  private proposePlan(args: Record<string, unknown>, actor: Actor): string {
     const ws = this.workspace(args['workspace'])
     const tasks = (Array.isArray(args['tasks']) ? args['tasks'] as Array<Record<string, unknown>> : []).map((t) => ({
       title: String(t['title'] ?? ''),
@@ -214,13 +286,13 @@ export class TeamFlow {
       ...(str(t['member']) ? { member: str(t['member'])! } : {}),
       ...(str(t['priority']) ? { priority: str(t['priority']) as TaskPriority } : {}),
     }))
-    const r = this.d.team.run({ op: 'proposePlan', workspaceId: ws.id, tasks }, ORCHESTRATOR)
+    const r = this.d.team.run({ op: 'proposePlan', workspaceId: ws.id, tasks }, actor)
     if (r.error) throw new ToolError(r.error)
     return `Proposed ${tasks.length} task${tasks.length === 1 ? '' : 's'} for ${ws.name}. The user has an "Approve plan" card; ` +
       'you will be told when it is approved. Assign nothing until then.'
   }
 
-  private async assignTask(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+  private async assignTask(args: Record<string, unknown>, signal: AbortSignal | undefined, actor: Actor): Promise<string> {
     const team = this.d.team
     const ws = this.workspace(args['workspace'])
     const ref = str(args['task'])
@@ -256,7 +328,7 @@ export class TeamFlow {
       if (open.length) {
         throw new ToolError(`${member.name} is still on ${open.map((t) => t.key).join(', ')}; give ${task.key} to another member, or wait until ${member.name} has finished`)
       }
-      const again = team.run({ op: 'assignTask', taskId: task.id, sessionId: seat.id, memberId: member.id }, ORCHESTRATOR)
+      const again = team.run({ op: 'assignTask', taskId: task.id, sessionId: seat.id, memberId: member.id }, actor)
       if (again.error) throw new ToolError(again.error)
       return `Gave ${task.key} to ${memberLabel(member)}, whose agent is idle in slot ${seat.slot}; it is told when it is next free.`
     }
@@ -273,13 +345,13 @@ export class TeamFlow {
     // The brief says it all, so the assignment itself is not typed again.
     const fail = (e: string | undefined): void => { if (e) throw new ToolError(e) }
     // In the workspace first: only its own agents take its tasks.
-    fail(team.run({ op: 'attachTile', workspaceId: ws.id, sessionId: s.id }, ORCHESTRATOR).error)
+    fail(team.run({ op: 'attachTile', workspaceId: ws.id, sessionId: s.id }, actor).error)
     // Its own: deleting the workspace closes this tile (team/remove.ts).
-    fail(team.run({ op: 'spawnedTile', workspaceId: ws.id, sessionId: s.id }, ORCHESTRATOR).error)
-    fail(team.run({ op: 'assignTask', taskId: task.id, sessionId: s.id, ...(member ? { memberId: member.id } : {}) }, ORCHESTRATOR, { deliver: false }).error)
+    fail(team.run({ op: 'spawnedTile', workspaceId: ws.id, sessionId: s.id }, actor).error)
+    fail(team.run({ op: 'assignTask', taskId: task.id, sessionId: s.id, ...(member ? { memberId: member.id } : {}) }, actor, { deliver: false }).error)
     if (role) {
-      fail(team.run({ op: 'setRole', workspaceId: ws.id, sessionId: s.id, role }, ORCHESTRATOR).error)
-      if (!task.role) fail(team.run({ op: 'updateTask', taskId: task.id, role }, ORCHESTRATOR).error)
+      fail(team.run({ op: 'setRole', workspaceId: ws.id, sessionId: s.id, role }, actor).error)
+      if (!task.role) fail(team.run({ op: 'updateTask', taskId: task.id, role }, actor).error)
     }
     const text = roleBrief({
       workspace: ws.name, ticketKey: ws.ticketKey, brief: ws.brief, task, role, dir, branch: repo?.branch ?? null,

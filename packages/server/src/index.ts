@@ -27,6 +27,7 @@ import { configDir as configHome, resolveConfigDir, useConfigDir } from './confi
 import { portInUse } from './port-check.ts'
 import { autostartOff, autostartOn, autostartStatus, ForeignAutostart, type AutostartEnv } from './autostart.ts'
 import { OrchestratorAgent } from './orchestrator-agent.ts'
+import { WorkspaceAgents } from './workspace-agents.ts'
 import { OrchestratorTools } from './orchestrator-tools.ts'
 import { PushStore } from './push-store.ts'
 import { Notifier } from './notifier.ts'
@@ -354,6 +355,19 @@ async function main(): Promise<void> {
     node: process.execPath,
     lead: { trustLike: path.join(configDir, 'orchestrator') },
   })
+  // A Workspace Orchestrator per workspace (workspace-agents.ts): opened from
+  // its tab in the command centre, ended with its workspace. Its name comes
+  // from the board, which `team` (below) holds.
+  const workspaceAgents = new WorkspaceAgents({
+    root: path.join(configDir, 'workspace-orchestrators'),
+    agent: {
+      url, token, scrollback: args.scrollback, idleMs: args.idleMs,
+      ...(args.shell ? { shell: args.shell } : {}),
+      mcpScript, node: process.execPath,
+    },
+    name: (id) => team.state()?.workspaces.find((w) => w.id === id)?.name ?? null,
+    trustLike: path.join(configDir, 'orchestrator'),
+  })
   const syncLead = (): void => { void lead.setEnabled(agent.enabled && workflow.get().superOrchestrator).then(() => lead.retrust()) }
   // The Super-Orchestrator (off until Settings → Workflow turns it on): feature
   // workspaces, their task boards and the agent team, broadcast by the hub.
@@ -364,6 +378,8 @@ async function main(): Promise<void> {
     at: (projectId, slot) => pm.managerFor(projectId)?.list().find((s) => s.slot === slot),
     orchestrator: () => agentTarget(agent),
     lead: () => agentTarget(lead),
+    // Answers to a Workspace Orchestrator's decisions and replies to its comments wait for its conversation.
+    workspaceAgent: (id): DeliverySession | null => { const a: OrchestratorAgent | undefined = workspaceAgents.agent(id); return a ? agentTarget(a) : null },
     inbox,
     onDelivered: (id) => team.delivered(id),
     onTyped: (d) => team.typed(d),
@@ -380,6 +396,7 @@ async function main(): Promise<void> {
     broadcast: (state) => hubRef?.broadcastTeam(state),
     deliver: deliverer,
     orchestratorUp: () => lead.enabled && lead.ready(),
+    deleted: (id) => { void workspaceAgents.end(id) },
     asleep: (projectId) => pm.asleep(projectId),
     // A deleted workspace's agent tiles, and its tab (team/remove.ts): never its worktrees or branches.
     close: (removal) => closeRemoval(removal, {
@@ -487,10 +504,11 @@ async function main(): Promise<void> {
     pm, webRoot, token, sameOrigin, fsRoots: args.fsRoot, uploads, inbox,
     onPermission: (item) => { void auto.offer(item) },
     tools,
-    agentSession: (id) => agent.find(id) ?? lead.find(id),
+    agentSession: (id) => agent.find(id) ?? lead.find(id) ?? workspaceAgents.find(id),
     // `hub` is created below; a hook can only arrive once the daemon is listening.
     // The lead's words go to its team's Activity, never to a voice call.
-    onAgentSaid: (text, id) => { if (lead.find(id)) team.leadSaid(text); else hub.agentSaid(text) },
+    // A Workspace Orchestrator's are said in its own tab only.
+    onAgentSaid: (text, id) => { if (lead.find(id)) team.leadSaid(text); else if (!workspaceAgents.find(id)) hub.agentSaid(text) },
     push: pushApi(pushStore, notifier),
     // Switching the workflow on or off changes the orchestrator's tools and
     // instructions, which Claude reads when it starts: so it starts again, in
@@ -543,7 +561,7 @@ async function main(): Promise<void> {
   // Rejected at the handshake, before Hub ever sees a socket: an origin that
   // is refused here never gets to send a `hello` at all.
   const wss = new WebSocketServer({ server, verifyClient: upgradeGuard(sameOrigin) })
-  const hub = new Hub({ pm, token, inbox, auto, agent, workflow: runner, team })
+  const hub = new Hub({ pm, token, inbox, auto, agent, workspaceAgents, workflow: runner, team })
   const allSessions = (): Session[] =>
     pm.list().flatMap((p) => p.sessions).map((i) => pm.findSession(i.id)).filter((x): x is NonNullable<typeof x> => !!x)
   // Idle Claude Code tiles parked to free memory, once a minute (parking.ts):
@@ -665,6 +683,7 @@ async function main(): Promise<void> {
     hub.dispose()
     agent.dispose()
     lead.dispose()
+    workspaceAgents.dispose()
     runner.stop()
     team.stop()
     deliverer.stop()

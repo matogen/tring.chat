@@ -853,6 +853,8 @@ created. You can rename them and attach or detach tiles, and give each tile a ro
   - **Context**: the brief, the workspace's memory notes (add your own), open decisions,
     and git: branch, ahead and behind, recent commits, uncommitted files and the PR,
     read every 15 seconds while you look.
+  - **Workspace Orchestrator**: a Claude Code conversation about this workspace alone
+    (see below).
 - **Agents**: every agent, with its tab, workspace, task, role, model, status, what it
   waits on, its last error and when it last did something. Click one to see its terminal.
 - **Approvals**: the Orchestrator's own cards, as before, plus *decision* cards (an
@@ -888,6 +890,42 @@ repo), then `propose_plan` with the tasks: backend, frontend, security, tests…
 task to a role agent in a new tile, up to the workspace's agent limit (Settings'
 agents limit, 4 by default). *Change…* on the plan card sends your words back to it instead.
 The agents may use OMC's `ralph` or `team` skills inside a tile when they are installed.
+
+**Workspace Orchestrator.** Each workspace has a tab of its own, next to Context, with an
+orchestrator conversation scoped to that workspace. Use it to add or change small tasks,
+comment, `@mention` agents, reassign work and ask how the team is doing, without
+bothering the Super-Orchestrator. It is the same Claude Code and the same `tring` MCP
+server, but its relay names the workspace (`--workspace`), and the daemon then offers and
+runs only that workspace's tools: its context, board, comments, notes, decisions, plan,
+`assign_task`, and reading its own tiles. It cannot list workspaces or tiles, reach
+another workspace by id, name or comment, prompt tiles directly, or start a workspace or
+ticket. Its instructions are the Super-Orchestrator's rules for one workspace. It
+delegates and never edits, tests or browses itself, and nothing is pushed and no PR is
+opened unless you ask. Its permissions are the orchestrator's: board tools need no
+asking, but starting an agent and asking you for a decision ask first.
+
+It is started the first time you open the tab, never before, and lives in
+`~/.config/tring/workspace-orchestrators/<workspace id>`. The conversation id is kept
+there, so after a restart of tring the tab resumes the same conversation. *Restart* and
+*New conversation* are in the tab. Deleting the workspace ends it and removes that folder,
+as it closes the workspace's agent tiles.
+
+It is a separate conversation from the **team lead**, on purpose. The lead is one
+background conversation for every managed team. tring types `[tring team]` news into it
+and no one reads it. Your words typed into that conversation would interleave with that
+news, and its answers go to Activity, not to you. Instead both work on the board, which
+keeps either from double-assigning. A task already held by a running agent is refused to
+whoever asks second, and the check and the assignment happen in one step, with nothing
+in between. The Workspace Orchestrator cannot reassign such a task away either. While
+*Orchestrator manages this team* is on, it leaves assigning the backlog to the lead and
+assigns only when you ask it to. While it is off, it assigns when you ask. It acts for
+you, so its changes (recorded as *workspace orchestrator*) are news to the lead, as
+yours are. A task it moves to review is handed on. The answers to its decisions, and
+agents' replies to its comments (`@workspace-orchestrator`), are typed into its own
+conversation, waiting until its tab has started it.
+
+It is desktop only for now: on a phone the tab says so and starts nothing. Talk to the
+orchestrator in its tab there.
 
 **On a phone** it is one column: the overview, then the workspace with its columns as
 chips and *Move to…* instead of dragging, then Agents and Approvals. A terminal opens in

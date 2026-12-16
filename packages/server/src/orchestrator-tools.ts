@@ -118,7 +118,16 @@ export interface TeamFlowTools {
   tools(): ToolDef[]
   has(name: string): boolean
   call(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string>
+  /** A Workspace Orchestrator's board tools, and its calls, all on its one workspace (team/orchestrate.ts). */
+  scopedTools?(): ToolDef[]
+  scopedHas?(name: string): boolean
+  callScoped?(workspaceId: string, name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string>
+  /** One of the workspace's tiles; refused for any other. */
+  sessionIn?(workspaceId: string, ref: unknown): ToolSession
 }
+
+/** What a Workspace Orchestrator may read of its workspace's tiles, besides the board. */
+const SCOPED_TILE_TOOLS = ['read_session', 'session_history']
 
 /** A tile saved before a restart, in a project that has not been opened since. */
 export interface AsleepTile {
@@ -433,14 +442,26 @@ export class OrchestratorTools {
   /** Per tile, who last sent it a prompt: told what became of it. */
   private readonly askers = new Map<string, Caller>()
 
-  /** The tools to offer: the ticket tools only while the workflow is on, so off means off. */
-  list(): ToolDef[] {
+  /**
+   * The tools to offer: the ticket tools only while the workflow is on, so off means off.
+   * With `scope` (a Workspace Orchestrator's workspace id): that workspace's board and tiles only.
+   */
+  list(scope?: string): ToolDef[] {
+    if (scope) {
+      const team = this.d.team
+      if (!team?.enabled() || !team.scopedTools) return []
+      const tiles = TOOLS.filter((t) => SCOPED_TILE_TOOLS.includes(t.name)).map((t) => ({
+        ...t, description: `${t.description} Only this workspace's tiles: by slot, name or id from workspace_context.`,
+      }))
+      return [...team.scopedTools(), ...tiles]
+    }
     const base = this.d.workflow?.enabled() ? [...TOOLS, ...TICKET_TOOLS] : TOOLS
     return this.d.team?.enabled() ? [...base, ...this.d.team.tools()] : base
   }
 
   /** `caller`: whose conversation made the call; what becomes of its send_prompt is told there. */
-  async call(name: string, args: Record<string, unknown>, signal?: AbortSignal, caller: Caller = 'orchestrator'): Promise<string> {
+  async call(name: string, args: Record<string, unknown>, signal?: AbortSignal, caller: Caller = 'orchestrator', scope?: string): Promise<string> {
+    if (scope) return this.callScoped(scope, name, args, signal)
     if (this.d.team?.has(name)) return this.d.team.call(name, args, signal)
     const wf = this.d.workflow
     if (TICKET_TOOLS.some((t) => t.name === name)) {
@@ -471,6 +492,22 @@ export class OrchestratorTools {
       case 'wait_for': return this.waitFor(args, signal)
     }
     throw new ToolError(`unknown tool ${name}`)
+  }
+
+  /**
+   * A Workspace Orchestrator's call (mcp-cli.ts --workspace): its board tools,
+   * and reading its own tiles. Anything else, another workspace's or another
+   * tab's, is refused whatever it names.
+   */
+  private async callScoped(workspaceId: string, name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+    const team = this.d.team
+    if (!team?.enabled() || !team.callScoped || !team.sessionIn) throw new ToolError('the Super-Orchestrator is off (Settings → Workflow)')
+    if (team.scopedHas?.(name)) return team.callScoped(workspaceId, name, args, signal)
+    switch (name) {
+      case 'read_session': return this.readSession(team.sessionIn(workspaceId, args['session']), num(args['lines']) ?? 80)
+      case 'session_history': return this.sessionHistory(team.sessionIn(workspaceId, args['session']), num(args['turns']) ?? 12, str(args['search']))
+    }
+    throw new ToolError(`${name} is not a Workspace Orchestrator tool: it works on its own workspace only`)
   }
 
   /** "<project>/<slot>", a session id, or a slot in the viewed project. */

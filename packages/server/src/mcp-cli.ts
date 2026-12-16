@@ -41,6 +41,8 @@ const apiFlag = flag('--api')
 const api = apiFlag === 'stack' || apiFlag === 'team' ? apiFlag : 'orchestrator'
 // `--as lead`: the orchestrator's tools, called by the team lead, so what its send_prompt becomes is told to it.
 const asLead = flag('--as') === 'lead'
+// `--workspace <id>`: a Workspace Orchestrator's tools, every one confined to that workspace by the daemon.
+const workspaceScope = flag('--workspace')
 const base = urlFlag ?? process.env['TRING_URL'] ?? ''
 const sessionId = process.env['TRING_SESSION_ID'] ?? ''
 /** Claude Code outside a tring tile: the team server is there, with nothing in it. */
@@ -68,6 +70,7 @@ function call(method: 'GET' | 'POST', route: string, payload?: unknown, signal?:
         ...(token ? { authorization: `Bearer ${token}` } : {}),
         ...(api === 'team' ? { 'x-tring-session': sessionId } : {}),
         ...(asLead ? { 'x-tring-caller': 'lead' } : {}),
+        ...(workspaceScope ? { 'x-tring-workspace': workspaceScope } : {}),
       },
       // A self-signed --tls-cert on this machine is still our daemon.
       ...(https && LOOPBACK.has(url.hostname) ? { rejectUnauthorized: false } : {}),

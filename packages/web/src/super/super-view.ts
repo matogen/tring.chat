@@ -12,7 +12,7 @@ import { isFiltered, NO_FILTER, overviewGroups, type OverviewFilter, type Worksp
 import { removalText, uncommittedNote } from './removal-model.ts'
 import { relTime } from './time.ts'
 import type { Ctx, SuperHost } from './types.ts'
-import { ActivityView, ContextView, TerminalsView } from './workspace-views.ts'
+import { ActivityView, ContextView, TerminalsView, WorkspaceAgentView } from './workspace-views.ts'
 
 const LEFT_KEY = 'tring.super.left'
 const RIGHT_KEY = 'tring.super.right'
@@ -69,6 +69,7 @@ export class SuperView {
   private readonly terminals = new TerminalsView()
   private readonly activity = new ActivityView()
   private readonly context = new ContextView()
+  private readonly wsAgent = new WorkspaceAgentView()
 
   private sigs = { crumbs: '', tree: '', agents: '', overview: '', head: '', tabs: '' }
   /** What the main area shows: 'overview', 'agent' or `ws:<id>:<tab>`. */
@@ -321,7 +322,8 @@ export class SuperView {
       else if (mode === 'overview') this.main.replaceChildren(this.overview)
       else {
         this.main.replaceChildren(this.frame)
-        const body = r.tab === 'board' ? this.board.el : r.tab === 'terminals' ? this.terminals.el : r.tab === 'activity' ? this.activity.el : this.context.el
+        const body = r.tab === 'board' ? this.board.el : r.tab === 'terminals' ? this.terminals.el : r.tab === 'activity' ? this.activity.el
+          : r.tab === 'orchestrator' ? this.wsAgent.el : this.context.el
         this.tabBody.replaceChildren(body)
         if (r.tab === 'board') this.board.restore()
         if (r.tab === 'context') this.context.show()
@@ -339,6 +341,7 @@ export class SuperView {
     if (r.tab === 'board') this.board.update(ctx, w)
     else if (r.tab === 'terminals') this.terminals.update(ctx, w)
     else if (r.tab === 'activity') this.activity.update(ctx, w)
+    else if (r.tab === 'orchestrator') this.wsAgent.update(ctx, w)
     else this.context.update(ctx, w)
   }
 
@@ -347,6 +350,7 @@ export class SuperView {
     if (this.mode.endsWith(':board')) this.board.remember()
     if (this.mode.endsWith(':context')) this.context.hide()
     this.terminals.leave(this.host)
+    this.wsAgent.leave(this.host)
     if (this.agentShown) {
       this.agentShown = false
       this.host.releaseTerminal()

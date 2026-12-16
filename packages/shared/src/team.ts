@@ -31,6 +31,12 @@ export interface Actor {
   sessionId?: string
   /** For display: "you", "orchestrator", the tile's name or "slot 3". */
   label: string
+  /**
+   * An orchestrator acting for the user inside one workspace (a Workspace
+   * Orchestrator): its changes are news to the team lead, as the user's are,
+   * and answers meant for it go to its own conversation.
+   */
+  scoped?: boolean
 }
 
 /**

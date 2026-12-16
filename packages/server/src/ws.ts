@@ -8,6 +8,7 @@ import type { Session } from './session.ts'
 import type { Inbox } from './inbox.ts'
 import type { AutoAnswerer } from './auto-answer.ts'
 import type { OrchestratorAgent } from './orchestrator-agent.ts'
+import type { WorkspaceAgents } from './workspace-agents.ts'
 import type { TicketView } from '@tring/shared/workflow'
 import type { Actor, TeamOp, TeamState } from '@tring/shared/team'
 import { cleanPrompt, typePrompt } from './type-prompt.ts'
@@ -25,6 +26,8 @@ export interface HubOptions {
   auto?: AutoAnswerer | null
   /** The orchestrator agent; its terminal is reachable by id like any session's. */
   agent?: OrchestratorAgent | null
+  /** The Workspace Orchestrators (workspace-agents.ts): their terminals too, by id. */
+  workspaceAgents?: WorkspaceAgents | null
   /** The multi-PR workflow: where its cards' buttons go. Resolves to why nothing happened, or null. */
   workflow?: {
     act(ticketId: string, cardId: string, action: string, text?: string, value?: number | string): Promise<string | null>
@@ -124,6 +127,10 @@ export class Hub {
       opts.agent.onData = output
       opts.agent.onChange = () => this.broadcastAgent()
     }
+    if (opts.workspaceAgents) {
+      opts.workspaceAgents.onData = output
+      opts.workspaceAgents.onChange = () => this.broadcastWorkspaceAgents()
+    }
 
     // One loop for the whole hub rather than one per socket: takeSnapshot()
     // reports a change only once, so a per-socket loop would starve the second
@@ -189,6 +196,7 @@ export class Hub {
       if (this.opts.inbox) this.send(c, { type: 'inbox', items: this.opts.inbox.list() })
       if (this.opts.auto) this.send(c, this.autoMessage(this.opts.auto))
       if (this.opts.agent) this.send(c, { type: 'agent', agent: this.opts.agent.info() })
+      if (this.opts.workspaceAgents) this.send(c, { type: 'workspaceAgents', agents: this.opts.workspaceAgents.info() })
       const team = this.opts.team?.state()
       if (team) this.send(c, { type: 'team', state: team })
       return
@@ -269,6 +277,15 @@ export class Hub {
         // Renewed while true; a screen that stops saying so lapses.
         c.activeUntil = msg.active === true ? Date.now() + PRESENCE_MS : 0
         break
+      case 'workspaceAgent': {
+        const agents = this.opts.workspaceAgents
+        if (!agents || typeof msg.workspaceId !== 'string') break
+        const done = msg.restart === 'resume' || msg.restart === 'fresh'
+          ? agents.restart(msg.workspaceId, msg.restart === 'fresh')
+          : agents.open(msg.workspaceId)
+        void Promise.resolve(done).catch((err: Error) => this.send(c, { type: 'error', message: `Workspace Orchestrator: ${err.message}` }))
+        break
+      }
       case 'agent': {
         const agent = this.opts.agent
         if (!agent) break
@@ -455,7 +472,7 @@ export class Hub {
    * agent, which is in no project, and nothing else.
    */
   private keepFocus(c: Client): string | null {
-    return c.focusedId && this.opts.agent?.find(c.focusedId) ? c.focusedId : null
+    return c.focusedId && (this.opts.agent?.find(c.focusedId) ?? this.opts.workspaceAgents?.find(c.focusedId)) ? c.focusedId : null
   }
 
   /**
@@ -489,7 +506,11 @@ export class Hub {
 
   /** A tile, or the orchestrator agent's own terminal. */
   private find(id: string): Session | undefined {
-    return this.opts.pm.findSession(id) ?? this.opts.agent?.find(id)
+    return this.opts.pm.findSession(id) ?? this.opts.agent?.find(id) ?? this.opts.workspaceAgents?.find(id)
+  }
+
+  private broadcastWorkspaceAgents(): void {
+    if (this.opts.workspaceAgents) this.broadcast({ type: 'workspaceAgents', agents: this.opts.workspaceAgents.info() })
   }
 
   private broadcastAgent(): void {

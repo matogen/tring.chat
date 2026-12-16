@@ -33,6 +33,8 @@ import type { TeamStore } from './store.ts'
  */
 export interface Delivery {
   to: { kind: 'tile'; sessionId: string | null; tile: TileRef | null } | { kind: 'orchestrator' } | { kind: 'lead' }
+    /** A workspace's Workspace Orchestrator: waits for its conversation to be open. */
+    | { kind: 'workspace'; workspaceId: string }
   text: string
   /** `prompt`: what became of a prompt send_prompt only queued (orchestrator-tools.ts notify). */
   why: 'mention' | 'assignment' | 'decision' | 'plan' | 'wake' | 'prompt'
@@ -81,6 +83,8 @@ export interface TeamDeps {
   deliver?: DeliveryQueue
   /** The team lead is on, so a team agent's news has someone to go to; absent, it is. */
   orchestratorUp?(): boolean
+  /** A workspace was deleted: what lives beside its board (its Workspace Orchestrator) ends too. */
+  deleted?(workspaceId: string): void
   place?(dir: string): Promise<TilePlace | null>
   model?(transcript: string): Promise<string | null>
   /** A conversation's first prompt and title, for its ticket key. */
@@ -269,8 +273,9 @@ export class Team {
     if (r.error) return r
     this.d.store.set(r.state)
     if (removal) this.removed(removal, actor)
+    if (op.op === 'deleteWorkspace') this.d.deleted?.(op.workspaceId)
     // Its own change is not news to it: a turn that ends on it wakes no one.
-    if (actor.kind === 'orchestrator' && !QUIET_OPS.has(op.op)) {
+    if (actor.kind === 'orchestrator' && !actor.scoped && !QUIET_OPS.has(op.op)) {
       for (const id of new Set(r.events.map((e) => e.workspaceId))) if (id && !this.waking.has(id)) this.heard.set(id, this.boardSig(id))
     }
     if (opts.deliver !== false) this.afterApply(op, r, actor)
@@ -807,7 +812,8 @@ export class Team {
       const text = `[tring team] Your decision${task ? ` on ${task.key}` : ''} was answered.\nQuestion: ${x.question}\nAnswer: ${x.answer ?? ''}`
       const to: Delivery['to'] = x.askedBy.kind === 'agent'
         ? { kind: 'tile', sessionId: x.askedBy.sessionId ?? null, tile: x.askedBy.sessionId ? this.tileOf(x.askedBy.sessionId) : null }
-        : { kind: this.manages(x.workspaceId) ? 'lead' : 'orchestrator' }
+        : x.askedBy.scoped ? { kind: 'workspace', workspaceId: x.workspaceId }
+          : { kind: this.manages(x.workspaceId) ? 'lead' : 'orchestrator' }
       this.deliver.enqueue({ to, why: 'decision', workspaceId: x.workspaceId, taskId: x.taskId, decisionId: x.id, text })
     }
     if (op.op === 'assignTask' && op.sessionId && actor.sessionId !== op.sessionId) {
@@ -828,14 +834,14 @@ export class Team {
           to: { kind: 'tile', sessionId: t.assignee.sessionId, tile: t.assignee }, why: 'assignment', workspaceId: t.workspaceId, taskId: t.id,
           text: `[tring team] ${actor.label} assigned you ${t.key}: ${t.title}. Call team_context, then get_task ${t.key}.`,
         })
-      } else if (t && m && !t.assignee && actor.kind !== 'orchestrator' &&
+      } else if (t && m && !t.assignee && (actor.kind !== 'orchestrator' || actor.scoped) &&
         board.workspaces.find((x) => x.id === t.workspaceId)?.phase === 'active') {
         this.wake(t.workspaceId, t.id, `${actor.label} gave ${t.key} ${t.title} to ${memberLabel(m)}, who has no agent running: ` +
           `start ${m.name} with assign_task (member "${m.name}").`)
       }
     }
     // Ready for review, or done: the orchestrator moves the work on (its own moves it knows of).
-    if (op.op === 'moveTask' && (op.column === 'review' || op.column === 'done') && actor.kind !== 'orchestrator') {
+    if (op.op === 'moveTask' && (op.column === 'review' || op.column === 'done') && (actor.kind !== 'orchestrator' || actor.scoped)) {
       const t = board.tasks.find((x) => x.id === op.taskId)
       if (t) this.wake(t.workspaceId, t.id, `${actor.label} moved ${t.key} ${t.title} to ${t.column}.`)
     }
@@ -860,6 +866,7 @@ export class Team {
       const m = match[1]!.toLowerCase()
       if (m === 'user' || m === 'you') continue
       if (m === 'orchestrator') { out.set('orchestrator', { kind: this.manages(workspaceId) ? 'lead' : 'orchestrator' }); continue }
+      if (m === 'workspace-orchestrator') { if (!author.scoped) out.set(m, { kind: 'workspace', workspaceId }); continue }
       const said = slug(text.slice(match.index! + 1, match.index! + 1 + 80))
       const named = mine.filter((a) => a.name && namedAt(said, slug(a.name))).sort((a, b) => b.name!.length - a.name!.length)[0]
       if (named && !(slug(named.name!) === m && mine.some((a) => a.role === m))) { reach(named); continue }

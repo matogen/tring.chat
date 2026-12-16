@@ -4,10 +4,11 @@ import {
 
 /** Where the Super-Orchestrator is, its breadcrumb, and the Activity and Context lists. Pure. */
 
-export type WorkspaceTab = 'board' | 'terminals' | 'activity' | 'context'
-export const WORKSPACE_TABS: readonly WorkspaceTab[] = ['board', 'terminals', 'activity', 'context']
+export type WorkspaceTab = 'board' | 'terminals' | 'activity' | 'context' | 'orchestrator'
+/** The Workspace Orchestrator's tab sits next to Context (workspace-agents.ts on the daemon). */
+export const WORKSPACE_TABS: readonly WorkspaceTab[] = ['board', 'terminals', 'activity', 'context', 'orchestrator']
 export const TAB_LABEL: Record<WorkspaceTab, string> = {
-  board: 'Board', terminals: 'Terminals', activity: 'Activity', context: 'Context',
+  board: 'Board', terminals: 'Terminals', activity: 'Activity', context: 'Context', orchestrator: 'Workspace Orchestrator',
 }
 
 /**

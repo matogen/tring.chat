@@ -43,6 +43,8 @@ export interface DelivererDeps {
   orchestrator(): DeliverySession | null
   /** The team lead's session while it runs, else null. */
   lead?(): DeliverySession | null
+  /** A workspace's Workspace Orchestrator's session while it runs, else null. */
+  workspaceAgent?(workspaceId: string): DeliverySession | null
   /** Something was typed into its target (Team.typed). */
   onTyped?(d: Delivery): void
   inbox: { list(): InboxItem[] }
@@ -119,6 +121,7 @@ export class Deliverer implements DeliveryQueue {
   private target(to: Delivery['to']): DeliverySession | undefined {
     if (to.kind === 'orchestrator') return this.d.orchestrator() ?? undefined
     if (to.kind === 'lead') return this.d.lead?.() ?? undefined
+    if (to.kind === 'workspace') return this.d.workspaceAgent?.(to.workspaceId) ?? undefined
     const live = to.sessionId ? this.d.session(to.sessionId) : undefined
     if (live || !to.tile) return live
     // Reopened in its slot: the same tile only if it carries on the same conversation, when both are known.
@@ -138,6 +141,7 @@ export class Deliverer implements DeliveryQueue {
 function keyOf(to: Delivery['to']): string | null {
   if (to.kind === 'orchestrator') return 'orchestrator'
   if (to.kind === 'lead') return 'lead'
+  if (to.kind === 'workspace') return `workspace:${to.workspaceId}`
   const t: TileRef | null = to.tile
   if (t) return `${t.projectId}:${t.slot}`
   return to.sessionId ? `session:${to.sessionId}` : null

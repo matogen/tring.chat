@@ -409,7 +409,8 @@ export function createHandler(opts: HttpOptions) {
      * already type into every shell, so this opens no door that was shut.
      */
     if (url.pathname === '/api/orchestrator/tools' && req.method === 'GET') {
-      return json(res, 200, { tools: opts.tools?.list() ?? TOOLS })
+      // A Workspace Orchestrator's relay names its workspace: only its tools are offered (mcp-cli.ts --workspace).
+      return json(res, 200, { tools: opts.tools?.list(headerOf(req, 'x-tring-workspace') || undefined) ?? TOOLS })
     }
     if (url.pathname === '/api/orchestrator/call' && req.method === 'POST') {
       const tools = opts.tools
@@ -429,7 +430,8 @@ export function createHandler(opts: HttpOptions) {
       const gone = new AbortController()
       res.on('close', () => { if (!res.writableFinished) gone.abort() })
       try {
-        const text = await tools.call(body.name, args, gone.signal, headerOf(req, 'x-tring-caller') === 'lead' ? 'lead' : 'orchestrator')
+        const scope = headerOf(req, 'x-tring-workspace') || undefined
+        const text = await tools.call(body.name, args, gone.signal, headerOf(req, 'x-tring-caller') === 'lead' ? 'lead' : 'orchestrator', scope)
         if (gone.signal.aborted) return
         return json(res, 200, { text, isError: false })
       } catch (err) {

@@ -91,6 +91,12 @@ export function runBoardTool(team: Team, name: string, args: Record<string, unkn
   const roster = board.workspaces.find((w) => w.id === ws.id)?.roster
   /** Gives `t` to a member, slot or agent of this workspace only (T10); who it went to, in words. */
   const reassign = (t: TeamTask, who: string): string => {
+    // A Workspace Orchestrator never takes a task from an agent still on it: the lead may have just given it.
+    const holder = scope.actor.scoped && t.assignee?.sessionId ? state.agents.find((a) => a.sessionId === t.assignee!.sessionId && a.status !== 'exited') : undefined
+    if (holder) {
+      throw new ToolError(`${t.key} is held by ${holder.name ?? `slot ${holder.slot}`}, which is still running; ` +
+        'the user unassigns it on the board first, or that agent hands it over')
+    }
     if (/^(none|nobody|no-?one|unassigned?)$/i.test(who)) { apply({ op: 'assignTask', taskId: t.id, sessionId: null }); return 'nobody' }
     const m = findMember(roster, who)
     if (m) { apply({ op: 'assignMember', taskId: t.id, memberId: m.id }); return memberLabel(m) }
@@ -164,7 +170,8 @@ export function runBoardTool(team: Team, name: string, args: Record<string, unkn
     case 'answer_comment': {
       const c = board.comments.find((x) => x.id === str(args['comment']) && x.workspaceId === ws.id)
       if (!c) throw new ToolError(`no comment ${String(args['comment'] ?? '')} in ${ws.name}`)
-      const to = c.author.kind === 'user' ? '@user' : c.author.kind === 'orchestrator' ? '@orchestrator' : `@${slug(c.author.label)}`
+      const to = c.author.kind === 'user' ? '@user'
+        : c.author.kind === 'orchestrator' ? (c.author.scoped ? '@workspace-orchestrator' : '@orchestrator') : `@${slug(c.author.label)}`
       apply({ op: 'comment', workspaceId: ws.id, taskId: c.taskId, text: `${to} ${String(args['text'] ?? '').trim()}` })
       return 'Replied.'
     }
