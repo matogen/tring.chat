@@ -89,6 +89,12 @@ export interface TeamDeps {
   lead?: { down(): string | null; start(): Promise<string | null> }
   /** The user's own orchestrator conversation is taking prompts: where a plan approval goes while the lead is down. */
   agentUp?(): boolean
+  /**
+   * Starts a task of an approved plan as assign_task would (team/orchestrate.ts
+   * TeamFlow.startTask): a tile in the workspace's worktree with its role brief.
+   * Resolves to what was done; rejects with why it could not.
+   */
+  startTask?(workspaceId: string, taskKey: string): Promise<string>
   place?(dir: string): Promise<TilePlace | null>
   model?(transcript: string): Promise<string | null>
   /** A conversation's first prompt and title, for its ticket key. */
@@ -503,6 +509,15 @@ export class Team {
     return !workspaceId || this.d.store.get().workspaces.find((w) => w.id === workspaceId)?.managed !== false
   }
 
+  /** The plan's first task started by tring (afterApply), after the op that approved it; what became of it goes to Activity. */
+  private startFirst(workspaceId: string, key: string, title: string): void {
+    const note = (text: string): void => { this.run({ op: 'logActivity', workspaceId, kind: 'note', text }, SYSTEM, { deliver: false }) }
+    void Promise.resolve()
+      .then(() => this.d.startTask!(workspaceId, key))
+      .then((done) => note(`plan approved: tring started ${key} ${title}. ${done}`),
+        (err: Error) => note(`plan approved, but tring could not start ${key} ${title}: ${err.message}`))
+  }
+
   /** Why no one manages a workspace's team now, in words for the user. */
   private leadWhy(workspaceId: string): string {
     if (this.d.store.get().workspaces.find((w) => w.id === workspaceId)?.managed === false) {
@@ -849,7 +864,7 @@ export class Team {
       items.push({
         id: `${LEAD_OFF_CARD}${id}`, sessionId: '', kind: 'team', createdAt: x.at,
         title: `Plan approved · ${x.name} · no one to assign it`,
-        message: `**The plan is approved, but nothing will be assigned.** ${this.leadWhy(id)}\n\n` +
+        message: `**The plan is approved, but no one is there to assign its tasks.** ${this.leadWhy(id)}\n\n` +
           'Turn on the team lead and it assigns the tasks within the agent limit, or assign them yourself on the board.',
         actions: [{ id: 'lead-on', label: 'Turn on team lead', primary: true }, { id: 'dismiss', label: 'Dismiss' }],
       })
@@ -917,8 +932,16 @@ export class Team {
     if (op.op === 'approvePlan') {
       const w = board.workspaces.find((x) => x.id === op.workspaceId)
       if (!w) return
-      const text = `[tring team] The plan for ${w.name} is approved: assign its tasks.`
-      if (this.manages(w.id)) { this.deliver.enqueue({ to: { kind: 'lead' }, why: 'plan', workspaceId: w.id, taskId: null, text }); return }
+      // The plan's first task has nothing before it to wait for: tring starts it
+      // itself, so an approval never depends on a conversation being up to start
+      // work. The rest, in order and as their dependencies allow, are the lead's.
+      const first = w.managed !== false && this.d.startTask
+        ? board.tasks.filter((t) => t.workspaceId === w.id && t.column === 'backlog' && !t.assignee).sort((a, b) => a.order - b.order)[0]
+        : undefined
+      if (first) this.startFirst(w.id, first.key, first.title)
+      const text = `[tring team] The plan for ${w.name} is approved: ` +
+        (first ? `tring is starting ${first.key} ${first.title} itself; assign the next tasks while under the limit, in order and as their dependencies allow.` : 'assign its tasks.')
+      if (this.manages(w.id)) { this.deliver.enqueue({ to: { kind: 'lead' }, why: 'plan', workspaceId: w.id, taskId: null, text, replaces: `plan:${w.id}` }); return }
       // The lead is down: an approval must not lead nowhere. The user's own
       // orchestrator assigns them when it is up and the team is left to it;
       // otherwise the user is told now, not when the stall watch notices.

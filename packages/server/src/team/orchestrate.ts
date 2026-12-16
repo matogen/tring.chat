@@ -220,6 +220,16 @@ export class TeamFlow {
       'you will be told when it is approved. Assign nothing until then.'
   }
 
+  /**
+   * A task of an approved plan, started by tring itself (Team, on approval):
+   * as assign_task with the member the plan gave it, if any.
+   */
+  startTask(workspaceId: string, taskKey: string): Promise<string> {
+    const t = findTask(this.d.team.board(), taskKey, workspaceId)
+    const member = t?.member ? this.d.team.board().workspaces.find((w) => w.id === workspaceId)?.roster?.find((m) => m.id === t.member) : undefined
+    return this.assignTask({ workspace: workspaceId, task: taskKey, ...(member ? { member: member.name } : {}) })
+  }
+
   private async assignTask(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
     const team = this.d.team
     const ws = this.workspace(args['workspace'])

@@ -155,7 +155,7 @@ function manualTimers() {
 }
 
 /** Two tiles in one derived workspace, s1 holding the tasks; a clock moved by hand. */
-async function rig(o: { leadDown?: string; agentUp?: boolean } = {}) {
+async function rig(o: { leadDown?: string; agentUp?: boolean; startTask?: (workspaceId: string, key: string) => Promise<string> } = {}) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'tring-stall-'))
   const store = new TeamStore(path.join(dir, 'team.json'), path.join(dir, 'workspaces'))
   await store.load()
@@ -185,7 +185,7 @@ async function rig(o: { leadDown?: string; agentUp?: boolean } = {}) {
   const team = new Team({
     store, settings: () => settings, projects, session: (x) => sessions.get(x), inbox, tickets: () => [],
     broadcast: (s) => sent.push(s), deliver: { enqueue: (d) => delivered.push(d) }, orchestratorUp: () => up,
-    lead, agentUp: () => o.agentUp ?? false,
+    lead, agentUp: () => o.agentUp ?? false, ...(o.startTask ? { startTask: o.startTask } : {}),
     place: async () => place, model: async () => null, opening: async () => null, edits: async () => [],
     now: () => clock.t, newId: () => `id${++n}`, timers, stall: { debounceMs: 90 * SEC, escalateMs: 600 * SEC, rewakeMs: [300 * SEC, 900 * SEC], graceMs: 900 * SEC },
   })
@@ -461,5 +461,52 @@ describe('Team: no team lead to take an approved plan', () => {
     const [card] = r.leadOff()
     ;(r.team as unknown as { d: { lead: { start(): Promise<string | null> } } }).d.lead.start = async () => 'the tring MCP relay is missing'
     expect(await r.team.act(card!.id, 'lead-on')).toBe('the tring MCP relay is missing')
+  })
+})
+
+describe('Team: an approved plan starts its first task itself', () => {
+  async function approved(o: Parameters<typeof rig>[0] = {}, managed = true) {
+    const r = await rig(o)
+    const ws = r.team.run({ op: 'startWorkspace', name: 'StarLexis AI Jira ticket planner', projectId: 'p1', brief: 'Plan it.' }, orch).id!
+    r.team.apply({ op: 'proposePlan', workspaceId: ws, tasks: [{ title: 'Research' }, { title: 'Build' }, { title: 'Test' }] }, orch)
+    if (!managed) r.team.apply({ op: 'updateWorkspace', workspaceId: ws, managed: false }, { kind: 'user', label: 'you' })
+    await r.settle()
+    expect(r.team.apply({ op: 'approvePlan', workspaceId: ws }, { kind: 'user', label: 'you' }).error).toBeUndefined()
+    await r.settle()
+    const notes = (): string[] => r.store.get().activity.filter((a) => a.workspaceId === ws && a.kind === 'note').map((a) => a.text)
+    return { ...r, ws, notes }
+  }
+
+  it('starts the first task in plan order, and tells the lead the rest are its own', async () => {
+    const started: string[] = []
+    const r = await approved({ startTask: async (w, key) => { started.push(`${w}:${key}`); return 'Opened slot 1.' } })
+    expect(started).toEqual([`${r.ws}:T1`])
+    expect(r.notes()).toContain('plan approved: tring started T1 Research. Opened slot 1.')
+    const [plan] = r.delivered.filter((d) => d.why === 'plan')
+    expect(plan).toMatchObject({ to: { kind: 'lead' } })
+    expect(plan!.text).toContain('tring is starting T1 Research itself; assign the next tasks while under the limit, in order and as their dependencies allow.')
+  })
+
+  it('starts it even with no lead and no orchestrator up: the approval never waits on a conversation', async () => {
+    const started: string[] = []
+    const r = await rig({ startTask: async (_w, key) => { started.push(key); return 'ok' } })
+    r.setUp(false)
+    const ws = r.team.run({ op: 'startWorkspace', name: 'STARLEXIS - QCL', projectId: 'p1', brief: '' }, orch).id!
+    r.team.apply({ op: 'proposePlan', workspaceId: ws, tasks: [{ title: 'A' }, { title: 'B' }] }, orch)
+    r.team.apply({ op: 'approvePlan', workspaceId: ws }, { kind: 'user', label: 'you' })
+    await r.settle()
+    expect(started).toEqual(['T1'])
+  })
+
+  it('a team the user took off the orchestrator is left to the user: nothing started', async () => {
+    const started: string[] = []
+    await approved({ startTask: async (_w, key) => { started.push(key); return 'ok' } }, false)
+    expect(started).toEqual([])
+  })
+
+  it('a start that fails says why in the workspace activity, and the lead is still told to assign', async () => {
+    const r = await approved({ startTask: async () => { throw new Error("its tab is closed") } })
+    expect(r.notes()).toContain("plan approved, but tring could not start T1 Research: its tab is closed")
+    expect(r.delivered.some((d) => d.why === 'plan' && d.to.kind === 'lead')).toBe(true)
   })
 })

@@ -13,6 +13,7 @@
     "dev": "npm run dev -w tring-chat",
     "start": "npm run start -w tring-chat",
     "test": "vitest run",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "typecheck": "tsc -b --pretty",
     "release": "npm run build && npm publish -w tring-chat && node scripts/tag-release.mjs"
   },

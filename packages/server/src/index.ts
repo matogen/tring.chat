@@ -404,6 +404,8 @@ async function main(): Promise<void> {
       },
     },
     agentUp: () => agent.enabled && agent.ready(),
+    // The approved plan's first task, started by tring rather than left to a conversation.
+    startTask: (workspaceId, key) => teamFlow.startTask(workspaceId, key),
     asleep: (projectId) => pm.asleep(projectId),
     // A deleted workspace's agent tiles, and its tab (team/remove.ts): never its worktrees or branches.
     close: (removal) => closeRemoval(removal, {
