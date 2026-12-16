@@ -1,4 +1,5 @@
 import type { RosterMember, TeamTask, TileRef, Workspace } from '@tring/shared/team'
+import type { SessionStatus } from '@tring/shared/status'
 
 /**
  * A workspace's team (T9): named seats in roles, "Maya, developer". A seat is
@@ -138,4 +139,21 @@ export function withRosters<S extends { workspaces: Workspace[]; tasks: TeamTask
   })
   const tasks = state.tasks.map((t) => (members.has(t.id) && t.member == null ? { ...t, member: members.get(t.id)! } : t))
   return { ...state, workspaces, tasks }
+}
+
+/**
+ * Why roster member `memberId` cannot take another task now, or null when it
+ * can: a task of theirs in progress (other than `except`), or their agent
+ * mid-turn. A task only suggested for them in the backlog, one in review or
+ * blocked, and one done hold no one: the board is read each time, so a task
+ * leaving in-progress frees its member at once.
+ */
+export function memberBusy(
+  tasks: readonly Pick<TeamTask, 'id' | 'key' | 'member' | 'column'>[],
+  memberId: string, name: string, except: string | null, agent: SessionStatus | null,
+): string | null {
+  const working = tasks.filter((t) => t.member === memberId && t.id !== except && t.column === 'in-progress')
+  if (working.length) return `${name} is still on ${working.map((t) => t.key).join(', ')} (in progress)`
+  if (agent === 'busy') return `${name}'s agent is mid-turn`
+  return null
 }

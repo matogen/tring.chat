@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { DENIED, LEAD_ALLOWED, LEAD_INSTRUCTIONS, OrchestratorAgent, PRE_ALLOWED, TEAM_INSTRUCTIONS } from '../src/orchestrator-agent.ts'
 import type { Session } from '../src/session.ts'
+import { trustKey } from '../src/claude-trust.ts'
 
 /** Starts the agent with a stand-in for the PTY, and keeps the command it was given. */
 function agentIn(dir: string): { agent: OrchestratorAgent; commands: string[] } {
@@ -35,7 +36,7 @@ describe('the team lead', () => {
     const lead = new OrchestratorAgent({
       dir: path.join(dir, 'team-lead'), statePath: path.join(dir, 'team-lead.json'), url: 'http://127.0.0.1:7331', token: 't',
       scrollback: 100, idleMs: 1000, mcpScript: path.join(dir, 'tring-mcp.js'), node: process.execPath,
-      lead: { trustLike: path.join(dir, 'orchestrator') },
+      lead: { trustLike: path.join(dir, 'orchestrator') }, trustFile: path.join(dir, '.claude.json'),
       spawn: (o) => {
         commands.push(`${o.name}: ${o.command}`)
         return { id: o.id, tracker: { status: 'idle' }, claude: null, tick: () => {}, dispose: () => {} } as unknown as Session
@@ -53,6 +54,65 @@ describe('the team lead', () => {
     expect(LEAD_ALLOWED).not.toContain('mcp__tring__start_workspace')
     expect(JSON.parse(readFileSync(path.join(ws, 'tring-mcp.json'), 'utf8')).mcpServers.tring.args.slice(-2)).toEqual(['--as', 'lead'])
     expect(commands).toEqual(['Team lead: claude --strict-mcp-config --mcp-config tring-mcp.json'])
+    lead.dispose()
+  })
+
+  /** A lead whose terminal shows `screen`, with Claude Code's state file at `trustFile`. */
+  function stuckLead(screen: () => string, autoTrust: boolean) {
+    const spawned: Array<{ claude: unknown }> = []
+    const lead = new OrchestratorAgent({
+      dir: path.join(dir, 'team-lead'), statePath: path.join(dir, 'team-lead.json'), url: 'http://127.0.0.1:7331', token: 't',
+      scrollback: 100, idleMs: 1000, mcpScript: path.join(dir, 'tring-mcp.js'), node: process.execPath,
+      lead: { trustLike: path.join(dir, 'orchestrator') }, autoTrust: () => autoTrust, trustFile: path.join(dir, '.claude.json'),
+      spawn: (o) => {
+        const s = { id: o.id, tracker: { status: 'idle' }, claude: null, tick: () => {}, dispose: () => {}, recentText: () => screen() }
+        spawned.push(s)
+        return s as unknown as Session
+      },
+    })
+    return { lead, spawned }
+  }
+  const TRUST_SCREEN = ' Accessing workspace:\n C:\\Users\\me\\.config\\tring\\team-lead\n Quick safety check: Is this a project you created or one you trust?\n ❯ 1. Yes, I trust this folder\n   2. No, exit'
+
+  it('stuck on the trust prompt is not ready, and says so', async () => {
+    dir = mkdtempSync(path.join(os.tmpdir(), 'tring-lead-'))
+    // Missing state file: nothing can be trusted, so Claude Code asks.
+    const { lead } = stuckLead(() => TRUST_SCREEN, true)
+    await lead.setEnabled(true)
+    // Within its first minute, which used to count as ready whatever the screen said.
+    expect(lead.ready()).toBe(false)
+    expect(lead.downReason()).toMatch(/team lead is stuck on Claude Code's "trust this folder\?" prompt/)
+    lead.dispose()
+  })
+
+  it('with auto-trust on, trusts its own folder before Claude Code starts, whatever the orchestrator\'s', async () => {
+    dir = mkdtempSync(path.join(os.tmpdir(), 'tring-lead-'))
+    writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ numStartups: 3, projects: {} }))
+    const { lead } = stuckLead(() => '', true)
+    await lead.setEnabled(true)
+    const s = JSON.parse(readFileSync(path.join(dir, '.claude.json'), 'utf8'))
+    expect(s.numStartups).toBe(3)
+    expect(Object.entries(s.projects)).toEqual([[trustKey(path.join(dir, 'team-lead')), { hasTrustDialogAccepted: true }]])
+    expect(lead.ready()).toBe(true)
+    lead.dispose()
+  })
+
+  it('a trust answer another Claude Code undid: retrust writes it again and starts past the dialog, a few times at most', async () => {
+    dir = mkdtempSync(path.join(os.tmpdir(), 'tring-lead-'))
+    const file = path.join(dir, '.claude.json')
+    writeFileSync(file, JSON.stringify({ projects: {} }))
+    let screen = ''
+    const { lead, spawned } = stuckLead(() => screen, true)
+    await lead.setEnabled(true)
+    // Rewritten from a stale copy: the lead's answer is gone, and it is asking.
+    writeFileSync(file, JSON.stringify({ projects: {} }))
+    screen = TRUST_SCREEN
+    await lead.retrust()
+    expect(spawned).toHaveLength(2)
+    expect(JSON.parse(readFileSync(file, 'utf8')).projects[trustKey(path.join(dir, 'team-lead'))]).toEqual({ hasTrustDialogAccepted: true })
+    // A dialog that keeps coming back is left to show rather than restarted forever.
+    for (let i = 0; i < 5; i++) await lead.retrust()
+    expect(spawned).toHaveLength(4)
     lead.dispose()
   })
 

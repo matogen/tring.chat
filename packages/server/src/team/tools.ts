@@ -4,7 +4,7 @@ import {
 } from '@tring/shared/team'
 import { ToolError, type ToolDef } from '../orchestrator-tools.ts'
 import { findTask, type BoardOp } from './board.ts'
-import { findMember, memberLabel } from './roster.ts'
+import { findMember, memberLabel, memberBusy } from './roster.ts'
 import { slug, TEAM_OFF, type Team } from './team.ts'
 
 /**
@@ -241,9 +241,10 @@ function context(state: TeamState, ws: WorkspaceView, actor: Actor): string {
   if (ws.roster?.length) {
     const agentOf = (m: RosterMember): AgentView | undefined => state.agents.find((a) => a.member === m.name && ws.sessionIds.includes(a.sessionId))
     out.push('## Team', '', ...ws.roster.map((m) => {
-      const held = tasks.filter((t) => t.member === m.id && t.column !== 'done').map((t) => `${t.key} ${t.column}`)
       const a = agentOf(m)
-      return `- ${memberLabel(m)}: ${held.length ? held.join(', ') : 'free'}; ${a ? `agent ${a.status}` : 'no agent running'}`
+      const busy = memberBusy(tasks, m.id, m.name, null, a?.status ?? null)
+      const named = tasks.filter((t) => t.member === m.id && t.column !== 'done' && t.column !== 'in-progress').map((t) => `${t.key} ${t.column}`)
+      return `- ${memberLabel(m)}: ${busy ? `busy (${busy.slice(m.name.length + 1)})` : 'free'}${named.length ? `; also named on ${named.join(', ')}` : ''}; ${a ? `agent ${a.status}` : 'no agent running'}`
     }), '')
   }
   const open = state.decisions.filter((x) => x.workspaceId === ws.id && x.status === 'open')

@@ -72,6 +72,12 @@ export interface WorkflowSettings {
   parkAwayMinutes: number
   /** Tiles whose Claude Code is brought back at once (on opening a tab, after a restart); the rest wait their turn. */
   wakeAtOnce: number
+  /**
+   * Before Claude Code starts in a tile tring opens (create_session, assign_task, a resume, a worktree it made),
+   * its folder is marked trusted in ~/.claude.json, so Claude Code's "trust this folder?" prompt never stops it.
+   * Off, only a worktree of a repository already trusted is (claude-trust.ts).
+   */
+  autoTrustTiles: boolean
   /** Super-Orchestrator: the Orchestrator becomes a command centre of projects, feature workspaces, task boards and the agent team (team.ts). */
   superOrchestrator: boolean
   /**
@@ -129,6 +135,7 @@ export const DEFAULT_WORKFLOW: Readonly<WorkflowSettings> = Object.freeze({
   parkIdleMinutes: 30,
   parkAwayMinutes: 10,
   wakeAtOnce: 2,
+  autoTrustTiles: true,
   superOrchestrator: false,
   notifyTeamFinished: false,
   teamRoster: DEFAULT_TEAM_ROSTER,
@@ -174,6 +181,7 @@ export function mergeWorkflow(base: WorkflowSettings, patch: unknown): WorkflowS
     parkIdleMinutes: whole(p['parkIdleMinutes'], 0, MAX_PARK_MINUTES, base.parkIdleMinutes ?? DEFAULT_WORKFLOW.parkIdleMinutes),
     parkAwayMinutes: whole(p['parkAwayMinutes'], 0, MAX_PARK_MINUTES, base.parkAwayMinutes ?? DEFAULT_WORKFLOW.parkAwayMinutes),
     wakeAtOnce: whole(p['wakeAtOnce'], MIN_WAKE, MAX_WAKE, base.wakeAtOnce ?? DEFAULT_WORKFLOW.wakeAtOnce),
+    autoTrustTiles: typeof p['autoTrustTiles'] === 'boolean' ? p['autoTrustTiles'] : base.autoTrustTiles ?? true,
     superOrchestrator: typeof p['superOrchestrator'] === 'boolean' ? p['superOrchestrator'] : base.superOrchestrator ?? false,
     notifyTeamFinished: typeof p['notifyTeamFinished'] === 'boolean' ? p['notifyTeamFinished'] : base.notifyTeamFinished ?? false,
     // Kept as typed when it names at least one role; else what it was.

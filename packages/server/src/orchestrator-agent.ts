@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { chmod, mkdir, readFile, writeFile, access } from 'node:fs/promises'
 import path from 'node:path'
 import type { AgentInfo } from '@tring/shared/protocol'
-import { trustLike } from './claude-trust.ts'
+import { isTrusted, TRUST_PROMPT, trustFolder, trustLike } from './claude-trust.ts'
 import { claudeConversation, Session, type ClaudeConversation } from './session.ts'
 
 /**
@@ -99,7 +99,18 @@ export interface AgentOptions {
    * folder is trusted as `trustLike` (the orchestrator's) is.
    */
   lead?: { trustLike: string }
+  /**
+   * Settings → "Auto-trust folders for tiles tring starts": on, the lead's
+   * folder (tring's own) is trusted outright rather than only as `trustLike` is.
+   */
+  autoTrust?: () => boolean
+  /** Where Claude Code keeps the trust answers; ~/.claude.json unless a test says otherwise. */
+  trustFile?: string
 }
+
+/** How often a lead that is not ready looks for the trust dialog to clear it. */
+const RETRUST_MS = 5_000
+const MAX_RETRUSTS = 3
 
 interface Saved {
   enabled?: boolean
@@ -113,6 +124,10 @@ export class OrchestratorAgent {
   private startedAt = 0
   private error: string | null = null
   private timer: NodeJS.Timeout | null = null
+  /** Restarts past the trust dialog since it last had a conversation: a dialog that keeps coming back is left to show. */
+  private retried = 0
+  /** A start under way: callers that overlap (a retrust, "Turn on team lead") share it rather than spawn a second lead. */
+  private starting: Promise<void> | null = null
 
   onChange: (() => void) | null = null
   onData: ((s: Session, data: string) => void) | null = null
@@ -133,17 +148,55 @@ export class OrchestratorAgent {
    */
   ready(now = Date.now()): boolean {
     const s = this.current
-    return !!s && s.tracker.status !== 'exited' && (!!s.claude || now - this.startedAt < READY_GRACE_MS)
+    if (!s || s.tracker.status === 'exited' || this.onTrustPrompt()) return false
+    return !!s.claude || now - this.startedAt < READY_GRACE_MS
+  }
+
+  /** Its terminal shows Claude Code's "trust this folder?" dialog, which no one there will answer. */
+  onTrustPrompt(): boolean {
+    const s = this.current
+    return !!s && !s.claude && typeof s.recentText === 'function' && TRUST_PROMPT.test(s.recentText(40))
+  }
+
+  /** Why it is not taking prompts, in words for the user; null while it is. */
+  downReason(now = Date.now()): string | null {
+    const who = this.opts.lead ? 'The team lead' : 'The orchestrator agent'
+    if (!this.on) return `${who} is off.`
+    if (this.ready(now)) return null
+    if (this.error) return `${who} could not start: ${this.error}.`
+    const s = this.current
+    if (!s) return `${who} is not running.`
+    if (s.tracker.status === 'exited') return `${who}'s Claude Code exited.`
+    if (this.onTrustPrompt()) return `${who} is stuck on Claude Code's "trust this folder?" prompt for ${this.opts.dir}, in a terminal no one sees.`
+    return `${who}'s Claude Code started ${Math.round((now - this.startedAt) / 1000)}s ago and has not begun a conversation.`
   }
 
   /**
-   * The lead, started before the user trusted the orchestrator's folder, waits
-   * on "Do you trust this folder?" in a terminal no one sees: once that folder
-   * is trusted, its own is too, and it starts again past the dialog.
+   * The lead waits on "Do you trust this folder?" in a terminal no one sees
+   * when its trust was never written, or another Claude Code's rewrite of
+   * ~/.claude.json undid it: its folder is trusted again (outright with
+   * auto-trust on, else once the orchestrator's is), and it starts again past
+   * the dialog.
    */
   async retrust(): Promise<void> {
     if (!this.opts.lead || !this.on || this.ready()) return
-    if (trustLike(this.opts.dir, this.opts.lead.trustLike)) await this.restart(false)
+    if (this.retried >= MAX_RETRUSTS) return
+    const wrote = this.trustSelf()
+    if (wrote || (this.onTrustPrompt() && isTrusted(this.opts.dir, this.trustOpts()))) {
+      this.retried++
+      await this.restart(false)
+    }
+  }
+
+  /** The lead's folder trusted as the settings say; true when that wrote the answer. */
+  private trustSelf(): boolean {
+    if (!this.opts.lead) return false
+    if (this.opts.autoTrust?.() ?? false) return trustFolder(this.opts.dir, this.trustOpts()) === 'wrote'
+    return trustLike(this.opts.dir, this.opts.lead.trustLike, this.trustOpts())
+  }
+
+  private trustOpts(): { file?: string } {
+    return this.opts.trustFile ? { file: this.opts.trustFile } : {}
   }
 
   /** The agent's session, if `id` is it. */
@@ -183,6 +236,7 @@ export class OrchestratorAgent {
   /** A fresh conversation, or the same one again after Claude was quit. */
   async restart(fresh: boolean): Promise<void> {
     if (!this.on) return
+    await this.starting
     if (fresh) this.conversation = null
     this.stop()
     await this.start()
@@ -201,7 +255,12 @@ export class OrchestratorAgent {
     this.current = null
   }
 
-  private async start(): Promise<void> {
+  private start(): Promise<void> {
+    this.starting ??= this.doStart().finally(() => { this.starting = null })
+    return this.starting
+  }
+
+  private async doStart(): Promise<void> {
     if (this.current) return
     this.error = null
     if (!this.opts.mcpScript) {
@@ -240,12 +299,18 @@ export class OrchestratorAgent {
     this.current = s
     this.startedAt = Date.now()
     // Not in any project, so no ProjectManager ticks it; busy/done need the clock.
-    this.timer = setInterval(() => s.tick(Date.now()), 500)
+    let looked = Date.now()
+    this.timer = setInterval(() => {
+      const now = Date.now()
+      s.tick(now)
+      // A lead stuck on the trust dialog clears it itself, rather than wait for the user to find a terminal no one sees.
+      if (this.opts.lead && now - looked >= RETRUST_MS && this.onTrustPrompt()) { looked = now; void this.retrust() }
+    }, 500)
     this.timer.unref?.()
     s.onData = (data) => this.onData?.(s, data)
     s.onStatusChange = () => this.onChange?.()
     s.onClaudeChange = () => {
-      if (s.claude) this.conversation = s.claude
+      if (s.claude) { this.conversation = s.claude; this.retried = 0 }
       void this.save()
     }
     s.onExit = () => {
@@ -303,7 +368,7 @@ export class OrchestratorAgent {
     await writeFile(path.join(dir, '.claude', 'settings.json'), JSON.stringify(settings, null, 2) + '\n', 'utf8')
     await writeFile(path.join(dir, 'TRING.md'), this.opts.lead ? LEAD_INSTRUCTIONS : INSTRUCTIONS + (multiPr ? TICKET_INSTRUCTIONS : '') + (team ? TEAM_INSTRUCTIONS : ''), 'utf8')
     // No one is there to answer "Do you trust this folder?" in the lead's terminal.
-    if (this.opts.lead) trustLike(dir, this.opts.lead.trustLike)
+    this.trustSelf()
     const claudeMd = path.join(dir, 'CLAUDE.md')
     try {
       await access(claudeMd)
@@ -365,6 +430,9 @@ moves to review or done, an agent's turn changes the board, a workspace
 stalls or an agent exits, and it hands review on and assigns the next task.
 None of that news comes to this conversation, and you need not act on it.
 "@orchestrator" in a comment and the plan's approval reach the lead too.
+Only while the lead is down does an approval come here instead, as
+"[tring team] The plan for … is approved": then assign its tasks yourself
+with \`assign_task\`, within the agent limit and in dependency order.
 When the user asks how a team is doing, read \`workspace_context\` and tell
 them in a few lines. The user turns the lead off for one team with
 "Orchestrator manages this team" in its header; there, assign the work

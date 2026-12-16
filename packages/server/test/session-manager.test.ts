@@ -12,6 +12,8 @@ function manager(): SessionManager {
     url: 'http://127.0.0.1:7331',
     scrollback: 50,
     idleMs: 200,
+    // Never the developer's own ~/.claude.json.
+    trust: () => {},
   })
   live.push(m)
   return m
@@ -147,5 +149,23 @@ describe('SessionManager.respawn with resume', () => {
     const back = m.respawn(first.id, { resume: true })!
     expect(back.claude).toBeNull()
     expect(back.command).toBe('echo hi')
+  })
+})
+
+describe('SessionManager: the folder-trust hook', () => {
+  it('trusts the folder before Claude Code starts in a tile, and only for Claude Code', () => {
+    const trusted: string[] = []
+    const m = new SessionManager({
+      projectId: 'p1', projectName: 'demo', root: process.cwd(), url: 'http://127.0.0.1:7331', scrollback: 50, idleMs: 200,
+      trust: (cwd) => trusted.push(cwd),
+    })
+    live.push(m)
+    m.create({ slot: 1, cwd: process.cwd(), command: 'claude --model opus', autorun: false })
+    // Restored asleep: trusted when it wakes and types claude --resume (hours later, maybe), not now.
+    const asleep = m.create({ slot: 2, cwd: process.cwd(), command: null, resume: { id: '4829d509-83c4-4775-a266-f94c990d0e69', cwd: process.cwd() }, asleep: true })
+    m.create({ slot: 3, cwd: process.cwd(), command: 'npm test', autorun: false })
+    m.create({ slot: 4 })
+    expect(trusted).toEqual([process.cwd()])
+    expect((asleep as unknown as { trust: unknown }).trust).toBeTypeOf('function')
   })
 })

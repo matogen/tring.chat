@@ -27,6 +27,10 @@ import { configDir as configHome, resolveConfigDir, useConfigDir } from './confi
 import { portInUse } from './port-check.ts'
 import { autostartOff, autostartOn, autostartStatus, ForeignAutostart, type AutostartEnv } from './autostart.ts'
 import { OrchestratorAgent } from './orchestrator-agent.ts'
+import { trustTile } from './claude-trust.ts'
+
+/** How the card for a tile waiting on Claude Code's folder-trust dialog starts. */
+const TRUST_CARD = '**Claude Code is asking whether to trust'
 import { OrchestratorTools } from './orchestrator-tools.ts'
 import { PushStore } from './push-store.ts'
 import { Notifier } from './notifier.ts'
@@ -250,8 +254,15 @@ async function main(): Promise<void> {
     }
   }
 
+  // Read before the projects open: their restored tiles are trusted (or not) as these settings say.
+  const workflow = new WorkflowSettingsStore(path.join(configHome(), 'workflow.json'))
+  await workflow.load()
+  // Settings → "Auto-trust folders for tiles tring starts".
+  const autoTrust = (): boolean => workflow.get().autoTrustTiles !== false
   const pm = await ProjectManager.open({
     url,
+    // Before Claude Code starts in a tile: its folder trusted, so "trust this folder?" never stops it.
+    trust: (cwd) => { trustTile(cwd, autoTrust()) },
     // Reaches each session as $TRING_TOKEN, so the documented Stop hook can
     // authenticate itself without the user copying a secret into settings.json.
     token,
@@ -289,8 +300,6 @@ async function main(): Promise<void> {
   // The orchestrator agent (off by default): a Claude Code of its own that
   // drives the tiles through the tools below, relayed by tring-mcp.
   const configDir = path.dirname(pm.statePath)
-  const workflow = new WorkflowSettingsStore(path.join(configDir, 'workflow.json'))
-  await workflow.load()
   const tickets = new TicketStore(path.join(configDir, 'tickets.json'), path.join(configDir, 'tickets'))
   await tickets.load()
   let limits: Limit[] = []
@@ -353,6 +362,7 @@ async function main(): Promise<void> {
     mcpScript,
     node: process.execPath,
     lead: { trustLike: path.join(configDir, 'orchestrator') },
+    autoTrust: () => autoTrust(),
   })
   const syncLead = (): void => { void lead.setEnabled(agent.enabled && workflow.get().superOrchestrator).then(() => lead.retrust()) }
   // The Super-Orchestrator (off until Settings → Workflow turns it on): feature
@@ -380,6 +390,22 @@ async function main(): Promise<void> {
     broadcast: (state) => hubRef?.broadcastTeam(state),
     deliver: deliverer,
     orchestratorUp: () => lead.enabled && lead.ready(),
+    lead: {
+      down: () => (lead.enabled && lead.ready() ? null
+        : !agent.enabled ? 'The orchestrator agent is off, and the team lead runs only while it is on.'
+        : lead.downReason()),
+      // The lead follows the orchestrator agent: on with it, then started again if it is still not taking prompts.
+      start: async () => {
+        if (!agent.enabled) await agent.setEnabled(true)
+        await lead.setEnabled(agent.enabled && workflow.get().superOrchestrator)
+        await lead.retrust()
+        if (lead.enabled && !lead.ready()) await lead.restart(false)
+        return lead.enabled && lead.ready() ? null : lead.downReason() ?? 'the team lead did not start'
+      },
+    },
+    agentUp: () => agent.enabled && agent.ready(),
+    // The approved plan's first task, started by tring rather than left to a conversation.
+    startTask: (workspaceId, key) => teamFlow.startTask(workspaceId, key),
     asleep: (projectId) => pm.asleep(projectId),
     // A deleted workspace's agent tiles, and its tab (team/remove.ts): never its worktrees or branches.
     close: (removal) => closeRemoval(removal, {
@@ -416,6 +442,13 @@ async function main(): Promise<void> {
   })
   const tools: OrchestratorTools = new OrchestratorTools({
     pm, inbox, workflow: runner, team: teamFlow,
+    // The fallback when auto-trust is off or its write did not hold: the user is shown the dialog waiting in that tile.
+    trustPrompt: (s) => {
+      if (!inbox.list().some((i) => i.sessionId === s.id && i.message?.startsWith(TRUST_CARD))) {
+        inbox.reply(s.id, `${TRUST_CARD} ${s.cwd}.** Open this tile and answer "Yes, I trust this folder"; ` +
+          'until then its agent cannot start and nothing typed for it is sent.')
+      }
+    },
     // What became of a prompt send_prompt only queued: to the orchestrator, and onto the tile's workspace when it has one.
     // To whichever conversation sent it: the user's orchestrator, or the team lead.
     notify: (text, sessionId, to) => {

@@ -5,7 +5,7 @@ import { TAB_NAME_MAX, ToolError, type PromptOutcome, type ToolDef, type ToolSes
 import { branchSlug } from '../git-worktrees.ts'
 import { findTask, onUnfinishedWork } from './board.ts'
 import { roleBrief } from './brief.ts'
-import { findMember, memberLabel } from './roster.ts'
+import { findMember, memberBusy, memberLabel } from './roster.ts'
 import type { TilePlace } from './discover.ts'
 import { teamPlace } from './git.ts'
 import { TEAM_OFF, type DeliveryQueue, type Team } from './team.ts'
@@ -220,6 +220,16 @@ export class TeamFlow {
       'you will be told when it is approved. Assign nothing until then.'
   }
 
+  /**
+   * A task of an approved plan, started by tring itself (Team, on approval):
+   * as assign_task with the member the plan gave it, if any.
+   */
+  startTask(workspaceId: string, taskKey: string): Promise<string> {
+    const t = findTask(this.d.team.board(), taskKey, workspaceId)
+    const member = t?.member ? this.d.team.board().workspaces.find((w) => w.id === workspaceId)?.roster?.find((m) => m.id === t.member) : undefined
+    return this.assignTask({ workspace: workspaceId, task: taskKey, ...(member ? { member: member.name } : {}) })
+  }
+
   private async assignTask(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
     const team = this.d.team
     const ws = this.workspace(args['workspace'])
@@ -252,10 +262,9 @@ export class TeamFlow {
     const running = member ? team.state()?.agents.find((a) => a.member === member.name && a.workspaceId === ws.id && a.status !== 'exited') : undefined
     const seat = running ? this.d.pm.findSession(running.sessionId) : undefined
     if (member && seat && seat.tracker.status !== 'exited') {
-      const open = team.board().tasks.filter((t) => t.member === member.id && t.id !== task.id && t.column !== 'done')
-      if (open.length) {
-        throw new ToolError(`${member.name} is still on ${open.map((t) => t.key).join(', ')}; give ${task.key} to another member, or wait until ${member.name} has finished`)
-      }
+      // Busy only while on a task in progress or mid-turn: a suggestion in the backlog, review, blocked or done holds no one.
+      const busy = memberBusy(team.board().tasks, member.id, member.name, task.id, seat.tracker.status)
+      if (busy) throw new ToolError(`${busy}; give ${task.key} to another member, or wait until ${member.name} is free`)
       const again = team.run({ op: 'assignTask', taskId: task.id, sessionId: seat.id, memberId: member.id }, ORCHESTRATOR)
       if (again.error) throw new ToolError(again.error)
       return `Gave ${task.key} to ${memberLabel(member)}, whose agent is idle in slot ${seat.slot}; it is told when it is next free.`

@@ -1,6 +1,7 @@
 import { stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { DiffResult, InboxItem, ProjectInfo, SessionStatus } from '@tring/shared/protocol'
+import { TRUST_PROMPT } from './claude-trust.ts'
 import { gitDiff } from './git-diff.ts'
 import {
   defaultWorktreePath, normal, realGit, repoName, samePath, type GitOps, type GitPlace, type Worktree,
@@ -105,6 +106,8 @@ export interface ToolDeps {
    * activity when it has one).
    */
   notify?: (text: string, sessionId: string, to: Caller) => void
+  /** A tile whose Claude Code waits on the folder-trust dialog: shown to the user, whose answer it is. */
+  trustPrompt?: (s: ToolSession) => void
 }
 
 /** How long send_prompt watches for a busy tile's Claude Code to take a prompt it queued. */
@@ -368,11 +371,6 @@ const MAX_PATCH_CHARS = 16_000
 const READY_TIMEOUT_MS = 30_000
 /** Claude draws its UI for a moment after SessionStart before the prompt takes input. */
 const READY_SETTLE_MS = 1500
-/**
- * Claude Code's folder-trust dialog, which comes before SessionStart: only the
- * user should answer it, so a tile showing it is reported rather than waited on.
- */
-const TRUST_PROMPT = /Do you trust the files in this folder|Is this a project you (?:created|trust)|Yes,? I trust this folder/i
 
 /** Why Claude Code in a new tile is not ready for its first prompt. */
 export type NotReady = 'timeout' | 'trust' | 'no-conversation' | 'exited' | 'aborted'
@@ -1176,7 +1174,7 @@ export class OrchestratorTools {
       } else {
         since = null
         const screen = s.recentText(40)
-        if (TRUST_PROMPT.test(screen)) return 'trust'
+        if (TRUST_PROMPT.test(screen)) { this.d.trustPrompt?.(s); return 'trust' }
         if (s.claude && resumeNotFound(screen, s.claude.id)) return 'no-conversation'
       }
       await this.sleep(250)
