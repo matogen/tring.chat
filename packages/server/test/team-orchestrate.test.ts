@@ -318,12 +318,68 @@ describe('a named team (T9)', () => {
     const { ws, roster } = await planned(r, [{ title: 'A' }, { title: 'B' }, { title: 'C' }])
     const maya = roster[0]!
     await r.call('assign_task', { workspace: ws.id, task: 'T1', member: maya.name })
-    await expect(r.call('assign_task', { workspace: ws.id, task: 'T2', member: maya.name })).rejects.toThrow(`${maya.name} is still on T1`)
+    r.team.run({ op: 'moveTask', taskId: r.team.board().tasks[0]!.id, column: 'in-progress', index: 0 }, r.orch)
+    await expect(r.call('assign_task', { workspace: ws.id, task: 'T2', member: maya.name })).rejects.toThrow(`${maya.name} is still on T1 (in progress)`)
     r.team.run({ op: 'moveTask', taskId: r.team.board().tasks[0]!.id, column: 'done', index: 0 }, r.orch)
     expect(await r.call('assign_task', { workspace: ws.id, task: 'T2', member: maya.name })).toContain(`Gave T2 to ${maya.name} (developer), whose agent is idle in slot 0`)
     expect(r.created).toHaveLength(1)
     expect(r.team.board().tasks[1]).toMatchObject({ member: maya.id, assignee: { slot: 0 } })
     await expect(r.call('assign_task', { workspace: ws.id, task: 'T3', member: 'Nobody' })).rejects.toThrow(/has no member Nobody; its team: /)
+  })
+
+  describe('who is busy: only work in progress, or an agent mid-turn', () => {
+    /** Maya's agent running T1, which is then put in `column`; T2 is the next one for her. */
+    async function mayaWith(column: 'backlog' | 'in-progress' | 'review' | 'blocked' | 'done') {
+      const r = await rig()
+      const { ws, roster } = await planned(r, [{ title: 'A' }, { title: 'B' }, { title: 'C' }, { title: 'D' }])
+      const maya = roster[0]!
+      await r.call('assign_task', { workspace: ws.id, task: 'T1', member: maya.name })
+      const t1 = r.team.board().tasks[0]!.id
+      if (column === 'blocked') r.team.run({ op: 'moveTask', taskId: t1, column: 'blocked', index: 0, blockedReason: 'waits on keys' }, r.orch)
+      else if (column !== 'backlog') r.team.run({ op: 'moveTask', taskId: t1, column, index: 0 }, r.orch)
+      return { r, ws, maya, give: () => r.call('assign_task', { workspace: ws.id, task: 'T2', member: maya.name }) }
+    }
+
+    it('in progress: refused, naming the task', async () => {
+      const { give, maya } = await mayaWith('in-progress')
+      await expect(give()).rejects.toThrow(`${maya.name} is still on T1 (in progress); give T2 to another member, or wait until ${maya.name} is free`)
+    })
+
+    for (const column of ['backlog', 'review', 'blocked', 'done'] as const) {
+      it(`${column}: not busy, the next task goes to her own tile`, async () => {
+        const { r, give, maya } = await mayaWith(column)
+        expect(r.team.board().tasks[0]!.column).toBe(column)
+        expect(await give()).toContain(`Gave T2 to ${maya.name} (developer), whose agent is idle in slot 0`)
+        expect(r.created).toHaveLength(1)
+      })
+    }
+
+    it('only suggested in the backlog (the plan named her, nobody assigned it): not busy', async () => {
+      const r = await rig()
+      const { ws, roster } = await planned(r, [{ title: 'A' }, { title: 'B' }, { title: 'C' }])
+      const maya = roster[0]!
+      // The plan named her for T2 and T3; neither is work she is doing.
+      for (const id of r.team.board().tasks.slice(1).map((t) => t.id)) r.team.run({ op: 'assignMember', taskId: id, memberId: maya.id }, r.orch)
+      await r.call('assign_task', { workspace: ws.id, task: 'T1', member: maya.name })
+      r.team.run({ op: 'moveTask', taskId: r.team.board().tasks[0]!.id, column: 'done', index: 0 }, r.orch)
+      expect(await r.call('assign_task', { workspace: ws.id, task: 'T3', member: maya.name })).toContain(`Gave T3 to ${maya.name}`)
+    })
+
+    it('mid-turn: refused until her agent is idle again', async () => {
+      const { r, give, maya } = await mayaWith('review')
+      const tile = [...r.tiles.values()][0]!
+      tile.tracker.status = 'busy'
+      await expect(give()).rejects.toThrow(`${maya.name}'s agent is mid-turn`)
+      tile.tracker.status = 'idle'
+      expect(await give()).toContain(`Gave T2 to ${maya.name}`)
+    })
+
+    it('a task that leaves in-progress frees her at once: nothing is remembered', async () => {
+      const { r, give, maya } = await mayaWith('in-progress')
+      await expect(give()).rejects.toThrow(`${maya.name} is still on T1`)
+      r.team.run({ op: 'moveTask', taskId: r.team.board().tasks[0]!.id, column: 'review', index: 0 }, r.orch)
+      expect(await give()).toContain(`Gave T2 to ${maya.name}`)
+    })
   })
 
   it('idle seats never count toward the agent limit; only running agents do', async () => {

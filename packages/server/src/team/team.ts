@@ -12,7 +12,7 @@ import { teamPlace, workspaceGit, type GitTarget } from './git.ts'
 import { EDIT_TOOLS, readTranscript, transcriptOpening } from '../transcript.ts'
 import { ErrorWatch, type ErrorLine, type ErrorTick } from './errors.ts'
 import { STALL_CARD, STALL_CHECK_MS, stallOf, StallWatch, type Stall } from './stall.ts'
-import { findMember, memberLabel } from './roster.ts'
+import { findMember, memberLabel, memberBusy } from './roster.ts'
 import type { TeamStore } from './store.ts'
 
 /**
@@ -201,6 +201,8 @@ export class Team {
   /** Workspaces seen with unfinished tasks in this run, and those since all done (their card, until dismissed). */
   private readonly unfinished = new Set<string>()
   private readonly doneCards = new Map<string, { name: string; total: number; at: number }>()
+  /** Members whose task went done, waiting for their agent to be idle to take their next planned task: "<workspace id>\n<member id>". */
+  private readonly handoffs = new Set<string>()
   /** Approved plans with no team lead to assign them, by workspace: until it is on, the work moves, or the card is put away. */
   private readonly leadOffCards = new Map<string, { name: string; at: number }>()
 
@@ -511,11 +513,41 @@ export class Team {
 
   /** The plan's first task started by tring (afterApply), after the op that approved it; what became of it goes to Activity. */
   private startFirst(workspaceId: string, key: string, title: string): void {
+    this.startPlanned(workspaceId, key, `plan approved: tring started ${key} ${title}.`, `plan approved, but tring could not start ${key} ${title}`)
+  }
+
+  private startPlanned(workspaceId: string, key: string, done: string, failed: string): void {
     const note = (text: string): void => { this.run({ op: 'logActivity', workspaceId, kind: 'note', text }, SYSTEM, { deliver: false }) }
     void Promise.resolve()
       .then(() => this.d.startTask!(workspaceId, key))
-      .then((done) => note(`plan approved: tring started ${key} ${title}. ${done}`),
-        (err: Error) => note(`plan approved, but tring could not start ${key} ${title}: ${err.message}`))
+      .then((r) => note(`${done} ${r}`), (err: Error) => note(`${failed}: ${err.message}`))
+  }
+
+  /**
+   * A member whose task went done takes the next task the plan named them for,
+   * in plan order, in their own tile (assign_task with `member`): as soon as
+   * their agent is idle, never into a turn. Not while they are on another task
+   * in progress, nor in a team the user took off the orchestrator.
+   */
+  private handOver(): void {
+    if (!this.d.startTask) return
+    for (const key of [...this.handoffs]) {
+      const [workspaceId, memberId] = key.split('\n') as [string, string]
+      const board = this.d.store.get()
+      const w = board.workspaces.find((x) => x.id === workspaceId)
+      const m = w?.roster?.find((x) => x.id === memberId)
+      if (!w || !m || w.phase !== 'active' || w.managed === false) { this.handoffs.delete(key); continue }
+      const mine = board.tasks.filter((t) => t.workspaceId === workspaceId && t.member === memberId)
+      const next = mine.filter((t) => t.column === 'backlog' && !t.assignee).sort((a, b) => a.order - b.order)[0]
+      const agent = this.agents.find((a) => a.member === m.name && a.workspaceId === workspaceId && a.status !== 'exited')
+      const busy = memberBusy(mine, memberId, m.name, null, agent?.status ?? null)
+      // Mid-turn (it moved its task to done in this very turn): looked at again when its tile next changes.
+      if (busy && !mine.some((t) => t.column === 'in-progress')) continue
+      this.handoffs.delete(key)
+      if (busy || !next) continue
+      this.startPlanned(workspaceId, next.key, `${m.name} finished their task: tring gave them ${next.key} ${next.title}.`,
+        `${m.name} finished their task, but tring could not give them ${next.key} ${next.title}`)
+    }
   }
 
   /** Why no one manages a workspace's team now, in words for the user. */
@@ -661,6 +693,7 @@ export class Team {
     }
     this.wasOn = true
     const state = this.compute()
+    this.handOver()
     // Where a turn that changes nothing is measured from, until a wake goes.
     for (const v of state.workspaces) if (!this.heard.has(v.id)) this.heard.set(v.id, this.boardSig(v.id))
     this.logErrors()
@@ -928,6 +961,11 @@ export class Team {
     if (op.op === 'moveTask' && (op.column === 'review' || op.column === 'done') && actor.kind !== 'orchestrator') {
       const t = board.tasks.find((x) => x.id === op.taskId)
       if (t) this.wake(t.workspaceId, t.id, `${actor.label} moved ${t.key} ${t.title} to ${t.column}.`)
+    }
+    // Its member's next planned task, once their agent is idle (handOver).
+    if (op.op === 'moveTask' && op.column === 'done' && this.d.startTask) {
+      const t = board.tasks.find((x) => x.id === op.taskId)
+      if (t?.member) this.handoffs.add(`${t.workspaceId}\n${t.member}`)
     }
     if (op.op === 'approvePlan') {
       const w = board.workspaces.find((x) => x.id === op.workspaceId)

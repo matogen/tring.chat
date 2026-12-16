@@ -510,3 +510,53 @@ describe('Team: an approved plan starts its first task itself', () => {
     expect(r.delivered.some((d) => d.why === 'plan' && d.to.kind === 'lead')).toBe(true)
   })
 })
+
+describe('Team: a member who finishes takes their next planned task', () => {
+  /** A plan whose T1 and T3 the plan gave to the same member, T2 to another; T1 already started. */
+  async function handing(o: { managed?: boolean } = {}) {
+    const started: string[] = []
+    const r = await rig({ startTask: async (_w, key) => { started.push(key); return 'Gave it to their agent.' } })
+    const ws = r.team.run({ op: 'startWorkspace', name: 'StarLexis', projectId: 'p1', brief: '' }, orch).id!
+    const [amara, jonas] = r.store.get().workspaces.find((w) => w.id === ws)!.roster!
+    r.team.apply({ op: 'proposePlan', workspaceId: ws, tasks: [
+      { title: 'Scaffold', member: amara!.name }, { title: 'Design', member: jonas!.name }, { title: 'Projects', member: amara!.name },
+    ] }, orch)
+    if (o.managed === false) r.team.apply({ op: 'updateWorkspace', workspaceId: ws, managed: false }, { kind: 'user', label: 'you' })
+    r.team.apply({ op: 'approvePlan', workspaceId: ws }, { kind: 'user', label: 'you' })
+    await r.settle()
+    const id = (key: string): string => r.store.get().tasks.find((t) => t.workspaceId === ws && t.key === key)!.id
+    const move = async (key: string, column: TeamTask['column']): Promise<void> => {
+      r.team.apply({ op: 'moveTask', taskId: id(key), column, index: 0 }, orch)
+      await r.after(1)
+    }
+    return { r, ws, amara: amara!, started, move }
+  }
+
+  it('T1 done: tring gives T3, the next one the plan named the same member for, skipping the other member\'s T2', async () => {
+    const { r, ws, amara, started, move } = await handing()
+    expect(started).toEqual(['T1'])
+    await move('T1', 'done')
+    expect(started).toEqual(['T1', 'T3'])
+    expect(r.store.get().activity.some((a) => a.workspaceId === ws && a.text === `${amara.name} finished their task: tring gave them T3 Projects. Gave it to their agent.`)).toBe(true)
+  })
+
+  it('review, blocked or in progress is not finished: nothing is handed over', async () => {
+    const { started, move } = await handing()
+    await move('T1', 'review')
+    await move('T1', 'in-progress')
+    expect(started).toEqual(['T1'])
+  })
+
+  it('a member still on another task in progress is not handed a third', async () => {
+    const { started, move } = await handing()
+    await move('T3', 'in-progress')
+    await move('T1', 'done')
+    expect(started).toEqual(['T1'])
+  })
+
+  it('a team the user took off the orchestrator: nothing is started or handed over', async () => {
+    const { started, move } = await handing({ managed: false })
+    await move('T1', 'done')
+    expect(started).toEqual([])
+  })
+})

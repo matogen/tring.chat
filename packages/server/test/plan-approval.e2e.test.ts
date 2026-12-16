@@ -234,6 +234,44 @@ describe.skipIf(!hasClaude)('e2e: an approved plan starts work on its own, in a 
     expect(realProjects().filter((k) => !realBefore.includes(k) && k.toLowerCase().includes(path.basename(base).toLowerCase()))).toEqual([])
   }, 120_000)
 
+  it('T1 done: the same member\'s next task goes to their existing tile by itself, though the plan also named them on backlog tasks', async () => {
+    const repo = path.join(base, 'qcl')
+    const started = await call('start_workspace', { name: 'StarLexis handover', brief: 'Hand work on.', repos: [{ path: repo }] })
+    const id = /\(id ([^)]+)\)/.exec(started)?.[1]
+    // "Its team: Amara (developer), Jonas (developer), …": the first two members.
+    const team0 = /Its team: ([^.]+)\./.exec(started)?.[1]?.split(', ').map((m) => m.replace(/ \(.*\)$/, ''))
+    expect(team0?.length, started).toBeGreaterThanOrEqual(2)
+    const [amara, jonas] = team0 as [string, string]
+    // The plan names Amara for T1, T3 and T4 (only suggestions until assigned), Jonas for T2.
+    await call('propose_plan', { workspace: id, tasks: [
+      { title: 'Scaffold', role: 'developer', member: amara },
+      { title: 'Design system', role: 'developer', member: jonas },
+      { title: 'Projects and specs', role: 'developer', member: amara },
+      { title: 'Review screen', role: 'developer', member: amara },
+    ] })
+    const card = await until('the Approve plan card', 10_000, () => inbox.find((i) => i.id === `team-plan:${id}`))
+    ws!.send(JSON.stringify({ type: 'action', itemId: card.id, actionId: 'approve' }))
+    const task = (key: string) => team?.tasks.find((x) => x.workspaceId === id && x.key === key)
+    const t1 = await until('T1 to get Amara\'s tile', START_MS, () => task('T1')?.assignee?.sessionId ? task('T1') : null)
+    const tile = t1!.assignee!.sessionId!
+    console.log(`e2e: T1 started in ${t1!.assignee!.name} (slot ${t1!.assignee!.slot})`)
+    const tilesBefore = (await (await fetch(`${url}/api/sessions`, { headers: { authorization: `Bearer ${token}` } })).json() as { sessions: unknown[] }).sessions.length
+
+    // Amara's agent finishes T1 (what its update_task would do).
+    await call('update_task', { workspace: id, task: 'T1', column: 'done' })
+    const done = Date.now()
+    const t3 = await until('T3 to go to Amara\'s existing tile', START_MS, () => task('T3')?.assignee?.sessionId ? task('T3') : null)
+    console.log(`e2e: T3 given to ${t3!.assignee!.name} (slot ${t3!.assignee!.slot}) ${Date.now() - done} ms after T1 went done`)
+    expect(t3!.assignee!.sessionId).toBe(tile)
+    // No new tile: hers took it. Only T3, in plan order: T4 waits, T2 is Jonas's.
+    const tilesAfter = (await (await fetch(`${url}/api/sessions`, { headers: { authorization: `Bearer ${token}` } })).json() as { sessions: unknown[] }).sessions.length
+    expect(tilesAfter).toBe(tilesBefore)
+    expect(task('T4')?.assignee ?? null).toBeNull()
+    expect(task('T2')?.assignee ?? null).toBeNull()
+    // T4, only suggested for her in the backlog, never made her busy.
+    expect(team!.activity.some((a) => a.workspaceId === id && a.text.startsWith(`${amara} finished their task: tring gave them T3`))).toBe(true)
+  }, 120_000)
+
   it('the control: with auto-trust off, a tile in a folder nobody trusted does show the prompt, and the inbox says so', async () => {
     const res = await fetch(`${url}/api/workflow`, {
       method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },

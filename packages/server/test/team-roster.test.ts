@@ -3,11 +3,11 @@ import { mkdtemp, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type { ProjectInfo, SessionInfo, SessionStatus } from '@tring/shared/protocol'
-import type { Actor, TeamTask, Workspace } from '@tring/shared/team'
+import type { Actor, TaskColumn, TeamTask, Workspace } from '@tring/shared/team'
 import { rosterRoles } from '@tring/shared/workflow'
 import { Inbox, type Timers } from '../src/inbox.ts'
 import { apply, emptyBoard, type BoardState } from '../src/team/board.ts'
-import { deriveRoster, NAMES, pickName, seatRoster, withRosters } from '../src/team/roster.ts'
+import { deriveRoster, NAMES, pickName, seatRoster, withRosters, memberBusy } from '../src/team/roster.ts'
 import { TeamStore } from '../src/team/store.ts'
 import { Team, type Delivery, type TeamSession } from '../src/team/team.ts'
 import type { TilePlace } from '../src/team/discover.ts'
@@ -409,5 +409,25 @@ describe('T5\'s review of T9: the service', () => {
     r.delivered.length = 0
     r.team.apply({ op: 'assignMember', taskId: t, memberId: rev!.id }, user)
     expect(r.delivered.filter((d) => d.why === 'wake')).toEqual([])
+  })
+})
+
+describe('memberBusy', () => {
+  const t = (key: string, column: TaskColumn, member: string | null = 'm1') => ({ id: key, key, column, member })
+  it('only a task in progress, or the agent mid-turn, holds a member', () => {
+    expect(memberBusy([t('T1', 'in-progress')], 'm1', 'Amara', null, 'idle')).toBe('Amara is still on T1 (in progress)')
+    for (const column of ['backlog', 'review', 'blocked', 'done'] as const) {
+      expect(memberBusy([t('T1', column)], 'm1', 'Amara', null, 'idle'), column).toBeNull()
+    }
+    expect(memberBusy([], 'm1', 'Amara', null, 'busy')).toBe("Amara's agent is mid-turn")
+    for (const s of ['idle', 'done', null] as const) expect(memberBusy([], 'm1', 'Amara', null, s)).toBeNull()
+  })
+  it('the StarLexis case: T1 done, T4 and T7 only suggested, T3 the one being given', () => {
+    const tasks = [t('T1', 'done'), t('T4', 'backlog'), t('T7', 'backlog'), t('T3', 'backlog')]
+    expect(memberBusy(tasks, 'm1', 'Amara', 'T3', 'idle')).toBeNull()
+  })
+  it('not the task being given, and not someone else\'s', () => {
+    expect(memberBusy([t('T3', 'in-progress')], 'm1', 'Amara', 'T3', 'idle')).toBeNull()
+    expect(memberBusy([t('T2', 'in-progress', 'm2')], 'm1', 'Amara', null, 'idle')).toBeNull()
   })
 })
